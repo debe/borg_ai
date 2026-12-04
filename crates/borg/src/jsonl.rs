@@ -257,6 +257,35 @@ impl<'de: 'a, 'a> Visitor<'de> for TextVisitor<'a> {
     }
 }
 
+/// A JSON object's members in order, each key as `Text` and each value as its raw JSON, borrowed from
+/// the line: a line rewritten with one member changed keeps every other one byte for byte, fields this
+/// binary does not know included (forget.rs), and a reader of the keys alone skips the values unparsed.
+pub struct Members<'a>(pub Vec<(Text<'a>, &'a serde_json::value::RawValue)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Members<'a> {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(MembersVisitor(PhantomData))
+    }
+}
+
+struct MembersVisitor<'a>(PhantomData<Members<'a>>);
+
+impl<'de: 'a, 'a> Visitor<'de> for MembersVisitor<'a> {
+    type Value = Members<'a>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members<'a>, A::Error> {
+        let mut out = Vec::new();
+        while let Some(k) = map.next_key::<Text<'de>>()? {
+            out.push((k, map.next_value::<&'de serde_json::value::RawValue>()?));
+        }
+        Ok(Members(out))
+    }
+}
+
 /// One value `pick` read, as much of it as `Value::as_str`, `as_u64` and `as_i64` tell.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Scalar<'a> {

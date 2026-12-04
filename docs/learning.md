@@ -214,6 +214,7 @@ goes dormant. Only a strong match wakes it, and nothing is deleted. The clock co
 so a holiday erases nothing. A team lesson ages with every session of the collective, a teammate's
 included; a repo convention ages only with sessions started in its repo
 ([details](configuration.md#who-hears-a-lesson)).
+Dormancy deletes nothing; to remove a lesson and its text for good, see [Forgetting](#forgetting).
 
 <p align="center"><img src="img/memory.svg" width="480" alt="Activation of a lesson rises at each use and decays between uses; spaced uses keep it above the dormancy line"></p>
 
@@ -283,6 +284,79 @@ recorded no version (the lesson was not in the store yet, or its line has no ver
 longer holds that version's line. `borg status` prints `absorbed N, recurred R` per collective: R is
 the number of absorbed lessons with at least one recurrence. borg web's Knowledge view marks absorbed
 lessons with their note and recurrence, and `/api/memory` serves the export.
+
+## Forgetting
+
+`borg memory forget` erases lessons and episodes from borg's store on this machine for good: the text
+goes from the store's lessons, episodes, logs and Borg's own backups, and borg keeps no copy of it.
+Messages to or from an erased episode's session stay until they expire. What can bring it back, and
+what it cannot reach, is [below](#what-it-cannot-reach).
+
+```sh
+borg memory forget L42            # a dry run: what would go, and what Borg cannot reach
+borg memory forget L42 --apply    # erase it
+```
+
+**What is erased.** A lesson id erases the lesson, every version, team and personal, and the episodes
+it was learned from. An episode id erases the episode and every lesson that lists it. Both follow the
+links further, so an episode shared by two lessons takes both. A constraint's own id (`c…`, the id
+borg asks about it under) erases that constraint alone, its lesson staying. The dry run lists the lessons, the
+episodes and each file with the lines it would lose, and changes nothing.
+
+**Where it goes.** Each file is rewritten in one pass: lines naming an erased id as a whole id go
+(`L4` never matches `L42`). The lessons, episodes, candidates, constraints ratified from the lesson,
+cues, reasoning excerpts, queen questions, inbox and mesh lines. A constraint is checked under its own
+id, so that id is erased with the lesson, and the text logged under it goes too. The outcome log and
+the statistics keep every line, id and count, so the team's numbers do not change; only the judge's
+reasons and the graded whys of the erased lessons are cleared, and the text of a statistics event that
+names an erased id or is an erased episode's own correction, veto or review finding. In session state, a hook's bookkeeping line of ids (`#borg-asked L1,L2`, a queue or cost
+line) carries no text and stays, so the other lessons on it keep their asks. In the state files of an
+erased episode's session, each line that holds its words goes too, since its prompt lines carry no id;
+a session still running keeps the rest of its state. A line torn by a crash or a full disk that names
+an erased id goes whole: no reader can read it, and it may hold the text. A session's presence
+record, which `borg top` shows for a day, loses its prompt when that prompt was the erased episode's.
+Derived caches (`beliefs.bin`, `select-summary.json`, the vector index) are deleted and rebuilt from what
+is left. A file is written beside the original and renamed over it, so no backup of the text is left
+behind; a file with nothing to erase is not written at all. A file whose writers lock it is rewritten
+under that lock, after the store's own locks are let go; the outcome log is rewritten under the lock a
+check takes to decide. A line appended to the old file meanwhile is carried over.
+
+**Never learned again.** `<store>/erased.jsonl` records each erase: the ids, the episodes' session,
+time and a hash of their words, and the hashes of the synced log lines removed. It holds no text.
+Learning, the transcript sweep, `borg assimilate`, the regret links of git history, the review
+findings and delivery consult it: an erased episode read again from a transcript, a fix link or a
+workflow's log is not captured, and an erased lesson that arrives again is never delivered.
+An erase that stops midway leaves `erasing.json`; it guards the same way, and a run again finishes it.
+
+**Replay.** The erase rewrites the outcome log, so the checks logged before it name bytes that are
+gone. `borg debug select` counts them as before an erase, like imported records, and does not fail
+them.
+
+### What it cannot reach
+
+**Peers.** Erases do not travel over the mesh yet. In a collective that syncs, every member keeps the
+erased lines of the synced logs (`lessons.jsonl` with every version and its question,
+`constraints.jsonl`, `reasoning.jsonl`), and the next sync brings them back to this machine's files.
+Borg never delivers a lesson it erased, but its text is on disk again. Stop the mesh on every member,
+run the same erase on each, then start the mesh again; running the erase again on one machine removes
+what came back. `messages.jsonl` is not erased either: a message to or from an erased episode's
+session (a veto sent from another machine carries the engineer's words) stays, here and on the peers,
+until it is dropped 7 days after it was sent. The dry run lists both.
+
+**Elsewhere.** Copies outside borg's store: the coding harness's own transcript of an erased
+episode's session, which borg captured the episode from, and the transcripts of the sessions an erased
+lesson was delivered to, where the agent saw its question; lessons an outside store absorbed
+([above](#handing-a-lesson-to-an-outside-store)); git notes of reasoning excerpts, which borg leaves
+alone, local and pushed: the dry run prints the command that removes each one locally, and the notes
+ref's history and any remote keep it; hand-off briefs on the repos' remotes (`borg handoff done` removes
+those); and a session's presence the mesh already carried to peers. The dry run lists each one it can
+name.
+
+**Other collectives.** `borg move` keeps a lesson's id in the collective it moves the lesson to, and an
+erase reaches one store. Erased where it was moved to, its older versions, the episodes it was learned
+from and their text stay in the collective it came from; erased there, its copy lives on where it went.
+The dry run names the collective a lesson was moved here from (`placed.jsonl`), or says it was moved
+away: run `borg memory forget <id> --dir <a repo of that collective>` there too.
 
 ## Reach and collectives
 

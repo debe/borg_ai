@@ -214,19 +214,21 @@ impl Batched {
 }
 
 /// What a store already holds, so an episode read again (the transcript sweep, session end,
-/// `borg assimilate`) is never appended twice. Read once, then grown with what is appended.
+/// `borg assimilate`) is never appended twice. Read once, then grown with what is appended. It holds the
+/// store's erased episodes too (forget.rs `Erased`): one `borg memory forget` removed never comes back.
 #[derive(Debug, Default)]
 pub struct Known {
     ids: HashSet<String>,
     /// Per session: each episode's time, whether it was a prompt's, whether a transcript named it by its
     /// tool call ([`from_call`]), and its words' key ([`words_key`]).
     sessions: HashMap<String, Vec<Held>>,
+    erased: crate::forget::Erased,
 }
 
 impl Known {
-    /// The episodes of `store`'s `episodes.jsonl`.
+    /// The episodes of `store`'s `episodes.jsonl`, and its erased ones.
     pub fn read(store: &Path) -> Self {
-        let mut k = Known::default();
+        let mut k = Known { erased: crate::forget::Erased::read(store), ..Known::default() };
         for e in read_jsonl::<Episode>(&store.join("episodes.jsonl")) {
             k.add(&e);
         }
@@ -245,9 +247,13 @@ impl Known {
         }
         let said = words_key(&e.correction);
         let (prompt, answer) = (prompt_episode(e), e.via == ANSWER);
-        self.sessions
-            .get(&e.session)
-            .is_some_and(|seen| seen.iter().any(|h| (!answer && !h.from_call && h.key == said) || (prompt && h.prompt && (h.ms - e.ms).abs() < SAME_MS)))
+        let key = crate::forget::Said { session: &e.session, ms: e.ms, words: said, prompt };
+        if self.erased.holds_key(&e.id, &key, answer) {
+            return true;
+        }
+        self.sessions.get(&e.session).is_some_and(|seen| {
+            seen.iter().any(|h| (!answer && !h.from_call && h.key == said) || (prompt && h.prompt && h.ms.abs_diff(e.ms) < SAME_MS.unsigned_abs()))
+        })
     }
 
     /// Remember `e` as held.
@@ -292,7 +298,7 @@ pub(crate) fn from_call_id(id: &str, session: &str) -> bool {
 }
 
 /// An episode said in a prompt: a pushback or a veto, not a rejected tool call or an answer.
-fn prompt_episode(e: &Episode) -> bool {
+pub(crate) fn prompt_episode(e: &Episode) -> bool {
     e.rejected_tool.is_none() && e.via.is_empty() && e.kind != regret::KIND
 }
 
@@ -566,10 +572,18 @@ pub fn store_lessons(home: &Path) -> Vec<Lesson> {
 }
 
 /// The episodes the store `home` has folded into a lesson, team or personal (tombstones included: they
-/// keep their episodes).
+/// keep their episodes), and the ones it erased (forget.rs): never learned again.
 pub fn learned_episodes(home: &Path) -> HashSet<String> {
-    let mine = crate::reach::personal_all(home);
-    lessons(&home.join("lessons.jsonl")).into_iter().chain(mine).flat_map(|l| l.episodes).collect()
+    let team = lessons(&home.join("lessons.jsonl"));
+    done_of(home, team.into_iter().chain(crate::reach::personal_all(home)).flat_map(|l| l.episodes))
+}
+
+/// The episodes `listed` (by a store's lessons, tombstones included), and the ones the store `home`
+/// erased (forget.rs): what `borg learn` never learns again.
+fn done_of(home: &Path, listed: impl IntoIterator<Item = String>) -> HashSet<String> {
+    let mut out: HashSet<String> = listed.into_iter().collect();
+    out.extend(crate::forget::Erased::read(home).episodes);
+    out
 }
 
 /// The latest version of every lesson (of one version, the last line), by origin; lessons of one origin in
@@ -1224,10 +1238,10 @@ fn learn_unlocked(
     let outcomes_path = outcome::path_beside(&lessons_path);
     let mut outcomes = if track { outcome::read(&outcomes_path) } else { Vec::new() };
     // The merge targets: this engineer's personal lessons (reach.rs) and the team's, no tombstone. Done:
-    // every episode either file holds, tombstones included.
+    // every episode either file holds, tombstones included, and every erased one (forget.rs).
     let team = lessons(&lessons_path);
     let personal_lines = crate::reach::personal_all(home);
-    let done: HashSet<String> = team.iter().chain(&personal_lines).flat_map(|l| l.episodes.clone()).collect();
+    let done = done_of(home, team.iter().chain(&personal_lines).flat_map(|l| l.episodes.iter().cloned()));
     // A lesson `borg move` took elsewhere is no merge target here (reach.rs `MOVED`).
     let personal: Vec<Lesson> = personal_lines.into_iter().filter(|l| l.question != crate::reach::MOVED).collect();
     let mut personal_ids: HashSet<String> = personal.iter().map(|l| l.id.clone()).collect();

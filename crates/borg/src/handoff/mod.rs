@@ -72,6 +72,8 @@ pub use log::Kind;
 
 pub(crate) use clones::note as note_clone;
 pub(crate) use fence::{active as fenced, refusal};
+/// The hand-off log's text (log.rs `read`): which offers an erased episode's session made (forget.rs).
+pub(crate) use log::read as log_text;
 pub(crate) use log::{Event, LINE_BYTES};
 
 /// Protocol: the hand-off protocol this borg speaks, as its machine record tells the team

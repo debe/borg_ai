@@ -580,6 +580,10 @@ pub struct P1 {
     /// lies at a byte that is no line boundary of this log, so no summary of it is the one their hook
     /// read. Counted, not replayed.
     pub imported: usize,
+    /// Checks logged before the latest `borg memory forget` that rewrote this log (forget.rs `Erased::at`):
+    /// clearing an erased lesson's text moved the bytes the summary and fit keys of every earlier record
+    /// name, so no summary of the log as it is now is the one their hook read. Counted, not replayed.
+    pub erased: usize,
     /// The largest |Δ| between a replayed and a logged propensity (p or pf, and `pw` from withholding
     /// on).
     pub max_delta: f64,
@@ -664,6 +668,8 @@ fn imported(o: &Outcome, text: &str) -> bool {
 }
 
 fn as_logged(text: &str, lessons: &Path) -> AsLogged {
+    // Where the latest erase left the log (forget.rs): the records before it are "before an erase".
+    let erased_at = crate::forget::Erased::beside(lessons).at.and_then(|at| usize::try_from(at).ok());
     let mut s = Summary::default();
     // Per fit key the hook logged, the summary it decided with (`fitted`).
     let mut fits: HashMap<String, Option<Fitted>> = HashMap::new();
@@ -682,6 +688,7 @@ fn as_logged(text: &str, lessons: &Path) -> AsLogged {
         withholding: 0,
         switches: 0,
         imported: 0,
+        erased: 0,
         max_delta: 0.0,
         fold: true,
         first: Vec::new(),
@@ -727,6 +734,7 @@ fn as_logged(text: &str, lessons: &Path) -> AsLogged {
         match replayable(&check.o) {
             None => p1.switches += 1,
             Some(_) if imported(&check.o, text) => p1.imported += 1,
+            Some(_) if erased_at.is_some_and(|at| here < at) => p1.erased += 1,
             Some(policy) => {
                 p1.replayed += 1;
                 p1.empty += usize::from(applied.is_empty());
@@ -2922,7 +2930,7 @@ pub fn render(r: &Report) -> String {
     ));
     list(&mut out, &c.p0.first);
     out.push_str(&format!(
-        "P1 determinism: {}: {} of {} replayed checks reproduce their decision and propensities within {} (max |Δ| {:.4}), {} from the summary their record names{}{}{}; {} under an evaluation switch not replayed; incremental fold {} the whole fold\n",
+        "P1 determinism: {}: {} of {} replayed checks reproduce their decision and propensities within {} (max |Δ| {:.4}), {} from the summary their record names{}{}{}{}; {} under an evaluation switch not replayed; incremental fold {} the whole fold\n",
         c.p1.verdict.label(),
         c.p1.reproduced,
         c.p1.replayed,
@@ -2933,6 +2941,11 @@ pub fn render(r: &Report) -> String {
         if c.p1.tests > 0 { format!("; {} of them the question-count test's, its draw replayed", c.p1.tests) } else { String::new() },
         if c.p1.imported > 0 {
             format!("; {} imported from another store's log (the summary or fit they name is no line boundary of this one), skipped", c.p1.imported)
+        } else {
+            String::new()
+        },
+        if c.p1.erased > 0 {
+            format!("; {} before an erase (borg memory forget rewrote the log they name bytes of), skipped", c.p1.erased)
         } else {
             String::new()
         },
@@ -3508,6 +3521,29 @@ mod tests {
         assert_eq!((p1.verdict, p1.imported), (Verdict::Fail, 1), "{p1:?}");
     }
 
+    /// `borg memory forget` rewrites the outcome log, so the keys of the records written before it name
+    /// bytes of a log that is gone: P1 counts those records as before an erase (the erase record's `at`
+    /// beside the store) and replays the ones after it; without the record, the same log fails.
+    #[test]
+    fn p1_counts_records_before_an_erase_and_fails_none_of_them() {
+        let home = std::env::temp_dir().join(format!("borg-replay-erase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let lessons = home.join("lessons.jsonl");
+        let mut log = labelled(3, 6, 5);
+        let graded_at: Vec<usize> = log.iter().enumerate().filter(|(_, o)| o.kind == outcome::GRADED).map(|(i, _)| i).collect();
+        let clean = as_logged(&text(&log), &lessons).p1;
+        // A key at a line boundary that no refit gives: what an earlier record names after the rewrite.
+        log[graded_at[1]].fit = "0-abcdef01".into();
+        let boundary = text(&log[..graded_at[2]]).len() as u64;
+        assert_eq!(as_logged(&text(&log), &lessons).p1.verdict, Verdict::Fail, "without an erase record it fails");
+        let record = crate::forget::Record { kind: crate::forget::KIND, ms: 1, by: "ann@example.com".into(), at: Some(boundary), ..Default::default() };
+        std::fs::write(home.join(crate::forget::FILE), format!("{}\n", serde_json::to_string(&record).unwrap())).unwrap();
+        let p1 = as_logged(&text(&log), &lessons).p1;
+        assert_eq!((p1.verdict, p1.erased, p1.replayed + 2), (Verdict::Pass, 2, clean.replayed), "{p1:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// P1 replays a learned decision from the summary its record names (`seen`): the hook read it
     /// before its model call, so a record another check appended meanwhile lies before this one but not
     /// in it, and that record's entry on the gate's ledger must not count. The revert it logged
@@ -3820,6 +3856,7 @@ mod tests {
                     withholding: 0,
                     switches: 0,
                     imported: 0,
+                    erased: 0,
                     max_delta: 0.0,
                     fold: true,
                     first: Vec::new(),

@@ -170,13 +170,15 @@ pub fn hold(file: &Path) -> Option<std::fs::File> {
     lock_of(file).ok()
 }
 
+/// The lock file of `file` that `locked` and `hold` take: `<file>.lock`.
+#[must_use]
+pub fn lock_path(file: &Path) -> PathBuf {
+    file.with_extension(format!("{}.lock", file.extension().and_then(|e| e.to_str()).unwrap_or_default()))
+}
+
 /// `<file>.lock`, opened and locked exclusively.
 fn lock_of(file: &Path) -> std::io::Result<std::fs::File> {
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(file.with_extension(format!("{}.lock", file.extension().and_then(|e| e.to_str()).unwrap_or_default())))?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(file))?;
     lock.lock()?;
     Ok(lock)
 }

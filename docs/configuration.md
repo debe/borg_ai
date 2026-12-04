@@ -156,8 +156,9 @@ repo is a case-sensitive name, so a clone whose directory differs in case does n
 collective, in its local `personal.jsonl`: your sessions there hear it, your teammates never do, and
 your other collectives never do either. The private collective is an ordinary collective for its own
 repos, not a place personal lessons are sent. When one of your own team lessons turns out personal, a
-newer version in `lessons.jsonl` replaces its text with a tombstone that is never delivered, and peers
-receive that version too. A lesson another engineer is on, one no engineer is recorded on, and an
+newer version in `lessons.jsonl` is a tombstone without its text, never delivered, and peers receive
+that version too. The older versions keep the text, here and on every peer; [`borg memory
+forget`](learning.md#forgetting) removes it. A lesson another engineer is on, one no engineer is recorded on, and an
 imported one are never withdrawn: they stay for the team.
 
 **Crossing is explicit.** When a lesson sits in the wrong collective, or a session corrects something
@@ -223,6 +224,7 @@ root). The mesh syncs the files marked *synced*, and only for a team collective.
 | `constraints.jsonl` | Constraints ratified from a [`borg no`](commands.md#saying-no). Synced |
 | `messages.jsonl` | [Messages](commands.md#messages) between sessions, pauses, resumes and vetoes, and the `seen` lines that acknowledge them: a week at most, and of each member's lines the newest of each class within 1 MiB. Synced. `messages/` (local) records which session saw each one, which pauses and vetoes count here, and `messages/generation` the log's talk generation, which moves only when a tell, ask or steer is written, so an acknowledgement makes no hook or waiter read the log again |
 | `reasoning.jsonl` | Redacted reasoning excerpts and [decision → fix links](#decision--fix-links), replicated by the mesh |
+| `erased.jsonl` | One record per [`borg memory forget`](learning.md#forgetting): the erased ids, the episodes' keys, the hashes of the synced lines removed; no text. Learning and delivery consult it. `erasing.json` (local) is an erase that stopped midway, finished by a run again |
 | `lessons.jsonl.lock` | Lets one `borg learn` run per collective at a time |
 | `queen/` | Open questions for the engineer and their answers |
 | `presence/` | One record per running session, for `borg top` and message routing |

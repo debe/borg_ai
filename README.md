@@ -473,7 +473,11 @@ and your correction (`BORG_CUES=off` asks none).
 
 Redaction (`redact` in `crates/borg/src/notes.rs`) strips tokens, keys, passwords and `.env` values from
 excerpts, presence and messages. Lessons skip it: the model writes them as general questions, but read
-`lessons.jsonl` before you share a collective that handled secrets.
+`lessons.jsonl` before you share a collective that handled secrets. A lesson or correction that took in
+a secret by accident is removed with `borg memory forget <id>`: its text goes from the store's lessons,
+episodes, logs and backups. The coding harness's own transcript of the session keeps it, and so do the
+peers of a collective that syncs and messages to or from the session until they expire; the dry run
+lists [what it cannot reach](https://github.com/debe/borg_ai/blob/main/docs/learning.md#what-it-cannot-reach).
 
 **Hooks fail open.** A missing binary, a crash, an invalid config, an unreachable model or a locked index
 lets the agent continue untouched. A turn-end call that fails ends the turn without questions, and

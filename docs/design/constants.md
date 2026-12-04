@@ -264,6 +264,9 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/sweep.rs` | `DOCTOR_FILES` | 200 transcripts per harness, the newest | `borg doctor` reading every transcript of a busy fortnight; a note says when there were more |
 | `borg/src/collective.rs` | `REPO_DEPTH` | 2 levels (a config path's repo, or one group deeper) | Finding a repo known only by its name (an episode's) costing a walk of a whole source tree: one listing per config path and one stat per entry in it, per repo name; a repo deeper is unknown and learned where it was captured |
 | `borg/src/moves.rs` | `REWRITE_TRIES` | 3 | A `borg move <repo>` whose source store is appended to without pause rewriting its episodes forever; it stops with an error, and a second run moves what is left |
+| `borg/src/forget.rs` | `REWRITE_TRIES` | 3 | A `borg memory forget --apply` whose file is replaced, or whose torn last line a writer finishes, during every rewrite, rewriting it forever (appends alone are carried over without a retry); it stops with an error, the erase stays pending, and a second run finishes it |
+| `borg/src/forget.rs` | `NEEDLE_BYTES` | 12 bytes | A short line of an erased episode's task, agent text or regret ("ok", "yes") marking every line of its session's state files that holds it, and removing them |
+| `borg/src/forget.rs` | `SAID_BYTES` | 4 bytes | The same for the engineer's own words, searched only in the erased episode's own session's files: learn.rs `rejection` captures more than 3 bytes |
 | `borg/src/assimilate.rs` | `OPEN_CALLS` | 64 calls | Tool calls left without a result by interrupted turns growing the `.swept` state written at every turn end; a result whose call fell out keeps its id |
 
 ## Derived

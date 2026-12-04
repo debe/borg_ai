@@ -178,9 +178,11 @@ pub fn load_store_with(path: &Path, before_ms: Option<i64>, aliases: &Aliases) -
 }
 
 fn load_as(path: &Path, before_ms: Option<i64>, aliases: &Aliases, session: Option<&str>, personal: bool) -> Vec<Challenge> {
-    let mut out = load_unweighted_with(path, before_ms, aliases);
+    // Read once for the lessons, the personal ones and the constraints.
+    let erased = crate::forget::Erased::beside(path);
+    let mut out = load_erased(path, before_ms, aliases, &erased);
     if personal {
-        with_personal(&mut out, path, before_ms, aliases);
+        with_personal(&mut out, path, before_ms, aliases, &erased);
     }
     // The outcomes as folded beside the store (facts.rs): what `read_team` would read, at the cost of
     // what was appended since the last load instead of the whole history.
@@ -202,7 +204,7 @@ fn load_as(path: &Path, before_ms: Option<i64>, aliases: &Aliases, session: Opti
         }
         c.trust = trust.lesson(c);
     }
-    out.extend(constraints(path, before_ms, aliases, &out));
+    out.extend(constraints(path, before_ms, aliases, &out, &erased));
     out
 }
 
@@ -260,28 +262,35 @@ impl Challenge {
 /// repo, bound to that repo; a line that names no repo either is left out, never delivered everywhere.
 /// One per id, the earliest ratification (by time, then author), so nodes that both ratified it read
 /// the same line after a sync, in whatever order it came.
-fn constraints(path: &Path, before_ms: Option<i64>, aliases: &Aliases, lessons: &[Challenge]) -> Vec<Challenge> {
+fn constraints(path: &Path, before_ms: Option<i64>, aliases: &Aliases, lessons: &[Challenge], erased: &crate::forget::Erased) -> Vec<Challenge> {
     let Some(dir) = path.parent() else { return Vec::new() };
     let Ok(text) = std::fs::read_to_string(crate::veto::constraints_path(dir)) else { return Vec::new() };
     let mut by: std::collections::BTreeMap<String, (i64, String, Challenge)> = std::collections::BTreeMap::new();
-    for v in text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
-        let s = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
-        let (id, question, ms) = (s("id"), s("text"), v["ms"].as_i64().unwrap_or(0));
-        if id.is_empty() || question.is_empty() || before_ms.is_some_and(|b| ms >= b) {
+    for v in text.lines().filter_map(|l| serde_json::from_str::<ConstraintLine>(l).ok()) {
+        let s = |t: &Option<crate::jsonl::Text>| t.as_deref().unwrap_or_default().trim().to_string();
+        let (id, question, ms) = (s(&v.id), s(&v.text), v.ms.unwrap_or(0));
+        let lesson = v.lesson.as_deref().unwrap_or_default().trim();
+        // One ratified from an erased lesson went with it (forget.rs), its own id erased too; a copy that
+        // arrives again stays out.
+        let erased_lesson = !erased.lessons.is_empty() && (erased.lessons.contains(&id) || erased.lessons.contains(lesson));
+        if id.is_empty() || question.is_empty() || before_ms.is_some_and(|b| ms >= b) || erased_lesson {
             continue;
         }
-        let author = aliases.canon(&s("by"));
+        let author = aliases.canon(&s(&v.by));
         if by.get(&id).is_some_and(|(m, a, _)| (*m, a.as_str()) <= (ms, author.as_str())) {
             continue;
         }
-        let line_scope: Vec<String> = v["scope"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect();
-        let (scope, repo, reach, area) = match lessons.iter().find(|l| l.id == s("lesson")) {
+        let (line_repo, line_reach) = (s(&v.repo), s(&v.reach));
+        let (scope, repo, reach, area) = match lessons.iter().find(|l| l.id == lesson) {
             Some(l) => {
-                let repo = if l.repo.is_empty() { s("repo") } else { l.repo.clone() };
-                (l.scope.clone(), repo, crate::reach::narrower(&s("reach"), &l.reach).to_string(), l.area.clone())
+                let repo = if l.repo.is_empty() { line_repo } else { l.repo.clone() };
+                (l.scope.clone(), repo, crate::reach::narrower(&line_reach, &l.reach).to_string(), l.area.clone())
             }
-            None if s("repo").is_empty() => continue,
-            None => (line_scope, s("repo"), crate::reach::narrower(&s("reach"), crate::reach::REPO).to_string(), trust::OTHER.into()),
+            None if line_repo.is_empty() => continue,
+            None => {
+                let scope = v.scope.iter().map(|x| x.to_string()).collect();
+                (scope, line_repo, crate::reach::narrower(&line_reach, crate::reach::REPO).to_string(), trust::OTHER.into())
+            }
         };
         let c = Challenge {
             id: id.clone(),
@@ -301,10 +310,32 @@ fn constraints(path: &Path, before_ms: Option<i64>, aliases: &Aliases, lessons: 
     by.into_values().map(|(_, _, c)| c).collect()
 }
 
+/// A line of the constraints file (veto.rs `ratify`) as `constraints` reads it, borrowed from the line.
+#[derive(Deserialize)]
+struct ConstraintLine<'a> {
+    #[serde(default, borrow)]
+    id: Option<crate::jsonl::Text<'a>>,
+    #[serde(default, borrow)]
+    text: Option<crate::jsonl::Text<'a>>,
+    #[serde(default)]
+    ms: Option<i64>,
+    #[serde(default, borrow)]
+    by: Option<crate::jsonl::Text<'a>>,
+    /// The lesson it was ratified from.
+    #[serde(default, borrow)]
+    lesson: Option<crate::jsonl::Text<'a>>,
+    #[serde(default, borrow)]
+    scope: Vec<crate::jsonl::Text<'a>>,
+    #[serde(default, borrow)]
+    repo: Option<crate::jsonl::Text<'a>>,
+    #[serde(default, borrow)]
+    reach: Option<crate::jsonl::Text<'a>>,
+}
+
 /// This engineer's personal lessons of the store at `path` (reach.rs `PERSONAL_FILE`) over the team's in
 /// `out`, as `load_store_for` delivers them: each replaces the team's line of its id (a tombstone too).
-fn with_personal(out: &mut Vec<Challenge>, path: &Path, before_ms: Option<i64>, aliases: &Aliases) {
-    let mut mine = load_unweighted_with(&path.with_file_name(crate::reach::PERSONAL_FILE), before_ms, aliases);
+fn with_personal(out: &mut Vec<Challenge>, path: &Path, before_ms: Option<i64>, aliases: &Aliases, erased: &crate::forget::Erased) {
+    let mut mine = load_erased(&path.with_file_name(crate::reach::PERSONAL_FILE), before_ms, aliases, erased);
     // A lesson `borg move` took elsewhere leaves its tombstone here: nothing to deliver.
     mine.retain(|c| c.question != crate::reach::MOVED);
     if !mine.is_empty() {
@@ -317,8 +348,9 @@ fn with_personal(out: &mut Vec<Challenge>, path: &Path, before_ms: Option<i64>, 
 /// without weight or trust): the corpus the pool log scores a session's lessons in (pools.rs).
 pub fn load_store_unweighted(path: &Path, before_ms: Option<i64>) -> Vec<Challenge> {
     let aliases = collective::aliases();
-    let mut out = load_unweighted_with(path, before_ms, aliases);
-    with_personal(&mut out, path, before_ms, aliases);
+    let erased = crate::forget::Erased::beside(path);
+    let mut out = load_erased(path, before_ms, aliases, &erased);
+    with_personal(&mut out, path, before_ms, aliases, &erased);
     out
 }
 
@@ -335,14 +367,21 @@ pub fn load_unweighted(path: &Path, before_ms: Option<i64>) -> Vec<Challenge> {
 /// are read first (`jsonl::lead`) and only the last line of an id is parsed whole and canonicalised (a
 /// last line that is no `Challenge` gives way to the one before). Where the id has older lines, the
 /// first of them is parsed too, only to know whether it is a `Challenge` and so where the id stands.
+/// A lesson the store erased (forget.rs `Erased`, beside `path`) is never loaded, whatever line of it
+/// arrives again (received, imported, restored).
 pub fn load_unweighted_with(path: &Path, before_ms: Option<i64>, aliases: &Aliases) -> Vec<Challenge> {
+    load_erased(path, before_ms, aliases, &crate::forget::Erased::beside(path))
+}
+
+/// `load_unweighted_with` with the store's erases already read.
+fn load_erased(path: &Path, before_ms: Option<i64>, aliases: &Aliases, erased: &crate::forget::Erased) -> Vec<Challenge> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let mut n = 0usize;
     let head = |l| {
         n += 1;
         let [crate::jsonl::Scalar::Str(id), origin] = crate::jsonl::lead(l, ["id", "origin_ms"])? else { return None };
         let origin = origin.as_i64()?;
-        before_ms.is_none_or(|b| origin < b).then_some((id, n))
+        (before_ms.is_none_or(|b| origin < b) && !erased.lessons.contains(id.as_ref())).then_some((id, n))
     };
     let parse = |l: &str| serde_json::from_str::<Challenge>(l).ok();
     let groups = crate::jsonl::by_id(&text, head);

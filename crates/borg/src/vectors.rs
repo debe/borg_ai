@@ -181,6 +181,37 @@ pub fn refresh(lessons: &Path) -> usize {
     }
 }
 
+/// Whether the vector index of `lessons` holds a vector of a lesson `erased` names: its manifest's ids
+/// (forget.rs). False without an index.
+pub fn names_any(lessons: &Path, erased: &impl Fn(&str) -> bool) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Ids<'a> {
+        #[serde(default, borrow)]
+        lessons: Option<crate::jsonl::Members<'a>>,
+    }
+    let Ok(text) = std::fs::read_to_string(index_dir(lessons).join(model::MANIFEST)) else { return false };
+    serde_json::from_str::<Ids>(&text).is_ok_and(|m| m.lessons.is_some_and(|k| k.0.iter().any(|(id, _)| erased(id))))
+}
+
+/// Removes the vector index of `lessons`, and a rebuild's unfinished one, under the index's write lock
+/// (`borg memory forget`, forget.rs): an erased lesson's vector leaves with it. A missing index is built
+/// by the next `refresh`.
+///
+/// # Errors
+/// When the lock cannot be taken or the index cannot be removed.
+pub fn drop_index(lessons: &Path) -> std::io::Result<()> {
+    let index = index_dir(lessons);
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(index.with_file_name("vectors.lock"))?;
+    lock.lock()?;
+    for dir in [index.with_file_name("vectors.new"), index] {
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "vectors")]
 const USAGE: &str = "usage: borg vectors [--store LESSONS.jsonl] [--rebuild] | borg vectors --fetch";
 

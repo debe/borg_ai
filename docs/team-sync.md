@@ -274,8 +274,12 @@ use the same setting; `join` copies the admin's.
 **What never syncs.** A collective's `personal.jsonl`, your personal lessons (commit style, tone) kept in
 the collective they were learned in, is local: the mesh never offers, signs or accepts it, so a
 teammate's machine never holds it. Only a tombstone in `lessons.jsonl` syncs, when one of your own team
-lessons became personal: it hides the text and carries none. Nothing moves between collectives over the
-mesh either; `borg move` crosses on your word, on this machine
+lessons became personal: it hides the lesson from delivery, but the lesson's older versions keep its text
+on every peer. [`borg memory forget`](learning.md#forgetting) removes the text from one machine's store; its record
+stays on that machine for now, and carrying an erase to the members (`borg/mesh/16`) is still to come
+([roadmap](roadmap.md)). Until then the peers keep the erased lines, and the next sync brings them
+back: stop the mesh on every member and erase on each ([What it cannot reach](learning.md#what-it-cannot-reach)). Nothing moves between
+collectives over the mesh either; `borg move` crosses on your word, on this machine
 ([Who hears a lesson](configuration.md#who-hears-a-lesson)).
 
 Traffic is end-to-end encrypted (QUIC with TLS). Each end authenticates the other by key, and Borg checks

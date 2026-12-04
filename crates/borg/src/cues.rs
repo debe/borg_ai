@@ -190,14 +190,16 @@ pub struct Report {
 }
 
 /// Give cues to the lessons of the store at `path` whose text has none (`key`), limited to `only` when
-/// given. A dry run (`apply` false) asks nothing and writes nothing. With `apply`, `jobs` calls at a time;
-/// each answer is appended to `cues.jsonl` as one line. After `runner::MAX_FAILURES` failures without
-/// a success the run stops asking.
+/// given. An erased lesson (forget.rs) is never asked about: a sync may bring its lines back. A dry run
+/// (`apply` false) asks nothing and writes nothing. With `apply`, `jobs` calls at a time; each answer is
+/// appended to `cues.jsonl` as one line, unless its lesson was erased meanwhile. After
+/// `runner::MAX_FAILURES` failures without a success the run stops asking.
 pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, jobs: usize, now: i64) -> Report {
     let have = load(path);
+    let erased = crate::forget::Erased::beside(path);
     let todo: Vec<Lesson> = learn::lessons(path)
         .into_iter()
-        .filter(|l| !l.question.trim().is_empty() && l.question != crate::reach::MOVED)
+        .filter(|l| !l.question.trim().is_empty() && l.question != crate::reach::MOVED && !erased.lessons.contains(&l.id))
         .filter(|l| only.is_none_or(|o| o.contains(&l.id)) && !have.contains_key(&key(&l.question, &l.situations, &l.consequence)))
         .collect();
     let report = Report { missing: todo.len(), ..Report::default() };
@@ -228,6 +230,11 @@ pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, 
                     };
                     successes.fetch_add(1, Ordering::SeqCst);
                     r.cost_usd += cost.unwrap_or(0.0);
+                    // Erased while the model answered (`borg memory forget`): its cues would bring its
+                    // text back. One small file per answer, or a failed open when there is none.
+                    if crate::forget::Erased::beside(path).lessons.contains(&l.id) {
+                        continue;
+                    }
                     let rec =
                         Cued { id: l.id.clone(), version: l.version, key: key(&l.question, &l.situations, &l.consequence), cues, cost_usd: cost, ms: now };
                     match serde_json::to_string(&rec).map_err(std::io::Error::other).and_then(|line| learn::append_line(&beside(path), &line)) {
@@ -401,6 +408,34 @@ mod tests {
         learn::append_line(&p, &serde_json::to_string(&merged).unwrap()).unwrap();
         let r = fill(&p, None, true, &ask, 2, 5);
         assert_eq!((r.missing, r.written), (1, 1), "a new wording is asked again");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A lesson erased while the model answers (`borg memory forget` right after `borg learn`) gets no
+    /// cue line: its cues would carry its text back.
+    #[test]
+    fn a_lesson_erased_while_its_cues_are_asked_gets_none() {
+        let d = std::env::temp_dir().join(format!("borg-cues-erased-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("lessons.jsonl");
+        learn::append_line(&p, &serde_json::to_string(&lesson("A", "the vault code?")).unwrap()).unwrap();
+        let ask = |_: &str, _: &Value| {
+            let rec = crate::forget::Record { kind: crate::forget::KIND, ms: 1, by: "ann@example.com".into(), lessons: vec!["A".into()], ..Default::default() };
+            learn::append_line(&d.join(crate::forget::FILE), &serde_json::to_string(&rec).unwrap()).unwrap();
+            Some((answer(10), None))
+        };
+        let r = fill(&p, None, true, &ask, 1, 5);
+        assert_eq!((r.missing, r.written), (1, 0));
+        assert!(!beside(&p).exists(), "no cue line for the erased lesson");
+        // Its line back (a sync): never asked about again.
+        let calls = AtomicUsize::new(0);
+        let count = |_: &str, _: &Value| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some((answer(10), None))
+        };
+        let r = fill(&p, None, true, &count, 1, 6);
+        assert_eq!((r.missing, r.written, calls.load(Ordering::SeqCst)), (0, 0, 0));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

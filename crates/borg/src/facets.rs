@@ -159,9 +159,12 @@ pub fn enabled() -> bool {
 /// `only` when given. A dry run (`apply` false) asks nothing and writes nothing. With `apply`, `jobs`
 /// calls at a time; each lesson with facets is appended as a new line of the same id and version
 /// (readers keep the latest line), its question, consequence and every other field unchanged, unless the
-/// lesson changed in the store meanwhile. After 3 failures without a success the run stops asking.
+/// lesson changed in the store meanwhile. An erased lesson (forget.rs) is never asked about nor written
+/// again, though a sync may bring its lines back. After 3 failures without a success the run stops asking.
 pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, jobs: usize, now: i64) -> Report {
-    let todo: Vec<Lesson> = learn::lessons(path).into_iter().filter(|l| l.facets.is_empty() && only.is_none_or(|o| o.contains(&l.id))).collect();
+    let erased = crate::forget::Erased::beside(path);
+    let todo: Vec<Lesson> =
+        learn::lessons(path).into_iter().filter(|l| l.facets.is_empty() && !erased.lessons.contains(&l.id) && only.is_none_or(|o| o.contains(&l.id))).collect();
     let mut report = Report { missing: todo.len(), ..Default::default() };
     if !apply || todo.is_empty() {
         return report;
@@ -188,6 +191,11 @@ pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, 
                     };
                     successes.fetch_add(1, Ordering::SeqCst);
                     r.cost_usd += cost.unwrap_or(0.0);
+                    // Erased while the model answered (`borg memory forget`): a new line would bring its
+                    // text back. One small file per answer, or a failed open when there is none.
+                    if crate::forget::Erased::beside(path).lessons.contains(&l.id) {
+                        continue;
+                    }
                     // Written under the lock, against the store as it is now: a lesson merged or replaced
                     // meanwhile keeps its new version, and its facets wait for the next run.
                     let now_latest = learn::lessons(path).into_iter().find(|x| x.id == l.id);
@@ -381,6 +389,30 @@ mod tests {
         let r = fill(&p, Some(&appended_ids(&p, from)), true, &ok, 1, 1);
         assert_eq!((r.missing, r.written), (1, 1));
         assert!(learn::lessons(&p).iter().filter(|l| !l.facets.is_empty()).map(|l| l.id.as_str()).eq(["L9"]));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// An erased lesson a sync brought back is never sent to the model, and one erased while the model
+    /// answers gets no new line: either would carry its text again.
+    #[test]
+    fn an_erased_lesson_is_neither_asked_about_nor_written_again() {
+        let p = store("erased", &[lesson("A", "the vault code?"), lesson("B", "other?")]);
+        let erase = |id: &str| {
+            let rec = crate::forget::Record { kind: crate::forget::KIND, ms: 1, by: "ann@example.com".into(), lessons: vec![id.into()], ..Default::default() };
+            learn::append_line(&p.with_file_name(crate::forget::FILE), &serde_json::to_string(&rec).unwrap()).unwrap();
+        };
+        erase("A");
+        let asked = std::sync::Mutex::new(Vec::new());
+        let ask = |prompt: &str, _: &Value| -> Option<(Value, Option<f64>)> {
+            asked.lock().unwrap().push(prompt.contains("vault"));
+            erase("B");
+            Some((answer(6), None))
+        };
+        let before = std::fs::read_to_string(&p).unwrap();
+        let r = fill(&p, None, true, &ask, 1, 5);
+        assert_eq!((r.missing, r.written), (1, 0));
+        assert_eq!(*asked.lock().unwrap(), [false], "only B is asked about");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "no line for either");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 }

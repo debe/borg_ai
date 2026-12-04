@@ -839,7 +839,10 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: Ask, now: i64
         report.done = done;
         return report;
     }
-    let known_lessons: HashSet<String> = learn::lessons(&home.join("lessons.jsonl")).into_iter().map(|l| l.id).collect();
+    // An erased lesson (forget.rs) is never imported again: its chunk keeps its `assimilated.jsonl` line,
+    // so it is known and not asked, and a fresh answer that gives its id is dropped here.
+    let mut known_lessons: HashSet<String> = learn::lessons(&home.join("lessons.jsonl")).into_iter().map(|l| l.id).collect();
+    known_lessons.extend(crate::forget::Erased::read(&home).lessons);
     for d in &done {
         let fresh: Vec<&Lesson> = d.lessons.iter().filter(|l| !known_lessons.contains(&l.id)).collect();
         if append_jsonl(&home.join("lessons.jsonl"), &fresh).is_err() {
@@ -1247,6 +1250,33 @@ mod tests {
             8,
         );
         assert_eq!(changed.changed, ["docs/plan-retrospectives/X-1-plan-retrospective.md#prevention"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A lesson the store erased (forget.rs) is never imported again, though a reviewed plan gives its id.
+    #[test]
+    fn an_erased_lesson_is_never_imported_again() {
+        let root = temp("erased");
+        let dir = fixture(&root);
+        let base = root.join("store");
+        let calls = AtomicUsize::new(0);
+        let plan = root.join("plan.json");
+        let dry = run(
+            &Options { dir: dir.clone(), spec: Spec::default(), apply: false, plan: Some(plan.clone()), jobs: 1, target: Target::Source },
+            None,
+            &base,
+            &model(&calls),
+            5,
+        );
+        let gone = dry.done.iter().flat_map(|d| &d.lessons).next().unwrap().id.clone();
+        std::fs::create_dir_all(&base).unwrap();
+        let record = crate::forget::Record { kind: crate::forget::KIND, ms: 1, by: "ann@x".into(), lessons: vec![gone.clone()], ..Default::default() };
+        std::fs::write(base.join(crate::forget::FILE), format!("{}\n", serde_json::to_string(&record).unwrap())).unwrap();
+        let opts = Options { dir, spec: Spec::default(), apply: true, plan: Some(plan), jobs: 1, target: Target::Source };
+        let r = run(&opts, None, &base, &|_, _| panic!("the plan answers every chunk"), 6);
+        let stored: Vec<String> = learn::lessons(&base.join("lessons.jsonl")).into_iter().map(|l| l.id).collect();
+        assert_eq!((r.new_lessons, stored.len()), (3, 3), "{stored:?}");
+        assert!(!stored.contains(&gone));
         let _ = std::fs::remove_dir_all(root);
     }
 

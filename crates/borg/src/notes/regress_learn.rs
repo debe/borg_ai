@@ -43,15 +43,22 @@ fn list_episode(repo: &Path, commit: &str, id: &str) -> Result<(), String> {
 /// listed in the fix's note so `borg why` shows the lesson learned from it.
 fn learn_regrets(l: &Landed, git: &Git, scope: &Scope, found: &[Link], done: &mut Recorded) {
     let task = regress::session_file(l, "task").unwrap_or_default();
+    let wanted: std::collections::HashSet<String> = found.iter().filter(|x| x.strong()).map(regret::id_of).collect();
+    // Read on the first strong link: most calls have none.
+    let mut known: Option<regret::Held> = None;
     for link in found.iter().filter(|x| x.strong()) {
         let id = regret::id_of(link);
-        if regret::known(&scope.store, &id) {
+        let known = known.get_or_insert_with(|| regret::Held::read(&scope.store, &wanted));
+        if known.contains(&id) {
             continue;
         }
         let decision = reasoning::reasoning_for(l.repo, &scope.store, &scope.here, std::slice::from_ref(&link.commit)).remove(&link.commit);
         let e = regret::episode(link, decision.as_ref(), &fix_context(git, l, link, &task));
         match learn::record_episode_in(&scope.store, &e) {
-            Ok(()) => done.episodes += 1,
+            Ok(()) => {
+                known.insert(&id);
+                done.episodes += 1;
+            }
             Err(err) => done.errors.push(format!("{}: {err}", scope.store.display())),
         }
         done.errors.extend(list_episode(l.repo, &link.fix, &id).err());

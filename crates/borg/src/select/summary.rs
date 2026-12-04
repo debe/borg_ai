@@ -5,8 +5,10 @@
 //! (select/policy.rs).
 //!
 //! **The cache** `<store>/select-summary.json` sits beside the lessons file, local and never synced.
-//! `load` reads it and folds only the log's new tail (from `at`); a missing, corrupt or older cache, or
-//! a log shorter than `at` (rewritten), is rebuilt from the whole log in memory; `peek` (an early or
+//! `load` reads it and folds only the log's new tail (from `at`); a missing, corrupt or older cache, a
+//! log shorter than `at`, or one that is another file than the cache was folded from (`log`: an erase,
+//! forget.rs, renames a rewritten log into place, and a hook that read the old one may save after it),
+//! is rebuilt from the whole log in memory; `peek` (an early or
 //! `PostToolUse` hook) never rebuilds: the prior instead. Neither writes: `refresh` (the live check and
 //! the stop) loads and saves what it folded, and `refit` (`borg learn`) fits and saves. Any error is
 //! the prior, never a panic in a hook.
@@ -527,6 +529,13 @@ pub struct Summary {
     pub sv: u32,
     /// The bytes of `outcomes.jsonl` folded so far, and a hash chained over its lines.
     pub at: u64,
+    /// The log's file the fold read, by its inode: a cache of another file is never resumed. None for a
+    /// summary no read of the log made (a test's, a replay's), which is resumed as before. The inode
+    /// alone: the rename that replaces the log always brings a new one (forget.rs makes its temporary
+    /// file while the old log still exists), while the device number is given anew at a mount on some
+    /// filesystems (a btrfs subvolume, a macOS volume), which would discard every cache after a reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<u64>,
     /// The value model decisions draw from; the prior without data.
     #[serde(default)]
     pub fit: Fit,
@@ -583,6 +592,7 @@ impl Default for Summary {
         Summary {
             sv: SV,
             at: 0,
+            log: None,
             fit: Fit::default(),
             hash: String::new(),
             sessions: Vec::new(),
@@ -1393,34 +1403,39 @@ fn read(lessons: &Path, rebuild_ok: bool) -> Summary {
     read_at(lessons, rebuild_ok).0
 }
 
-/// `read`, and the `at` of the cache it resumed (None: none, or one it could not use).
+/// `read`, and the `at` of the cache it resumed (None: none, or one it could not use). The log is
+/// opened once: its length, its identity (`Summary::log`) and the bytes folded are of the same file.
 fn read_at(lessons: &Path, rebuild_ok: bool) -> (Summary, Option<u64>) {
-    let log = outcome::path_beside(lessons);
-    let len = std::fs::metadata(&log).map_or(0, |m| m.len());
+    use std::os::unix::fs::MetadataExt;
+    let log = std::fs::File::open(outcome::path_beside(lessons)).ok();
+    let meta = log.as_ref().and_then(|f| f.metadata().ok());
+    let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+    let id = meta.as_ref().map(MetadataExt::ino);
     let cached = std::fs::read(cache_path(lessons))
         .ok()
         .and_then(|b| serde_json::from_slice::<Summary>(&b).ok())
-        .filter(|s| s.sv == SV && s.at <= len && s.consistent());
+        .filter(|s| s.sv == SV && s.at <= len && s.log.is_none_or(|l| Some(l) == id) && s.consistent());
     let reverted = reverted_path(lessons).exists();
     let mut resumed = cached.as_ref().map(|s| s.at);
-    let Some(mut s) = cached.or_else(|| rebuild_ok.then(|| rebuild(lessons))) else {
+    let whole = || fold(&log.as_ref().and_then(|f| tail(f, 0)).unwrap_or_default(), Summary::default());
+    let Some(mut s) = cached.or_else(|| rebuild_ok.then(whole)) else {
         return (Summary { monitor: Monitor { reverted, ..Monitor::default() }, ..Summary::default() }, None);
     };
     if s.at < len {
-        match tail(&log, s.at) {
+        match log.as_ref().and_then(|f| tail(f, s.at)) {
             Some(text) => s = fold(&text, s),
-            None if rebuild_ok => (s, resumed) = (rebuild(lessons), None),
+            None if rebuild_ok => (s, resumed) = (whole(), None),
             None => (s, resumed) = (Summary::default(), None),
         }
     }
+    s.log = id;
     // The mark is the revert, not the cache's copy of it: removing the mark resumes learning (`REVERTED`).
     s.monitor.reverted = reverted;
     (s, resumed)
 }
 
-/// The log's bytes from `at`, or None when they cannot be read as text.
-fn tail(log: &Path, at: u64) -> Option<String> {
-    let mut f = std::fs::File::open(log).ok()?;
+/// The bytes of the log open as `f` from `at`, or None when they cannot be read as text.
+fn tail(mut f: &std::fs::File, at: u64) -> Option<String> {
     f.seek(std::io::SeekFrom::Start(at)).ok()?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes).ok()?;
@@ -1441,8 +1456,10 @@ pub fn save(lessons: &Path, s: &Summary) -> std::io::Result<()> {
 /// cannot be resumed), folded from the prior: no fit.
 #[must_use]
 pub fn rebuild(lessons: &Path) -> Summary {
-    let text = std::fs::read_to_string(outcome::path_beside(lessons)).unwrap_or_default();
-    fold(&text, Summary::default())
+    use std::os::unix::fs::MetadataExt;
+    let Ok(log) = std::fs::File::open(outcome::path_beside(lessons)) else { return Summary::default() };
+    let s = fold(&tail(&log, 0).unwrap_or_default(), Summary::default());
+    Summary { log: log.metadata().ok().map(|m| m.ino()), ..s }
 }
 
 /// `s` refitted (select/policy.rs `fit`) under an engineer's `budget` (pool tokens per session), with
@@ -1701,6 +1718,13 @@ mod tests {
         assert_eq!(kind_of(" {\"kind\":\"asked\"}"), None);
     }
 
+    /// `s` as a read of the log beside `lessons` returns it: with that file's identity (`Summary::log`).
+    fn of_log(lessons: &Path, s: Summary) -> Summary {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(outcome::path_beside(lessons)).unwrap();
+        Summary { log: Some(m.ino()), ..s }
+    }
+
     /// A temp store: its lessons file (never written) and the outcomes beside it.
     fn store(name: &str, text: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("borg-summary-{name}-{}", std::process::id()));
@@ -1715,7 +1739,8 @@ mod tests {
         let text = lines(&log());
         let half = text[..text.len() / 2].rfind('\n').unwrap() + 1;
         let lessons = store("load", &text[..half]);
-        let whole = fold(&text, Summary::default());
+        // The log is written in place below, so it stays the file the reads name.
+        let whole = of_log(&lessons, fold(&text, Summary::default()));
         // Saved at half the log, then the rest appended: loading folds only the tail.
         save(&lessons, &load(&lessons)).unwrap();
         std::fs::write(outcome::path_beside(&lessons), &text).unwrap();
@@ -1734,6 +1759,9 @@ mod tests {
         ahead.at += 1_000;
         save(&lessons, &ahead).unwrap();
         assert_eq!(load(&lessons), whole);
+        // A cache folded from another file of the log (forget.rs renames a rewritten one into place): rebuilt.
+        save(&lessons, &Summary { log: Some(0), ..whole.clone() }).unwrap();
+        assert_eq!((load(&lessons), peek(&lessons)), (whole.clone(), Summary::default()));
         // A cache that parses but points outside its tables is corrupt too: never indexed in a hook.
         let mut broken = whole.clone();
         broken.checks[1].first += 1;
@@ -2199,7 +2227,7 @@ mod tests {
         save(&lessons, &s).unwrap();
         assert_eq!(peek(&lessons).fell_back, s.fell_back);
         save(&lessons, &Summary { sv: 5, fell_back: Default::default(), ..s.clone() }).unwrap();
-        assert_eq!(load(&lessons), s);
+        assert_eq!(load(&lessons), of_log(&lessons, s));
         let _ = std::fs::remove_dir_all(lessons.parent().unwrap());
     }
 

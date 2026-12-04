@@ -90,9 +90,10 @@ impl Verdict {
 
 /// What the candidates of `store` hold, pending and judged, as a [`Known`]: of `session` only when given
 /// (a line naming no such text is skipped unparsed), and the judged file only for a session judged
-/// before (its marker, [`judged_marker`]). Never reads `episodes.jsonl`.
+/// before (its marker, [`judged_marker`]); with the store's erased episodes (forget.rs), so an erased
+/// prompt is never a candidate again. Never reads `episodes.jsonl`.
 pub fn known(store: &Path, session: Option<&str>) -> Known {
-    let mut k = Known::default();
+    let mut k = Known { erased: crate::forget::Erased::read(store), ..Known::default() };
     scan(&store.join(FILE), session, |line| add_pending(&mut k, line, session));
     if session.is_none_or(|s| judged_marker(store, s).exists()) {
         scan(&store.join(JUDGED_FILE), session, |line| add_judged(&mut k, line, session));

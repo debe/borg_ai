@@ -216,6 +216,12 @@ ask).
 - **A remote pair's first messages.** Until a remote node acknowledges one of a pair's messages, the pair
   is paced at 0.5.0's rate (one per 10 minutes); afterwards the window. Pair-local and from synced data
   by design; worth revisiting once 0.5 nodes are gone.
+- **An erase across the mesh.** `borg memory forget` erases a lesson or episode from this machine's
+  store ([Forgetting](learning.md#forgetting)); its record, `erased.jsonl`, stays local. Next: carry
+  the record to peers as a synced log (`borg/mesh/16`), so a received erase runs the same rewrite and
+  the removed lines' hashes refuse an old peer's copy; done when, after one sync, a scan of both nodes
+  finds 0 occurrences of the text. Then `--text`: a search for a phrase across the same files, the
+  message log and outside stores' notes, erasing every lesson and episode it is found in.
 - **A forged line stamp.** `now - ms` in the message log's expiry overflows in a debug build for a
   forged stamp near `i64::MIN` (release wraps and keeps the line). Changing it changes which lines every
   node keeps, so it needs a protocol decision.

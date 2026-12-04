@@ -96,6 +96,7 @@ pub const GROUPS: &[(&str, &[Command])] = &[
                     ("export [--json] [--absorbed] [--since DATE] [--dir DIR]", "each lesson's evidence, for a store outside borg to take over"),
                     ("absorb <id>... [--note TEXT]", "a lesson is held outside borg now: borg stops delivering it"),
                     ("release <id>...", "an absorbed lesson: borg delivers it again"),
+                    ("forget <id>... [--apply]", "erase lessons and episodes from this machine for good (a dry run without --apply)"),
                 ],
                 crate::memory_export::SUBS,
                 crate::memory_export::FLAGS,

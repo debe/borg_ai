@@ -29,7 +29,8 @@ serde.workspace = true
 # preserve_order: merging into settings.json keeps the engineer's key order (install.rs)
 # float_roundtrip: a float read back from the selection cache is the one written, so a hook's decision
 # replays bit for bit (select/summary.rs, `borg debug select` P1)
-serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+# raw_value: an outcome line `borg memory forget` clears text in keeps its other fields byte for byte (forget.rs)
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip", "raw_value"] }
 regex.workspace = true
 # the expert drone: its own process group, killed with borg (expert_route.rs)
 libc = "0.2"

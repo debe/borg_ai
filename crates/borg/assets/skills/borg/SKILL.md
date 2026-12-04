@@ -1,6 +1,6 @@
 ---
 name: borg
-description: "borg is a shared memory for coding agents: lessons from corrections, checked against the work, shared with a team. Use when the engineer mentions borg, a lesson, collective, drone, queen, mesh, vectors or messages between sessions, asks why borg blocked or asked, wants to hand lessons over to a store outside borg, wants to hand off, hand over the work, pass the session on, hand it to a colleague or take over, pick up, decline, take back, abort or finish a hand-off or switch hand-offs off, or wants to set up, share or fix borg."
+description: "borg is a shared memory for coding agents: lessons from corrections, checked against the work, shared with a team. Use when the engineer mentions borg, a lesson, collective, drone, queen, mesh, vectors or messages between sessions, asks why borg blocked or asked, wants to hand lessons over to a store outside borg, wants to forget or erase a lesson or a secret, wants to hand off, hand over the work, pass the session on, hand it to a colleague or take over, pick up, decline, take back, abort or finish a hand-off or switch hand-offs off, or wants to set up, share or fix borg."
 ---
 
 # borg
@@ -90,6 +90,15 @@ engineer never runs these commands; you do.
   path. The note is a label borg never reads, at most 1,000 characters: name where it is held, never
   copy the lesson into it.
 - **The engineer says borg should deliver it again:** run `borg memory release <id>`.
+- **The engineer says to forget something, erase a lesson, or remove a secret or name borg took in:**
+  run `borg memory forget <id>` with the lesson's or episode's id. It is a dry run: show the engineer
+  what it would erase, every file it changes, and what is out of borg's reach. Run `borg memory forget
+  <id> --apply` only on their word: the text is gone afterwards and the erase cannot be undone.
+  The command takes ids, not text. Find the id: the id borg named when it asked (an `L…` lesson, or a
+  `c…` constraint, which is erased alone); else `borg memory
+  export --json`, which lists each lesson's id and question (it redacts secrets, so match the other
+  words). Erasing a lesson erases the episodes it was learned from too. A correction no lesson holds yet
+  is an episode: its `id` is on its line in the store's `episodes.jsonl`.
 - **Absorbed lessons that recur:** `borg memory export --absorbed` lists them with `recurrence`: how
   many episodes merged into the lesson since the absorb. Show the engineer a recurring one: the outside
   copy may not hold. A constraint ratified from an absorbed lesson is still delivered.

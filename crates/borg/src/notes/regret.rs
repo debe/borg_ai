@@ -11,8 +11,6 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use serde_json::Value;
-
 use crate::learn::{self, Episode, regret};
 use crate::notes::links::{Link, Touched};
 use crate::notes::regress_diff::Hunk;
@@ -109,11 +107,42 @@ pub fn episode(l: &Link, decision: Option<&Excerpt>, fix: &FixContext) -> Episod
     }
 }
 
-/// Whether `store` holds an episode with this id already.
-#[must_use]
-pub fn known(store: &Path, id: &str) -> bool {
-    let text = std::fs::read_to_string(store.join("episodes.jsonl")).unwrap_or_default();
-    text.lines().filter(|l| l.contains(id)).filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|v| v["id"] == id)
+/// Of the episode ids a caller asks about, the ones a store holds or erased (forget.rs `Erased`), read
+/// once: an O(1) lookup per id after one streamed pass over `episodes.jsonl` (each line's id alone, one
+/// line in memory, kept only when asked about) and the erase records. A fix link still in git history,
+/// or a finding still in a workflow's log, never brings an erased episode back.
+#[derive(Debug, Default)]
+pub struct Held(std::collections::HashSet<String>);
+
+impl Held {
+    /// The ids of `wanted` that `store` holds or erased; `contains` answers for those alone.
+    #[must_use]
+    pub fn read(store: &Path, wanted: &std::collections::HashSet<String>) -> Self {
+        #[derive(serde::Deserialize)]
+        struct IdOf<'a> {
+            #[serde(borrow)]
+            id: std::borrow::Cow<'a, str>,
+        }
+        let mut ids = crate::forget::Erased::read(store).episodes;
+        crate::forget::each_line(&store.join("episodes.jsonl"), |l| {
+            if let Ok(e) = serde_json::from_str::<IdOf>(l)
+                && wanted.contains(&*e.id)
+            {
+                ids.insert(e.id.into_owned());
+            }
+        });
+        Held(ids)
+    }
+
+    #[must_use]
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+
+    /// `id`, just recorded.
+    pub fn insert(&mut self, id: &str) {
+        self.0.insert(id.to_string());
+    }
 }
 
 #[cfg(test)]

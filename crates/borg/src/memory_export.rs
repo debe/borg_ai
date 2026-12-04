@@ -466,14 +466,16 @@ pub fn interval(a: f64, b: f64, level: f64) -> (f64, f64) {
 // ---------------------------------------------------------------- the command
 
 /// `borg memory`'s subcommands and flags (completions.rs).
-pub const SUBS: &[&str] = &["export", "absorb", "release"];
-pub const FLAGS: &[&str] = &["--json", "--dir", "--absorbed", "--since", "--note"];
+pub const SUBS: &[&str] = &["export", "absorb", "release", "forget"];
+pub const FLAGS: &[&str] = &["--json", "--dir", "--absorbed", "--since", "--note", "--apply"];
 
 const USAGE: &str = "usage: borg memory export [--json] [--dir DIR] [--absorbed] [--since YYYY-MM-DD]
        borg memory absorb <id>... [--note TEXT] [--dir DIR] [--json]
        borg memory release <id>... [--dir DIR] [--json]
+       borg memory forget <lesson-id|episode-id>... [--dir DIR] [--apply]
   export: each lesson's evidence (0 tokens); absorb: a lesson is now held outside Borg, which stops
-  delivering it; release: Borg delivers it again";
+  delivering it; release: Borg delivers it again; forget: erases lessons and episodes from borg's store
+  on this machine, text and all, for good (a dry run without --apply)";
 
 /// The parsed arguments after the subcommand.
 #[derive(Debug, Default, PartialEq)]
@@ -484,6 +486,7 @@ struct Args<'a> {
     since: Option<&'a str>,
     json: bool,
     absorbed: bool,
+    apply: bool,
 }
 
 fn parse<'a>(args: &[&'a str]) -> Option<Args<'a>> {
@@ -493,6 +496,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Args<'a>> {
         match *w {
             "--json" => a.json = true,
             "--absorbed" => a.absorbed = true,
+            "--apply" => a.apply = true,
             "--dir" => a.dir = Some(it.next()?),
             "--note" => a.note = Some(it.next()?),
             "--since" => a.since = Some(it.next()?),
@@ -508,14 +512,15 @@ fn usage() -> i32 {
     2
 }
 
-/// `borg memory <export|absorb|release> ...`; the exit code.
+/// `borg memory <export|absorb|release|forget> ...`; the exit code.
 pub fn main(args: &[&str]) -> i32 {
     let Some((&sub, rest)) = args.split_first() else { return usage() };
     let Some(a) = parse(rest) else { return usage() };
     let valid = match sub {
-        "export" => a.ids.is_empty() && a.note.is_none(),
-        "absorb" => !a.ids.is_empty() && !a.absorbed && a.since.is_none(),
-        "release" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && a.note.is_none(),
+        "export" => a.ids.is_empty() && a.note.is_none() && !a.apply,
+        "absorb" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && !a.apply,
+        "release" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && a.note.is_none() && !a.apply,
+        "forget" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && a.note.is_none() && !a.json,
         _ => false,
     };
     if !valid {
@@ -540,6 +545,7 @@ pub fn main(args: &[&str]) -> i32 {
     };
     match sub {
         "export" => export_cmd(name, home, &a),
+        "forget" => crate::forget::main(name, home, &cwd, &a.ids, a.apply),
         _ => absorb_cmd(sub, home, &cwd, &a),
     }
 }

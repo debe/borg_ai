@@ -95,6 +95,12 @@ impl Finding {
         self.fixed == Fixed::Yes && self.verdict != Verdict::Rejected
     }
 
+    /// The id of the episode it becomes (`episode`): `V` + the finding's id, the dedupe key.
+    #[must_use]
+    pub fn episode_id(&self) -> String {
+        format!("V{}", self.id)
+    }
+
     /// The episode `borg learn` generalises with the review regret prompt (learn/regret.rs). Its id is
     /// `V` + the finding's id, the dedupe key; its engineer is whoever works in the finding's repo.
     /// Every text is redacted before it is written.
@@ -122,7 +128,7 @@ impl Finding {
             ..regret::Regret::default()
         };
         Episode {
-            id: format!("V{}", self.id),
+            id: self.episode_id(),
             ms: self.ms,
             repo: borg_trace::repo_key(&self.cwd).rsplit('/').next().unwrap_or_default().to_string(),
             session: self.session.clone(),
@@ -575,14 +581,20 @@ fn record<'a>(findings: impl Iterator<Item = &'a Finding>, cfg: Option<&Config>,
     let mut homes: Vec<PathBuf> = Vec::new();
     let mut recorded = 0;
     let mut engineers: BTreeMap<String, String> = BTreeMap::new();
-    for f in findings.filter(|f| f.strong()) {
+    let strong: Vec<&Finding> = findings.filter(|f| f.strong()).collect();
+    let wanted: std::collections::HashSet<String> = strong.iter().map(|f| f.episode_id()).collect();
+    // Each store's episodes read once, keeping only the findings' ids: a lookup per finding.
+    let mut held: BTreeMap<PathBuf, crate::notes::regret::Held> = BTreeMap::new();
+    for f in strong {
         let Route::Collective { home, .. } = collective::route(cfg, &f.cwd, base) else { continue };
         let engineer = engineers.entry(f.cwd.clone()).or_insert_with(|| learn::engineer(&f.cwd)).clone();
         let e = f.episode(&engineer);
-        if crate::notes::regret::known(&home, &e.id) {
+        let known = held.entry(home.clone()).or_insert_with(|| crate::notes::regret::Held::read(&home, &wanted));
+        if known.contains(&e.id) {
             continue;
         }
         if learn::record_episode_in(&home, &e).is_ok() {
+            known.insert(&e.id);
             recorded += 1;
             crate::stats::count(&home, crate::stats::REVIEW_FINDING, &f.session, |ev| {
                 ev.engineer = engineer.clone();
@@ -877,6 +889,28 @@ mod tests {
         assert_eq!(session("s1").0, 0);
         assert_eq!(record_session(&p, "../-w-app/s2", None, &store).0, 0);
         assert_eq!(record_session(&p, "", None, &store).0, 0);
+        let _ = std::fs::remove_dir_all(p);
+    }
+
+    /// A finding whose episode was erased (forget.rs) is never recorded again from the workflow's log,
+    /// and its statistics event with the fix subject goes with it.
+    #[test]
+    fn an_erased_finding_is_not_recorded_again() {
+        let p = temp("erased");
+        let fix = transcript("apply the findings", &[("Bash", json!({"command": "sed -i 's/a/b/' adapters/omp/borg.ts"}))], None);
+        write_run(&p, "s1", "wf_1", &[("a1", "review:concurrency", "Review", 10, review()), ("a3", "fix", "Fix", 30, fix)]);
+        let store = p.join("store");
+        let session = || record(scan(&claude_runs(&p, Some("s1"))).0.iter(), None, &store);
+        assert_eq!(session().0, 1);
+        let episodes = std::fs::read_to_string(store.join("episodes.jsonl")).unwrap();
+        let id = serde_json::from_str::<Episode>(episodes.lines().next().unwrap()).unwrap().id;
+        let subject = crate::stats::events(&store).into_iter().find(|e| e.kind == crate::stats::REVIEW_FINDING).unwrap().text;
+        assert_ne!(subject, "");
+        crate::forget::apply(&store, &[id.as_str()], "ann@example.com", 99).unwrap();
+        assert!(crate::notes::regret::Held::read(&store, &[id.clone()].into()).contains(&id));
+        assert_eq!(session().0, 0, "not recorded again");
+        assert!(!std::fs::read_to_string(store.join("episodes.jsonl")).unwrap().contains(&id));
+        assert!(!std::fs::read_to_string(store.join("stats").join("events.jsonl")).unwrap().contains(&subject));
         let _ = std::fs::remove_dir_all(p);
     }
 

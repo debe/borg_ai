@@ -305,7 +305,7 @@ fn main() {
         }
         ["vectors", rest @ ..] => std::process::exit(borg::vectors::main(rest)),
         ["debug", rest @ ..] => debug_cmd(rest),
-        // `borg memory export|absorb|release` (memory_export.rs); `borg debug memory` is the memory view.
+        // `borg memory export|absorb|release|forget` (memory_export.rs, forget.rs); `borg debug memory` is the memory view.
         ["memory", rest @ ..] => std::process::exit(borg::memory_export::main(rest)),
         ["setup", rest @ ..] => std::process::exit(borg::install::setup::main(rest)),
         ["completions", rest @ ..] => std::process::exit(borg::completions::main(rest)),
