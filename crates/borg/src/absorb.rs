@@ -32,7 +32,7 @@
 //! A record stamped further ahead of this clock than msg.rs `SKEW_MS` is ignored (`latest`), and a
 //! command is stamped after the records it sees (`stamp`), so a skewed or hand-written clock never
 //! makes an absorb that no release undoes. The mesh syncs the file signed and quarantined like the
-//! other logs (borg-mesh lines.rs `SYNCED`, protocol `borg/mesh/15`), and lets a peer's line in only
+//! other logs (borg-mesh lines.rs `SYNCED`, since protocol `borg/mesh/15`), and lets a peer's line in only
 //! when `written` accepts it, the check this module reads by.
 
 use std::collections::HashMap;

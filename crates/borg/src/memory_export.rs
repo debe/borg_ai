@@ -467,15 +467,18 @@ pub fn interval(a: f64, b: f64, level: f64) -> (f64, f64) {
 
 /// `borg memory`'s subcommands and flags (completions.rs).
 pub const SUBS: &[&str] = &["export", "absorb", "release", "forget"];
-pub const FLAGS: &[&str] = &["--json", "--dir", "--absorbed", "--since", "--note", "--apply"];
+pub const FLAGS: &[&str] = &["--json", "--dir", "--absorbed", "--since", "--note", "--apply", "--text"];
 
 const USAGE: &str = "usage: borg memory export [--json] [--dir DIR] [--absorbed] [--since YYYY-MM-DD]
        borg memory absorb <id>... [--note TEXT] [--dir DIR] [--json]
        borg memory release <id>... [--dir DIR] [--json]
        borg memory forget <lesson-id|episode-id>... [--dir DIR] [--apply]
+       borg memory forget --text PHRASE|- [--dir DIR] [--apply]
   export: each lesson's evidence (0 tokens); absorb: a lesson is now held outside Borg, which stops
   delivering it; release: Borg delivers it again; forget: erases lessons and episodes from borg's store
-  on this machine, text and all, for good (a dry run without --apply)";
+  on this machine, text and all, for good (a dry run without --apply), and in a team collective the
+  members erase the team lessons and synced lines too; --text: everything holding the phrase,
+  case-insensitive (- reads it from stdin, out of the shell's history)";
 
 /// The parsed arguments after the subcommand.
 #[derive(Debug, Default, PartialEq)]
@@ -484,6 +487,8 @@ struct Args<'a> {
     dir: Option<&'a str>,
     note: Option<&'a str>,
     since: Option<&'a str>,
+    /// `forget --text`: the phrase, or `-` for stdin.
+    text: Option<&'a str>,
     json: bool,
     absorbed: bool,
     apply: bool,
@@ -500,6 +505,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Args<'a>> {
             "--dir" => a.dir = Some(it.next()?),
             "--note" => a.note = Some(it.next()?),
             "--since" => a.since = Some(it.next()?),
+            "--text" => a.text = Some(it.next()?),
             w if w.starts_with("--") => return None,
             w => a.ids.push(w),
         }
@@ -517,10 +523,11 @@ pub fn main(args: &[&str]) -> i32 {
     let Some((&sub, rest)) = args.split_first() else { return usage() };
     let Some(a) = parse(rest) else { return usage() };
     let valid = match sub {
-        "export" => a.ids.is_empty() && a.note.is_none() && !a.apply,
-        "absorb" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && !a.apply,
-        "release" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && a.note.is_none() && !a.apply,
-        "forget" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && a.note.is_none() && !a.json,
+        "export" => a.ids.is_empty() && a.note.is_none() && !a.apply && a.text.is_none(),
+        "absorb" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && !a.apply && a.text.is_none(),
+        "release" => !a.ids.is_empty() && !a.absorbed && a.since.is_none() && a.note.is_none() && !a.apply && a.text.is_none(),
+        // Ids or a phrase, never both.
+        "forget" => a.ids.is_empty() == a.text.is_some() && !a.absorbed && a.since.is_none() && a.note.is_none() && !a.json,
         _ => false,
     };
     if !valid {
@@ -545,7 +552,10 @@ pub fn main(args: &[&str]) -> i32 {
     };
     match sub {
         "export" => export_cmd(name, home, &a),
-        "forget" => crate::forget::main(name, home, &cwd, &a.ids, a.apply),
+        "forget" => match a.text {
+            Some(text) => crate::forget::main_text(name, home, &cwd, text, a.apply),
+            None => crate::forget::main(name, home, &cwd, &a.ids, a.apply),
+        },
         _ => absorb_cmd(sub, home, &cwd, &a),
     }
 }
@@ -1049,5 +1059,11 @@ mod tests {
         );
         assert_eq!(parse(&["--since"]), None);
         assert_eq!(parse(&["--frobnicate"]), None);
+        assert_eq!(parse(&["--text", "a secret", "--apply"]), Some(Args { text: Some("a secret"), apply: true, ..Args::default() }));
+        assert_eq!(parse(&["--text"]), None, "--text wants its phrase");
+        // Ids or a phrase, never both; never for the other commands.
+        assert_eq!(main(&["forget", "L1", "--text", "x"]), 2);
+        assert_eq!(main(&["forget"]), 2);
+        assert_eq!(main(&["export", "--text", "x"]), 2);
     }
 }

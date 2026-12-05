@@ -4,7 +4,9 @@
 //! side stamps its lines and offers what it holds (`offered`), both reconcile in memory (recon.rs) and
 //! hand each other their `Lines` frames (`frame`), as JSON as the wire carries them, which the other
 //! merges (`Store::store_lines`), and presence goes both ways (live.rs). The network is what this
-//! replaces: iroh itself is not under test here.
+//! replaces: iroh itself is not under test here. An erase made with `borg memory forget --apply` goes
+//! the same way over every synced log (`session_all`), and is applied after the session as a node
+//! applies it (sync/erases.rs).
 
 // Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -186,7 +188,7 @@ fn session(a: &Machine, b: &Machine) -> (Report, Report) {
     b.store().stamp().unwrap();
     let (oa, ob) = (a.cache.origins(&a.home), b.cache.origins(&b.home));
     let now = borg::learn::now_ms();
-    let offer = |m: &Machine, o: &Index, held: &Membership| sync::offered(&m.log(), m.cache.log(&m.log()), o, held, now, false);
+    let offer = |m: &Machine, o: &Index, held: &Membership| sync::offered(&m.log(), m.cache.log(&m.log()), o, held, &lines::Deny::load(&m.home), now, false);
     let (sa, sb) = (offer(a, &oa, &ma), offer(b, &ob, &mb));
     let (mut ra, mut rb) = (Recon::new(sa.set()), Recon::new(sb.set()));
     loop {
@@ -216,6 +218,59 @@ fn session(a: &Machine, b: &Machine) -> (Report, Report) {
         at_b.presence += live::receive(&b.home, &mb, &b.key(), pa, now).unwrap();
     }
     (at_a, at_b)
+}
+
+/// One sync session between `a` and `b` over every synced log (lines.rs `SYNCED`), as a session on
+/// `borg/mesh/16` steps through them: each side stamps, offers what it holds less what the erases took,
+/// both reconcile, hand over the frames and store what they got. Then each applies the erases it received
+/// (sync/erases.rs `applied`), after the session as a node does. Returns what `a` and `b` stored.
+fn session_all(a: &Machine, b: &Machine) -> (Report, Report) {
+    let held = |m: &Machine| Membership::load(&m.home).unwrap().unwrap();
+    let (ma, mb) = (held(a), held(b));
+    a.store().stamp().unwrap();
+    b.store().stamp().unwrap();
+    let now = borg::learn::now_ms();
+    let (mut at_a, mut at_b) = (Report::default(), Report::default());
+    for file in lines::SYNCED {
+        let (oa, ob) = (a.cache.origins(&a.home), b.cache.origins(&b.home));
+        let offer = |m: &Machine, o: &Index, held: &Membership| {
+            let path = m.home.join(file);
+            sync::offered(&path, m.cache.log(&path), o, held, &lines::Deny::load(&m.home), now, false)
+        };
+        let (sa, sb) = (offer(a, &oa, &ma), offer(b, &ob, &mb));
+        let (mut ra, mut rb) = (Recon::new(sa.set()), Recon::new(sb.set()));
+        loop {
+            let (x, y) = (ra.message(), rb.message());
+            let done = ra.absorb(&x, y.clone()).unwrap();
+            assert_eq!(rb.absorb(&y, x).unwrap(), done, "both sides close in the same round");
+            if done {
+                break;
+            }
+        }
+        let (to_b, to_a) = (wire(sync::frame(&sa, &oa, ra.give.iter())), wire(sync::frame(&sb, &ob, rb.give.iter())));
+        a.store().store_lines(&a.home.join(file), to_a, &ra.want, &ma, None, &mut at_a).unwrap();
+        b.store().store_lines(&b.home.join(file), to_b, &rb.want, &mb, None, &mut at_b).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let after = |m: &Machine, r: Report| rt.block_on(sync::erases::applied(&m.home, &m.work().display().to_string(), Ok(r))).unwrap();
+    (after(a, at_a), after(b, at_b))
+}
+
+/// Every file under `dir` whose bytes hold `needle`.
+fn holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if std::fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())) {
+                found.push(p);
+            }
+        }
+    }
+    found
 }
 
 /// What `received`, `rejected` and `presence` of a report say.
@@ -319,7 +374,15 @@ fn a_claude_session_and_an_opencode_session_converse_across_two_nodes() {
     // Nor does A offer it, held and stamped as its own.
     std::fs::OpenOptions::new().append(true).open(a.log()).unwrap().write_all(format!("{claim}\n").as_bytes()).unwrap();
     a.store().stamp().unwrap();
-    let offer = sync::offered(&a.log(), a.cache.log(&a.log()), &a.cache.origins(&a.home), &Membership::load(&a.home).unwrap().unwrap(), now, false);
+    let offer = sync::offered(
+        &a.log(),
+        a.cache.log(&a.log()),
+        &a.cache.origins(&a.home),
+        &Membership::load(&a.home).unwrap().unwrap(),
+        &lines::Deny::load(&a.home),
+        now,
+        false,
+    );
     assert!(!offer.contains_key(&lines::hash(&claim)) && offer.iter().any(|(_, l)| l.contains(&three)), "A offers its tell, not the claim");
 
     let _ = std::fs::remove_dir_all(&a.root);
@@ -540,4 +603,144 @@ fn a_declined_ask_stays_the_owners() {
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("took back"), "{out}");
     p.clean();
+}
+
+/// A lesson erased on node A with `borg memory forget --apply` is erased on node B after one sync: no
+/// file of B's holds its text, B's hooks never deliver it again, and B refuses it when an older member
+/// offers any version of it again (by its line's hash, and by its id). An erase signed by an `observe`
+/// member is refused and counted. A personal lesson's erase never leaves A.
+#[test]
+fn a_lesson_erased_on_one_node_is_erased_on_the_other() {
+    const SECRET: &str = "zebra-7319";
+    let (a, b) = (Machine::new("erase-a"), Machine::new("erase-b"));
+    let (old, watcher) = (Identity::load_or_create(&a.root.join("old")).unwrap(), Identity::load_or_create(&a.root.join("watcher")).unwrap());
+    let mut m = Membership::found(COLLECTIVE, &a.me);
+    m.invite(&a.me, &b.key(), "member").unwrap();
+    m.invite(&a.me, &old.public(), "member").unwrap();
+    m.invite(&a.me, &watcher.public(), "observe").unwrap();
+    m.save(&a.home).unwrap();
+    m.save(&b.home).unwrap();
+    // Scoped to the system the prompt names, so the prompt delivers it early (borg hook.rs `early`).
+    let lesson = |id: &str, version: u32, q: &str| {
+        json!({"id": id, "origin_ms": 1, "version": version, "scope": ["Orion"], "question": q, "consequence": "the budget token is lost"}).to_string()
+    };
+    let secret = lesson("Lsecret", 1, &format!("Does the Orion net drain the budget place with {SECRET} instead of a reset arc?"));
+    let kept = json!({"id": "Lkept", "origin_ms": 1, "question": "Do retries use jittered backoff, never a fixed delay?"}).to_string();
+    // Others on words of their own, so the prompt's words pick the secret one out (bm25).
+    let others: String = ["websocket", "tomatoes", "invoices", "telescope", "glaciers"]
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            json!({"id": format!("G{i}"), "origin_ms": 1, "question": format!("Did I check the {w} handling for the {w} edge case?")}).to_string() + "\n"
+        })
+        .collect();
+    std::fs::write(a.home.join("lessons.jsonl"), format!("{secret}\n{kept}\n{others}")).unwrap();
+    std::fs::write(a.home.join(borg::reach::PERSONAL_FILE), lesson("Pmine", 1, "my private habit quokka-42") + "\n").unwrap();
+    session_all(&a, &b);
+    assert!(!holding(&b.home, SECRET).is_empty(), "the lesson reached B");
+    let delivered = |session: &str| {
+        let (code, out, err) = b.borg(&["hook", "claude", "prompt"], &[("BORG_PREFILTER", "off")], &b.claude_prompt(session).to_string());
+        assert_eq!(code, Some(0), "{err}");
+        out
+    };
+    let before = delivered("s-before");
+    assert!(before.contains(SECRET), "B delivers it before the erase: {before}");
+
+    // A erases it, and its personal lesson; one sync.
+    for id in ["Lsecret", "Pmine"] {
+        let (code, out, err) = a.borg(&["memory", "forget", id, "--apply"], &[], "");
+        assert_eq!(code, Some(0), "{out}{err}");
+    }
+    assert!(holding(&a.root, SECRET).is_empty() && holding(&a.root, "quokka-42").is_empty());
+    let (at_a, at_b) = session_all(&a, &b);
+    assert_eq!((at_a.erased, at_b.erased), (0, 1), "B erased the lesson after the session");
+    assert_eq!(holding(&b.root, SECRET), Vec::<PathBuf>::new(), "no file of B's holds its text");
+    assert!(!holding(&b.home, "Lkept").is_empty(), "the rest stays");
+    assert!(!delivered("s-after").contains(SECRET), "never delivered again");
+    // The personal lesson's erase stayed on A: nothing of it is offered, and B holds nothing of it.
+    let offered = sync::offered(
+        &a.home.join(lines::ERASED),
+        a.cache.log(&a.home.join(lines::ERASED)),
+        &a.cache.origins(&a.home),
+        &m,
+        &lines::Deny::load(&a.home),
+        borg::learn::now_ms(),
+        false,
+    );
+    assert!(offered.iter().all(|(_, l)| !l.contains("Pmine")), "A offers no record of the personal erase");
+    assert!(holding(&b.root, "Pmine").is_empty(), "B holds nothing of it");
+
+    // An older member, which never got the erase, offers the lesson again: the version A erased (by its
+    // hash) and a newer one it wrote since (by the lesson's id). Both refused.
+    let newer = lesson("Lsecret", 2, &format!("Does the Orion net still drain the budget place with {SECRET}?"));
+    let now = borg::learn::now_ms();
+    let signed = |who: &Identity, l: &str| Signed { origin: Origin::new(who, &lines::hash(l), now), line: l.to_string() };
+    let got = vec![signed(&old, &secret), signed(&old, &newer)];
+    let want = got.iter().map(|s| lines::hash(&s.line)).collect();
+    let mut r = Report::default();
+    b.store().store_lines(&b.home.join("lessons.jsonl"), wire(got), &want, &m, None, &mut r).unwrap();
+    assert_eq!((r.received, r.rejected), (0, 2), "both versions refused");
+    assert_eq!(holding(&b.root, SECRET), Vec::<PathBuf>::new());
+
+    // An observer's erase of the kept lesson: refused and counted.
+    let erase = json!({"kind": "erase", "ms": now, "by": "watcher@x", "lessons": ["Lkept"], "episodes": [], "hashes": [], "mesh": true}).to_string();
+    let want = [lines::hash(&erase)].into_iter().collect();
+    let mut r = Report::default();
+    b.store().store_lines(&b.home.join(lines::ERASED), wire(vec![signed(&watcher, &erase)]), &want, &m, None, &mut r).unwrap();
+    assert_eq!((r.received, r.rejected, r.refused_erases), (0, 1, 1));
+    assert!(!std::fs::read_to_string(b.home.join(lines::ERASED)).unwrap().contains("watcher@x"));
+    assert!(borg::forget::Erased::read(&b.home).unapplied().is_empty(), "nothing to apply");
+    for m in [a, b] {
+        let _ = std::fs::remove_dir_all(&m.root);
+    }
+}
+
+/// A message holding a phrase, erased on node A with the real `borg memory forget --text - --apply` (the
+/// phrase on stdin, in another case), is erased on node B after one sync, by its hash: no file of either
+/// node holds the phrase, the other message stays, and B refuses the message when it is offered again.
+/// The dry run never prints the phrase to a pipe, and a phrase found nowhere exits 1.
+#[test]
+fn a_message_erased_by_text_on_one_node_is_erased_on_the_other() {
+    const PHRASE: &str = "Zebra Project";
+    let (a, b) = (Machine::new("text-a"), Machine::new("text-b"));
+    let mut m = Membership::found(COLLECTIVE, &a.me);
+    m.invite(&a.me, &b.key(), "member").unwrap();
+    m.save(&a.home).unwrap();
+    m.save(&b.home).unwrap();
+    a.tell(&["collective", "the", "Zebra", "Project", "ships", "friday"], &[]).unwrap();
+    b.tell(&["collective", "the", "release", "is", "monday"], &[]).unwrap();
+    session_all(&a, &b);
+    let said = std::fs::read_to_string(b.home.join(borg::msg::FILE)).unwrap().lines().find(|l| l.contains(PHRASE)).map(str::to_string);
+    let said = said.expect("the message reached B");
+
+    let forget = |extra: &[&str], phrase: &str| {
+        let args: Vec<&str> = ["memory", "forget", "--text", "-"].into_iter().chain(extra.iter().copied()).collect();
+        a.borg(&args, &[], phrase)
+    };
+    let (code, out, err) = forget(&[], "zebra PROJECT\n");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("messages.jsonl: 1 line(s)") && out.contains("phrase: not shown"), "{out}");
+    assert!(!out.to_lowercase().contains("zebra") && !err.to_lowercase().contains("zebra"), "the phrase is never printed to a pipe: {out}{err}");
+    let (code, out, err) = forget(&["--apply"], "zebra PROJECT\n");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(holding(&a.root, PHRASE), Vec::<PathBuf>::new(), "no file of A's holds it");
+
+    session_all(&a, &b);
+    assert_eq!(holding(&b.root, PHRASE), Vec::<PathBuf>::new(), "no file of B's holds it");
+    assert!(!holding(&b.home, "monday").is_empty(), "the other message stays");
+    assert!(borg::forget::Erased::read(&b.home).unapplied().is_empty(), "applied");
+    // A peer that never got the erase offers the message again: refused by its hash.
+    let now = borg::learn::now_ms();
+    let got = vec![Signed { origin: Origin::new(&a.me, &lines::hash(&said), now), line: said.clone() }];
+    let want = [lines::hash(&said)].into_iter().collect();
+    let mut r = Report::default();
+    b.store().store_lines(&b.home.join(borg::msg::FILE), wire(got), &want, &m, None, &mut r).unwrap();
+    assert_eq!((r.received, r.rejected), (0, 1), "refused");
+    assert_eq!(holding(&b.root, PHRASE), Vec::<PathBuf>::new());
+
+    let (code, out, _) = forget(&[], "no such words anywhere\n");
+    assert_eq!(code, Some(1), "{out}");
+    for m in [a, b] {
+        let _ = std::fs::remove_dir_all(&m.root);
+    }
 }

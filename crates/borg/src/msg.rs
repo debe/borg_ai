@@ -1319,6 +1319,16 @@ pub fn steer_right(home: &Path, me: &str) -> Result<steer::Role, NoSteer> {
     }
 }
 
+/// This node's role in the held membership (its key, `node`, among the members), read unverified as
+/// `steer_right` reads it; None without a membership, when it cannot be read, or when it does not list
+/// this node.
+#[must_use]
+pub fn role_here(home: &Path) -> Option<String> {
+    let held: Held = serde_json::from_str(&std::fs::read_to_string(membership_path(home)).ok()?).ok()?;
+    let me = node(home);
+    held.members.into_iter().find(|k| k.key == me).map(|k| k.role)
+}
+
 pub fn path(home: &Path) -> PathBuf {
     home.join(FILE)
 }

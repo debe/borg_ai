@@ -449,8 +449,10 @@ two members; decision → fix links; presence for `borg top` (harness, email, re
 line of your latest prompt, touched paths); redacted messages between sessions, pauses, resumes and
 vetoes among them, and which messages a session was shown (the acknowledgements that pace them); the
 signed member list; daily usage counts per engineer; outcomes with session, repo and regret hashed
-(`BORG_SHARE_OUTCOMES=off` keeps them local); and ratified constraints (the invariant, its lesson and who
-ratified it, never the veto's words). With each drone's presence go its machine's borg version,
+(`BORG_SHARE_OUTCOMES=off` keeps them local); ratified constraints (the invariant, its lesson and who
+ratified it, never the veto's words); and, for an erase of team lessons or synced lines (`borg memory
+forget`), the team's record (who erased and when, the team lessons' and constraints' ids, the hashes of
+the lines removed, never text). With each drone's presence go its machine's borg version,
 hostname, the git `user.name` of the engineers of its drones (so others see names, not emails) and the
 repos it holds clones of (hashes of their remote URLs, and the clones' names); and, when you hand work
 off, its redacted offer line (note, the brief's head, repo name, remote URL without credentials, branch,
@@ -474,10 +476,23 @@ and your correction (`BORG_CUES=off` asks none).
 Redaction (`redact` in `crates/borg/src/notes.rs`) strips tokens, keys, passwords and `.env` values from
 excerpts, presence and messages. Lessons skip it: the model writes them as general questions, but read
 `lessons.jsonl` before you share a collective that handled secrets. A lesson or correction that took in
-a secret by accident is removed with `borg memory forget <id>`: its text goes from the store's lessons,
-episodes, logs and backups. The coding harness's own transcript of the session keeps it, and so do the
-peers of a collective that syncs and messages to or from the session until they expire; the dry run
-lists [what it cannot reach](https://github.com/debe/borg_ai/blob/main/docs/learning.md#what-it-cannot-reach).
+a secret by accident is removed with `borg memory forget <id>`, or with `borg memory forget --text -`
+by the secret itself (read from stdin): its text goes from the store's lessons, episodes, logs and
+backups (their text: ids, hashes, email addresses and repo names in a record are bookkeeping, and not searched; a session's state is searched whole). In a collective that syncs, the erase travels to the members, which erase
+it too and refuse it from then on. By text, the phrase does not travel: the members drop the same team
+lessons and synced lines (and the episode a veto you sent to their drones in the last 7 days made of your
+words), not their own copies of the phrase, so run the same erase on each member; a member on an older borg keeps it until it is upgraded (`borg status` names
+it), and an `observe` member's erase stays on its machine, also once it is made a writer. A personal lesson that was never on the team keeps its id and episodes on your machine: the members drop only the synced lines its erase removed (a constraint ratified from it, by id; a reasoning excerpt of its episodes, by hash). One withdrawn from the team (`borg reach` to personal) keeps a tombstone in the synced `lessons.jsonl`, so its id travels and the members erase the team versions they still hold; the dry run says which ids travel. The coding harness's own transcript of the
+session keeps it, and so do messages to or from the session until they expire (unless they hold the
+phrase of an erase by text). By text, a session still running whose transcript holds the phrase brings
+it back as a new correction at its next turn end: end such sessions, then run the erase again. So does
+a member's synced line holding the phrase that has not reached your machine yet (a new team lesson or
+version, a constraint, a message, a team outcome, an absorb, or a reasoning excerpt your machine keeps
+as a replica or fetches): its next sync stores it here, so run the
+erase on each member first, then here again. Names
+and emails in borg's bookkeeping (repo, clone and collective names, the statistics rollups) are not
+searched. The dry run lists [what
+it cannot reach](https://github.com/debe/borg_ai/blob/main/docs/learning.md#what-it-cannot-reach).
 
 **Hooks fail open.** A missing binary, a crash, an invalid config, an unreachable model or a locked index
 lets the agent continue untouched. A turn-end call that fails ends the turn without questions, and

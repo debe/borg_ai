@@ -96,7 +96,11 @@ pub const GROUPS: &[(&str, &[Command])] = &[
                     ("export [--json] [--absorbed] [--since DATE] [--dir DIR]", "each lesson's evidence, for a store outside borg to take over"),
                     ("absorb <id>... [--note TEXT]", "a lesson is held outside borg now: borg stops delivering it"),
                     ("release <id>...", "an absorbed lesson: borg delivers it again"),
-                    ("forget <id>... [--apply]", "erase lessons and episodes from this machine for good (a dry run without --apply)"),
+                    (
+                        "forget <id>... [--apply]",
+                        "erase lessons and episodes for good (a dry run without --apply); a team collective's members erase the team's too",
+                    ),
+                    ("forget --text PHRASE|- [--apply]", "erase everything holding a phrase (- reads it from stdin)"),
                 ],
                 crate::memory_export::SUBS,
                 crate::memory_export::FLAGS,

@@ -50,7 +50,9 @@
 //!
 //! **The erase** ([`exclusive`]) polls for at most [`ERASE_WAIT`], then fails with [`FenceError::Busy`]:
 //! busy, try again. It holds the fence of every directory it rewrites in, sorted, for its whole rewrite;
-//! forget.rs takes them all within one [`ERASE_WAIT`]. The mesh's quarantine (borg-mesh origin.rs
+//! forget.rs takes them all within one [`ERASE_WAIT`]. Under them it takes one lock more, the messages'
+//! (`messages.jsonl`'s), around that log's rewrite: the messages' writers append under it, unfenced. The
+//! mesh's quarantine (borg-mesh origin.rs
 //! `quarantine`) takes its store's fence exclusive the same way, for one log's read and rename (a synced
 //! log or the reasoning), and the log's own lock inside it: the messages' writers append under that
 //! lock, unfenced, and every other such log's writers under the fence. For the lessons it takes their
@@ -67,8 +69,9 @@
 //! that took them. A thread that holds a fence shared cannot take it exclusive ([`FenceError::Upgrade`]).
 //!
 //! **Lock order.** Only an erase and the mesh's quarantine take a fence exclusive. The erase takes only
-//! fences (sorted by directory), no other lock, while it holds them. The quarantine holds one fence and,
-//! under it, the lock of the log it rewrites (not the lessons': it takes theirs before the fence). A
+//! fences (sorted by directory) and, under them, the messages' lock while it rewrites that log. The
+//! quarantine holds one fence and, under it, the lock of the log it rewrites (not the lessons': it takes
+//! theirs before the fence). A
 //! writer takes the fence before its file locks:
 //! live.rs `fenced`, the transcript sweep (the `.swept` file's fence, then its lock), moves.rs
 //! `with_locks` (as `borg learn`: the stores' lessons' locks first, then the fences, then the
@@ -83,8 +86,9 @@
 //! the mesh's `store_messages`, which appends the origin records of a peer's messages under the
 //! messages' lock, ends that sync session with the error, nothing written, and the peer offers the
 //! lines again at the next round).
-//! None of that can form a cycle: shared holders never block each other, an erase holds no file lock,
-//! and the quarantine waits under its fence only for a log's lock, whose holder never waits for a fence
+//! None of that can form a cycle: shared holders never block each other, an erase holds no file lock but
+//! the messages' (taken last), and the erase and the quarantine wait under their fences only for a log's
+//! lock, whose holder never waits for a fence
 //! (one taken under a counted lock tries once; the lessons' lock, whose holder may wait, it takes
 //! before its fence, and polls the fence for at most [`ERASE_WAIT`] under it). The commands that wait
 //! under a lessons' lock (`borg learn`, `borg memory absorb`, a move, the quarantine) take it before

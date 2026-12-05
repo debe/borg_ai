@@ -27,6 +27,10 @@ pub const ANNOUNCE_PREFIX: &str = "borg/mesh/";
 /// Per spoken session protocol, newest first: what a member on an older one misses. Each protocol
 /// bump adds its line here (borg-mesh sync.rs test `every_spoken_protocol_has_a_note`).
 pub const NOTES: &[(u32, &str)] = &[
+    (
+        16,
+        "erases (erased.jsonl) don't reach members on /15 or older; they keep the erased lines (lessons, constraints, reasoning excerpts, messages, team outcomes, absorbs) and offer them again, which members on /16 refuse",
+    ),
     (15, "absorbs (absorbed.jsonl) don't sync with members on /14 or older; they keep delivering lessons the team absorbed"),
     (
         14,
@@ -35,6 +39,11 @@ pub const NOTES: &[(u32, &str)] = &[
     (13, "messages don't sync with members on /12; their drones see no tell, ask, pause, resume or veto from the team"),
     (12, "members on /11 or older don't sync at all; nothing reaches them"),
 ];
+
+/// Protocol: the first session protocol that carries erases (borg-mesh lines.rs `ERASED`, forget.rs
+/// `travels`): a member whose last session ran on an older one has not carried an erase
+/// (forget.rs `uncarried`).
+pub const ERASES: u32 = 16;
 
 /// Display: the one-line install for a machine without `borg update` (scripts/install.sh).
 pub const INSTALL_SH: &str = "curl -fsSL https://raw.githubusercontent.com/debe/borg_ai/main/scripts/install.sh | sh";
@@ -307,10 +316,11 @@ mod tests {
     #[test]
     fn notes_are_newest_first_and_missed_oldest_first() {
         assert!(NOTES.windows(2).all(|w| w[0].0 > w[1].0), "one line per protocol, newest first");
-        assert_eq!(note(15), Some(NOTES[0].1));
+        assert_eq!(note(16), Some(NOTES[0].1));
         assert_eq!(note(3), None);
-        assert_eq!(missed(13, 15).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [14, 15]);
-        assert!(missed(15, 15).is_empty());
+        assert_eq!(missed(13, 16).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [14, 15, 16]);
+        assert!(missed(16, 16).is_empty());
+        assert!(ERASES <= current() && note(ERASES).is_some_and(|n| n.starts_with("erases")), "the protocol that brought erases says so");
         assert_eq!(number("borg/mesh/14"), Some(14));
         assert_eq!(number("borg/join/1"), None);
     }

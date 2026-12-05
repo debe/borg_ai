@@ -238,6 +238,9 @@ fn print_status(t: &Targets) {
         let (absorbed, recurred) = crate::memory_export::summary(home);
         println!("  absorbed     {absorbed}, recurred {recurred}");
         println!("  episodes     {}", s.episodes);
+        if let Some(l) = crate::forget::stopped_line(home, name) {
+            println!("  erase        {l}");
+        }
         println!("  outcomes     {}", s.outcomes);
         println!("  queen open   {}", crate::queen::open(home).len());
         println!("  trust        {}", crate::trust::summary(home));
@@ -309,6 +312,9 @@ fn print_status(t: &Targets) {
     for r in routes.iter().filter(|r| collective::may_sync(r)) {
         let Route::Collective { name, home, .. } = r else { continue };
         for l in crate::update::member_lines(home) {
+            println!("  {name:<12} {l}");
+        }
+        for l in crate::update::erase_lines(home, learn::now_ms()) {
             println!("  {name:<12} {l}");
         }
     }

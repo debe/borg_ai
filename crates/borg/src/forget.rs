@@ -58,13 +58,98 @@
 //!   it names that log's inode (select/summary.rs `Summary::log`, facts.rs's checkpoint) and is never
 //!   resumed. The vector index is dropped and rebuilt when it holds an erased lesson. `reach-plan.json` is
 //!   deleted when it names one. `mesh/origins.jsonl` loses the records of the synced lines removed.
+//! - The synced logs no id rule changes, `outcomes-team.jsonl` (outcome.rs `TEAM_FILE`), `messages.jsonl`
+//!   (msg.rs `FILE`) and `absorbed.jsonl` (absorb.rs `FILE`), and every synced log the rules above pass
+//!   (`lessons.jsonl`, the constraints, the reasoning, the mesh's quarantine), and their copies beside
+//!   them: a line whose hash an erase named goes, whatever its rule (a peer's erase, `apply_received`, or
+//!   one stopped midway; only a synced log's own hashes go into the record); and by text
+//!   ("By text"), a line holding the phrase.
 //!
-//! **The record.** Once every rewrite succeeded, the erase appends one line to `erased.jsonl` ([`FILE`];
-//! local in this release): `{"kind": "erase", "ms", "by", "lessons", "episodes": [{"id", "session", "ms",
-//! "words", "from_call"?, "prompt"?}], "hashes", "at"?}`. It holds no text: the erase's time and
-//! engineer, the ids, each episode's session, time and words key (learn.rs `words_key`), the blake3 of
-//! every synced-log line removed (borg-mesh lines.rs `hash`), and `at`, the outcome log's length right
-//! after its rewrite. The time is the run's, or one past the latest erase's the store held when it
+//! **By text.** `borg memory forget --text <phrase>` ([`Phrase`]: case-insensitive by Unicode simple
+//! case folding, ASCII included, matched as the phrase stands and as a JSON string holds it, the
+//! escapes `serde_json` writes; a `\u` escape of a non-ASCII character, which it never writes, is not
+//! matched; the whitespace between two words, a line end, a tab or a run of spaces, matches any run of
+//! whitespace or control characters, as text or escaped, so a message or statistics event that flattened
+//! it still matches; a state file is also searched across its lines, `Phrase::spanning`) first searches
+//! every file above but a rewrite's leftover, one pass each (`search`). A line holds the phrase in its
+//! text (`Phrase::held`): a JSON line in its string values, but those of borg's bookkeeping
+//! (`BOOKKEEPING`, and per file `Rule::bookkeeping`: ids and the ids a line lists, an outcome's among
+//! them, an engineer's address, a drone's label, a node, a collective, a repo, a session, a directory or
+//! path, hashes, check ids, commits, keys, dates, and the kinds and other words borg picks from a fixed
+//! set), never in a key, a number or a boolean, so a customer's name that is part of a repo's name, or a
+//! number inside a timestamp, an id or a hash, takes no line of them; any other line (a state file's
+//! text, the paths, commands and repo names a session touched included, or a line that does not parse)
+//! anywhere; a session's state file of bookkeeping alone (`LEDGER_FILES`) not at all. Text a model, a
+//! reviewer or a tool call wrote into a field is searched: an episode's refused tool call
+//! (`rejected_tool`, with its input) and a statistics event's `why` (a review finding's category). A
+//! line of the lessons (and `personal.jsonl`), the episode files and the constraints, and their copies,
+//! is a lesson's, episode's or constraint's own: its id is erased whole, by the rules above, as if asked
+//! for (a line whose id cannot be read goes by the phrase alone). Every other line holding the phrase
+//! goes, as the rules above remove lines, but where a rule keeps a line for its ids and counts it loses
+//! only the text that holds it: an outcome's `reasons` and `whys` entries, a statistics event's `text`,
+//! a presence record's `prompt`, an absorb's `note` (`null`, so the lesson stays absorbed: a new line,
+//! whose old one is a synced line removed); such a line whose text still holds the phrase elsewhere goes whole,
+//! and so does a hook's marker of ids that holds it. A presence prompt or a statistics event's text that
+//! borg cut with a `…` (presence.rs `first_line`, stats.rs `excerpt`) ending in a start of the phrase,
+//! its first `START_CHARS` characters or more (all of a shorter phrase) at a word's start (after the
+//! text's start or a character that is no letter or digit, `word_start`), loses its text too
+//! (`Phrase::cut_through`), also when that start began other words; and so does a presence prompt ending
+//! in the phrase's first words, as many as hold `START_CHARS` characters or more, at a word's start
+//! (`first_line` keeps a prompt's first line, which a line end typed inside the phrase ends at a gap
+//! between two of its words, a phrase spanning lines or not: `Phrase::first_line_of`), also when those
+//! words ended a prompt about something else. A shorter start, or one glued to the end of another word,
+//! counts nowhere: its text keeps it. The search counts these cut texts apart (`Phrase::cut_in`, the checks `judge` makes), so an erase that
+//! finds the phrase nowhere else clears them. Any other text borg cut through the phrase keeps its part
+//! of it and is listed out of reach: those cut without a mark (a session's task, `learn::TASK_CHARS`, in
+//! its state, episodes and reasoning excerpts; an episode's correction and a veto's reason,
+//! `learn::EXCERPT_CHARS`; a review finding's details, `review_fix::DETAIL_CHARS`; the agent's proposal,
+//! its last `learn::PROPOSAL_CHARS`; a review finding's episode's task and proposal, the builder's prompt,
+//! its first `review_fix::DETAIL_CHARS` × 2, and its account, its last as many), and a message cut with
+//! a `…` at msg.rs `WIRE_TEXT`.
+//! `reach-plan.json` goes when it holds the phrase.
+//! The phrase is written nowhere: not in the record, nor `erasing.json`, nor an error or log; an engineer
+//! (`by`) it is part of is left out of the records (empty), this erase's and those of an erase that
+//! finishes it without the phrase (`apply_within`), not of any other erase; the dry run shows it back
+//! only when stdout is a terminal, `--apply` never, and its phrase line says when the output holds it
+//! anyway (an id, a name, a path). What can bring it back is listed out of reach: a session still
+//! running whose transcript holds it, a model call running meanwhile (`out_of_reach`), and on a
+//! collective that syncs, a member's synced lines holding it that have not reached this machine yet (its
+//! new team lessons, a new version of a lesson the erase did not take, a constraint, message, team
+//! outcome or absorb; a member on an older protocol's too) and a member's reasoning excerpt (stored here
+//! as one of its two replicas, or by `borg notes fetch`), which no erased hash or id refuses, so the next
+//! sync (or fetch) stores them here: run the same
+//! command on each member first, then here again. One record, as an erase by id writes, marked `text` while pending: an
+//! erase by text stopped midway is finished only by the same command run again (with the same phrase,
+//! which borg cannot check); another erase, an engineer's by id or the mesh's apply of a peer's, erases
+//! what it had found (its ids and hashes) and puts its `erasing.json` back, so it stays open
+//! (`Erased::open_text`, `stopped_line` for `borg status` and `borg doctor`).
+//! A synced line it removes, a message say, is erased on the members by its hash (the team's record);
+//! a veto message among them, still held (msg.rs `TTL_MS`), takes the episode the vetoed node made of it
+//! there too (`vetoes`), alone: the lessons learned from that episode are the team's, which the sender
+//! holds too and erases by id when they hold the phrase. The ids
+//! a record names stay, and the output names them: the dry run says when the phrase is part of one, that
+//! the team's record carries a team id to the members, and its phrase line says the phrase is shown
+//! there (`Plan::phrase_in_ids`).
+//!
+//! **The record.** Once every rewrite succeeded, the erase appends this machine's record to
+//! `erased.jsonl` ([`FILE`]): `{"kind": "erase", "ms", "by", "lessons", "episodes": [{"id", "session",
+//! "ms", "words", "from_call"?, "prompt"?}], "hashes", "at"?, "team"?, "peer"?, "text"?}`. It holds no text:
+//! the erase's time and engineer, the ids, each episode's session, time and words key (learn.rs
+//! `words_key`), the blake3 of every synced-log line removed (borg-mesh lines.rs `hash`), `at`, the
+//! outcome log's length right after its rewrite, `team`, the ids the mesh carries (below), and `peer`,
+//! set for an erase received that finishes none of this machine's engineer's (`apply_received`) and for
+//! an `observe` member's (whose `team` is empty), so no later run that finishes it writes a team's record
+//! of its ids or hashes, and
+//! `text`, set for an erase by text (and one that finished what such an erase had found). In the
+//! same append, before it, goes the team's record when `team` or `hashes` no team's record held here
+//! names already is not empty, never on an `observe` member (`Plan::carries`;
+//! for an erase received, only when it finishes an engineer's erase stopped midway, with that erase's
+//! team ids and its hashes no team's record names yet, never the peer's): `{"kind": "erase", "ms",
+//! "by", "lessons", "episodes": [], "hashes", "mesh": true}`, the same time, engineer and hashes, and the
+//! team's ids alone as its `lessons` (none, for an erase that removed synced lines alone); no episode,
+//! no `at`, nothing of this machine's. Only a record
+//! marked `mesh` is the team's: one without the mark (this machine's, and every record a borg before
+//! this one wrote) never travels. The time is the run's, or one past the latest erase's the store held when it
 //! planned (`erased.jsonl` and `erasing.json`) when that is not earlier, so the time and engineer name
 //! one erase of the store alone: an erase that finishes one stopped midway writes its own record and
 //! `erasing.json`, never the other's. [`Erased`] reads it, and every path that could bring an erased item
@@ -92,15 +177,69 @@
 //! "before an erase" (select/replay.rs P1), since the rewrite moved the byte offsets their summary keys
 //! name.
 //!
-//! **Out of reach.** The dry run lists what the erase cannot change: the peers' copies of the synced
-//! logs when the collective syncs over the mesh (erases travel only in a later release, so the next sync
-//! brings the erased lines back to disk here, where the guards above keep them from delivery), the
-//! messages to or from an erased episode's session (`messages.jsonl`, until msg.rs `TTL_MS`), the
+//! **Across the mesh.** The team's record is a synced log's line (borg-mesh lines.rs `ERASED`, protocol
+//! `borg/mesh/16`, protocol.rs `ERASES`): stamped, signed and quarantined as every synced line, and
+//! received only when it is a record this function writes (`travels`: the record's fields alone, a
+//! lesson or a hash, ids no longer than `ID_BYTES` of id characters, an engineer of at most `BY_BYTES`
+//! and no control character, no episode, no `at`, marked `mesh`, stamped no further ahead than msg.rs
+//! `SKEW_MS`) signed by a member whose role is not `observe` (borg-mesh lines.rs `may_sign`, decided at
+//! its stamp time: a member revoked since still counts as one for what it stamped before, a time the
+//! signer claims, so a revoked machine can backdate an erase past a member still on the old member
+//! list to every member; one made `observe` since does not). An `observe` member writes no team's record (`Plan::carries`): its erase
+//! stays here, the dry run says so, and nothing travels should it be made a writer later; a team's record
+//! it wrote while it was a writer is never counted as not carried. Which ids it names is decided per id and fails
+//! closed (`prepare`, `Source::Here`): a
+//! lesson only when a line of it is in the team's `lessons.jsonl` here, a constraint always (the
+//! constraints are synced), and only an id of id characters; a personal lesson never on the team (only
+//! in `personal.jsonl`, never synced), an episode, and a lesson no line of which is left here stay in
+//! this machine's record alone,
+//! which never travels; the team's record carries only the hashes of the synced lines their erase
+//! removed (a reasoning excerpt of an episode, a message), which name no id. A personal lesson withdrawn
+//! from the team (reach.rs `tombstone`: `borg reach` to personal, or `place` withdrawing a team lesson
+//! that was this engineer's alone) has its tombstone and earlier versions in `lessons.jsonl`, synced: it
+//! is the team's (`Graph::team`), named, and the members erase those versions. An erase that finishes one
+//! stopped midway keeps the team ids `erasing.json` named; one that finishes a peer's (`Record::peer`)
+//! takes of it only what the mesh's apply would (the rule below). A member that receives a team's record
+//! applies it after the session, never inside it (borg-mesh sync/erases.rs, [`apply_received`]): the
+//! lessons and line hashes a team's record names and no record of this machine's own does
+//! ([`Erased::unapplied`]) are erased by the rules above, but an episode leads to a personal lesson
+//! alone, never to a team lesson the record does not name, nor to a personal lesson a constraint was
+//! ratified from (`prepare`: a version the sender never held may list an episode of this store, and a
+//! constraint is the team's; taken here alone, this machine would refuse it by id, a constraint by its
+//! lesson too, while the members keep it); a line of a synced log goes by its hash; a veto message to a session here also
+//! takes the episode `borg no` made of it here, veto.rs `episode_of`, alone, not the lessons learned
+//! from it. Its own record (no `mesh`, the hashes
+//! received among its own; no `team` and marked `peer`, unless it finishes an erase of this machine's
+//! engineer stopped midway, whose `team` ids it keeps and whose team's record it also appends,
+//! `Plan::local`) is all it appends, so nothing of the peer's echoes back; an erase that finds nothing names them as applied all
+//! the same. An erase stopped midway, a peer's or the engineer's, is open (`Erased::open`) until a run
+//! finishes it: the mesh's apply after the next session does, but not an erase by text ("By text").
+//! Finishing the engineer's, it writes the team's record that erase would have (`Plan::local`). From the moment the record is stored, the
+//! guards here hold its ids, and the mesh neither offers nor stores a line of its hashes; it stores no
+//! version of its lessons and constraints (by id), and offers none while the erase is not applied here
+//! (`Erased::refuses_offered`); once applied, none is left to offer (borg-mesh lines.rs `Deny`). Records
+//! never expire. A member whose last completed session ran on `borg/mesh/15` or older gets none:
+//! [`uncarried`] counts such members per team's record, for `borg status`, `borg doctor` and the web
+//! page.
+//!
+//! **Out of reach.** The dry run lists what the erase cannot change: on a collective that syncs over the
+//! mesh, the members on `borg/mesh/15` or older, which keep the team's lines and offer them again (this
+//! node refuses them), and a lesson whose erase stays on this machine (personal, or no line of it left
+//! here to tell; the members drop only the synced lines it removed: a constraint ratified from it by
+//! that constraint's id, a reasoning excerpt by hash), and an id that cannot travel (not `id_shaped`:
+//! its synced lines go by hash); the messages to or from an
+//! erased episode's session (`messages.jsonl`, until msg.rs `TTL_MS`; by text, those not holding the
+//! phrase), the
 //! harness's transcripts (of the episode's session and of the sessions an erased lesson was delivered
 //! to), lessons an outside store absorbed, hand-off briefs on the repos' remotes and git notes, and the
 //! other collective a lesson `borg move` took here or away holds its text in (moves.rs: it keeps its id
 //! there; this store names where it came from in `PLACED_FILE`, and only that it went for one moved away).
-//! Not in the dry run: a codex waiter's wake log (listen.rs, `listen/<session>.log`) that a borg before
+//! By text, also what was not searched (`SEARCHED`: the members' drones' presence, `mesh/presence.jsonl`,
+//! among it: a member sends its signed records again at every sync, so a removal would not hold), and, on
+//! a collective that syncs, the members' copies of this machine's presence (a day), the episode a
+//! member made of a veto sent from here whose message was dropped already (msg.rs `TTL_MS`: its hash is
+//! no longer here to carry), and the offer of a hand-off (its note and brief's head) a member that took
+//! or declined it keeps in its hand-off log. Not in the dry run: a codex waiter's wake log (listen.rs, `listen/<session>.log`) that a borg before
 //! this one wrote holds the questions of the lessons its wakes asked; this one logs no lesson text. The
 //! log goes when the session stops listening, and is cut once past 64 KiB.
 //!
@@ -116,12 +255,15 @@
 //! presence records, the candidates' prunes, `borg move`'s rewrites, the transcript sweep's offsets and
 //! the caches; the mesh's quarantine takes it exclusive, as the erase does, for its read and rename of a
 //! synced log (borg-mesh origin.rs `quarantine`; it also takes the log's lock, which the messages'
-//! writers take instead of the fence). So no writer runs while it rewrites: no line appended meanwhile is lost, and no
-//! cycle that read a file before the erase writes it back after. Files no erase rewrites (the messages,
-//! the hand-off log, the mesh's sessions, the queen's skips and deliveries, ...) and removals of files
-//! take no fence (fence.rs "Removals"), except the synced logs the quarantine rewrites and no erase does
-//! (the statistics' rollups, the team outcomes, the absorbs): their writers take the fence for the
-//! quarantine, so they wait for an erase too. It also makes one erase rewrite at a time; the erase's last
+//! writers take instead of the fence). The messages' writers take no fence: the erase rewrites
+//! `messages.jsonl` (and a copy of it) under that log's lock, taken inside its fences as the quarantine
+//! takes it, and records the change for the log's readers (msg.rs `wrote`); the lock's holders never
+//! wait for a fence under it (fence.rs "Lock order"). So no writer runs while it rewrites: no line
+//! appended meanwhile is lost, and no cycle that read a file before the erase writes it back after.
+//! Files no erase rewrites (the hand-off log, the mesh's sessions, the queen's skips and deliveries, ...)
+//! and removals of files take no fence (fence.rs "Removals"), except the statistics' rollups, which the
+//! quarantine rewrites: their writers take the fence, as do those of the team outcomes and the absorbs,
+//! so they wait for an erase too. It also makes one erase rewrite at a time; the erase's last
 //! steps (the record, `erasing.json`'s removal) hold the fence shared, and it removes `erasing.json` only
 //! when that still names it (its time and engineer, "The record"). The erase waits for the writers at
 //! most `fence::ERASE_WAIT` for all its fences, then stops with "busy, try again", having changed
@@ -136,7 +278,8 @@
 //! What is left is about crashes. It plans under the fence. Before the first rewrite the plan goes to
 //! `erasing.json` ([`PENDING`], the record without `at`, with the hashes of the synced lines a pass
 //! without writing finds, synced with its directory), which [`Erased`] reads too: an erase stopped midway
-//! still keeps everything it reached from coming back, and running it again finishes it. Once the outcome
+//! still keeps everything it reached from coming back, and running it again finishes it (an erase by
+//! text: the same command, "By text"). Once the outcome
 //! log is rewritten, `erasing.json` is written again with its length (`at`); one stopped between gets the
 //! log's length when run again: it may count a few later records as before the erase, and fails none. One
 //! that cannot be read stops the next run (and its dry run says so) rather than being dropped. A file a
@@ -168,9 +311,16 @@
 //! lessons and episodes is parsed whole only when its id is erased. The files a rule cannot change are
 //! not passed: the lessons, cues, constraints and outcome log when no lesson is erased, the episode files
 //! and the reasoning when no episode is (nor read for keys), the origin records when no synced line is
-//! removed; a line of the outcome log is parsed only when it names an erased lesson. `--apply` plans
-//! once, under the fence. Before writing it passes without writing only the synced logs (`lessons.jsonl`,
-//! the constraints, the reasoning, the quarantine), for the hashes `erasing.json` holds, unless
+//! removed, and the team outcomes, the messages and the absorbs unless an erase names a hash or a phrase
+//! is searched for; a line of the outcome log is parsed only when it names an erased lesson. A line of a
+//! synced log is hashed only while an erase names a hash (one received, or one stopped midway): one blake3
+//! per line, O(its bytes). By text, `search` passes every file once more first, the phrase matched once
+//! per line (O(its bytes), one precompiled matcher), and no file is skipped as one a rule cannot change;
+//! a line is parsed, borrowed, for its text members (`Phrase::held`) and its id only when its bytes hold
+//! the phrase. `--apply` plans
+//! once, under the fence (by text, the search too). Before writing it passes without writing only the
+//! synced logs (`lessons.jsonl`, the constraints, the reasoning, the quarantine, and those three when
+//! they are passed), for the hashes `erasing.json` holds, unless
 //! everything it reaches was erased before and none is pending: only then can nothing be left, and every
 //! file is passed to see. So `lessons.jsonl` is read three times (four when the vector index is dropped:
 //! vectors.rs `refresh` rebuilds it from the file afterwards), the constraints three times, the other
@@ -184,8 +334,12 @@
 //! an erased review finding's. The closure is a breadth-first walk over the lessons' episode lists,
 //! O(their total length). For what is out of reach, a plan reads `messages.jsonl` and the hand-off log
 //! once each when an erased episode has a session, and `absorbed.jsonl` and moves.rs `PLACED_FILE` once
-//! each when a lesson is erased. `Erased::read` is one pass over `erased.jsonl`, and two failed opens
-//! when there is none; a plan reads it once. A guarded write (outcome.rs `append_uncounted`, `borg
+//! each when a lesson is erased. An erase received (`apply_received`) passes `messages.jsonl` once more
+//! first while an erase names a hash, one blake3 per line, for the vetoes it removes (`vetoes`).
+//! `Erased::read` is one pass over `erased.jsonl`, and two failed opens
+//! when there is none; a plan reads it once. [`uncarried`] reads `mesh/versions.json` and, only when a member
+//! is on an older protocol, `erased.jsonl` once; a node looks for erases to apply after each session
+//! through `Erased::current`. A guarded write (outcome.rs `append_uncounted`, `borg
 //! learn`'s lessons, the cues and facets) looks through `Erased::current`: two stats, and the pass again
 //! only when one of them changed. While `erasing.json` exists, each look at it (`pending`, which
 //! `--apply` takes twice) scans `erased.jsonl` once more for its record (`recorded`), and `--apply` scans
@@ -210,8 +364,15 @@ pub const FILE: &str = "erased.jsonl";
 pub const PENDING: &str = "erasing.json";
 /// `kind` of an erase record.
 pub const KIND: &str = "erase";
+/// The team's lessons, the synced log (borg-mesh lines.rs `SYNCED`): a lesson whose line is in it, or in
+/// a copy of it, is the team's (`Plan::team`).
+const LESSONS: &str = "lessons.jsonl";
+/// The reasoning excerpts (notes.rs `append_reasoning`, borg-mesh lines.rs `REASONING`).
+const REASONING: &str = "reasoning.jsonl";
 /// The suffix of a rewrite's temporary file. Leftovers of a run that died are deleted by the next.
 const TMP: &str = ".forget-tmp";
+/// How the out-of-reach line of `--text` that says what was searched begins (`out_of_reach`).
+const SEARCHED: &str = "the phrase was searched for in";
 
 // ---------------------------------------------------------------- the record
 
@@ -246,6 +407,27 @@ pub struct Record {
     /// The outcome log's length after its rewrite; absent when the erase left it as it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+    /// The team's record (module doc "The record"), which the mesh carries; without it a record is this
+    /// machine's and never travels.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mesh: bool,
+    /// Of `lessons`, those the team's record names (`Plan::team`): kept in the pending record, so a run
+    /// that finishes an erase stopped midway, after the lessons' lines are gone, still knows them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub team: Vec<String>,
+    /// An erase whose team's record is not this machine's engineer's to write: one received from a peer
+    /// (`apply_received`) that finishes none of this machine's engineer's (the team's record is the
+    /// peer's), or an `observe` member's (`Plan::observer`: the members refuse what it signs, also should
+    /// it be made a writer later). Kept in the pending record, so a run that finishes it after a stop
+    /// writes no team's record for it: neither its ids nor its hashes (`Plan::theirs`), while one that
+    /// finishes an engineer's erase (unmarked) writes that erase's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub peer: bool,
+    /// An erase by text (`--text`), or one that finished such an erase's ids while it stayed open: kept in
+    /// the pending record, so no run but the same `--text` command again finishes it (`Erased::open_text`):
+    /// the phrase is written nowhere, and a run without it would leave the lines only the phrase selects.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text: bool,
 }
 
 /// An erase record as read, borrowed from its line.
@@ -265,6 +447,14 @@ pub struct RecordRef<'a> {
     pub hashes: Vec<Text<'a>>,
     #[serde(default)]
     pub at: Option<u64>,
+    #[serde(default)]
+    pub mesh: bool,
+    #[serde(default, borrow)]
+    pub team: Vec<Text<'a>>,
+    #[serde(default)]
+    pub peer: bool,
+    #[serde(default)]
+    pub text: bool,
 }
 
 /// One erased episode as read.
@@ -316,8 +506,14 @@ struct GuardOf<'a> {
     lessons: Vec<Text<'a>>,
     #[serde(borrow)]
     episodes: Vec<GuardGoneOf<'a>>,
+    #[serde(default, borrow)]
+    hashes: Vec<Text<'a>>,
     #[serde(default)]
     at: Option<u64>,
+    #[serde(default)]
+    mesh: bool,
+    #[serde(default)]
+    text: bool,
 }
 
 /// One erased episode as the guards read it.
@@ -342,6 +538,63 @@ fn guard(line: &str) -> Option<GuardOf<'_>> {
     (r.kind == KIND && ids_ok).then_some(r)
 }
 
+/// Guard: the longest id a record that travels may name, in bytes. The ids borg writes are far shorter
+/// (`L<episode id>`, `queen-<hex>`, `c<hex>`); a longer one, or one of other bytes than an id's
+/// (`id_byte`), could carry text, so a record that names it is not written for the team (`Plan::team`)
+/// and one received is refused (`travels`).
+pub const ID_BYTES: usize = 128;
+
+/// Whether `id` may stand in a record that travels (`ID_BYTES`).
+fn id_shaped(id: &str) -> bool {
+    !id.is_empty() && id.len() <= ID_BYTES && id.bytes().all(id_byte)
+}
+
+/// Guard: the longest engineer a record that travels may name (`by`, learn.rs `engineer`: git's
+/// `user.email`), in bytes: the longest an email address may be. The views print it (`Uncarried::line`).
+pub const BY_BYTES: usize = 254;
+
+/// Whether `by` may stand in a record that travels (`BY_BYTES`, no control character).
+fn by_shaped(by: &str) -> bool {
+    by.len() <= BY_BYTES && !by.chars().any(char::is_control)
+}
+
+/// The engineer a team's record names: `by`, or none when it may not travel (`by_shaped`), so the
+/// record still does.
+fn team_by(by: &str) -> String {
+    if by_shaped(by) { by.to_string() } else { String::new() }
+}
+
+/// Whether the line `line` of [`FILE`] travels to the mesh's members at `now` (borg-mesh lines.rs
+/// `travels`, on offer and on receipt): the team's record of an erase (module doc "The record"), as borg
+/// writes it. [`parse`] (exactly the record's fields, no text, every hash 64 lower hex digits); at least
+/// one lesson or one hash (an erase by text that took no team lesson, only synced lines such as a
+/// message), every lesson [`ID_BYTES`]-shaped; the engineer at most [`BY_BYTES`] and no control
+/// character, the one free text it holds (an email address, as borg writes it); no episodes, no
+/// outcome-log length, marked as the team's (`mesh`), no pending list (`team`), peer mark (`peer`) nor
+/// text mark (`text`);
+/// stamped no further ahead of this clock than msg.rs `SKEW_MS`, so no member pushes the time of every
+/// later erase here (`Plan::record`) past the clock.
+#[must_use]
+pub fn travels(line: &str, now: i64) -> bool {
+    team_of(line, now).is_some()
+}
+
+/// The team's record `line` holds, if it travels at `now` (`travels`).
+fn team_of(line: &str, now: i64) -> Option<RecordRef<'_>> {
+    parse(line).filter(|r| {
+        r.mesh
+            && r.team.is_empty()
+            && !r.peer
+            && !r.text
+            && r.at.is_none()
+            && r.episodes.is_empty()
+            && (!r.lessons.is_empty() || !r.hashes.is_empty())
+            && r.lessons.iter().all(|l| id_shaped(l))
+            && by_shaped(&r.by)
+            && r.ms <= now.saturating_add(crate::msg::SKEW_MS)
+    })
+}
+
 /// What every erase of a store reached, read once (`erased.jsonl` and an erase in progress).
 #[derive(Debug, Default, Clone)]
 pub struct Erased {
@@ -361,6 +614,47 @@ pub struct Erased {
     /// The latest time of an erase read (its record's `ms`): a new erase's record is later
     /// (`Plan::record`), so no two erases of a store share their time.
     newest: i64,
+    /// The synced-log lines the erases removed, by hash (borg-mesh lines.rs `hash`): what the mesh
+    /// refuses, offers and stamps never again (`refuses`). Keyed by std's `SipHash`: a peer's record
+    /// names them.
+    pub hashes: HashSet<[u8; 32]>,
+    /// The lessons named by a record of this machine's own (no `mesh`): erased here.
+    applied: HashSet<String>,
+    /// The lessons named by a team's record (`mesh`), a peer's or this machine's.
+    carried: BTreeSet<String>,
+    /// The line hashes named by a record of this machine's own: removed here, or applied as a peer's.
+    applied_hashes: HashSet<[u8; 32]>,
+    /// The line hashes named by a team's record.
+    carried_hashes: HashSet<[u8; 32]>,
+    /// [`PENDING`] holds an erase whose record [`FILE`] does not (`recorded`): one stopped midway, which
+    /// a run again finishes. Its ids are guarded and counted as this machine's own (`applied`), but it is
+    /// not done: [`Erased::any_unapplied`] says so, and `apply_received` finishes it after a session,
+    /// unless it is an erase by text (`open_text`).
+    pub open: bool,
+    /// The open erase (`open`) is an erase by text (`Record::text`): only the same `--text` command run
+    /// again finishes it, since the phrase is written nowhere. Neither the mesh's apply nor another erase
+    /// does: they keep it open, and `borg status` and `borg doctor` say so (`stopped_line`).
+    pub open_text: bool,
+    /// The lessons and constraints an erase names that are not erased here yet: a team's record's that
+    /// no record of this machine's own names, and an open erase's (`open`). Usually empty: what the mesh
+    /// also refuses to offer by id (`refuses_offered`) until the erase is applied.
+    outstanding: HashSet<String>,
+}
+
+/// What the team's records name that no record of this machine's own does ([`Erased::unapplied`]): the
+/// erases a peer sent that this machine has not applied yet, sorted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Unapplied {
+    pub lessons: Vec<String>,
+    pub hashes: Vec<[u8; 32]>,
+}
+
+impl Unapplied {
+    /// Whether there is nothing to apply.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lessons.is_empty() && self.hashes.is_empty()
+    }
 }
 
 impl Erased {
@@ -370,18 +664,34 @@ impl Erased {
     /// an erase finishing meanwhile (`finish`, under the fence held shared as a guarded writer holds it)
     /// removes it only after its record reads back from [`FILE`], so an erase is in the one read or the
     /// other, never missed between them.
+    ///
+    /// An erase is open (`open`) when [`PENDING`]'s record is not in [`FILE`] as this machine's (its
+    /// time and engineer, no `mesh`), as `recorded` decides; [`FILE`] is read after [`PENDING`], so an
+    /// erase that finished between the two reads is found recorded.
     #[must_use]
     pub fn read(home: &Path) -> Erased {
         let mut out = Erased::default();
+        // The erase PENDING holds while no record of FILE says it finished: its time, engineer and ids.
+        let mut open: Option<(i64, String, Vec<String>, bool)> = None;
         for (i, name) in LOOK_ORDER.into_iter().enumerate() {
             if i > 0 {
                 between_looks();
             }
             each_line(&home.join(name), |line| {
-                if let Some(r) = guard(line) {
-                    out.add(&r);
+                let Some(r) = guard(line) else { return };
+                if name == PENDING {
+                    open = Some((r.ms, r.by.to_string(), r.lessons.iter().map(|l| l.to_string()).collect(), r.text));
+                } else if !r.mesh && open.as_ref().is_some_and(|(ms, by, _, _)| *ms == r.ms && *by == r.by) {
+                    open = None;
                 }
+                out.add(&r);
             });
+        }
+        out.outstanding = out.carried.iter().filter(|l| !out.applied.contains(*l)).cloned().collect();
+        if let Some((_, _, lessons, text)) = open {
+            out.open = true;
+            out.open_text = text;
+            out.outstanding.extend(lessons);
         }
         out
     }
@@ -425,6 +735,16 @@ impl Erased {
     fn add(&mut self, r: &GuardOf) {
         self.newest = self.newest.max(r.ms);
         self.lessons.extend(r.lessons.iter().map(|l| l.to_string()));
+        let named = r.lessons.iter().map(|l| l.to_string());
+        let hashes = r.hashes.iter().filter_map(|h| crate::mesh::lower_hex::<32>(h));
+        if r.mesh {
+            self.carried.extend(named);
+            self.carried_hashes.extend(hashes.clone());
+        } else {
+            self.applied.extend(named);
+            self.applied_hashes.extend(hashes.clone());
+        }
+        self.hashes.extend(hashes);
         for e in &r.episodes {
             self.episodes.insert(e.id.to_string());
             if !e.from_call && !e.session.is_empty() {
@@ -442,6 +762,80 @@ impl Erased {
             self.at = r.at;
             self.at_ms = Some(r.ms);
         }
+    }
+
+    /// The lessons and line hashes a record that travels names (a peer's, received over the mesh) that
+    /// no record of this machine's own names yet: an erase this machine has not applied
+    /// (`apply_received`). Sorted.
+    #[must_use]
+    pub fn unapplied(&self) -> Unapplied {
+        let mut hashes: Vec<[u8; 32]> = self.carried_hashes.iter().filter(|h| !self.applied_hashes.contains(*h)).copied().collect();
+        hashes.sort_unstable();
+        Unapplied { lessons: self.carried.iter().filter(|l| !self.applied.contains(*l)).cloned().collect(), hashes }
+    }
+
+    /// Whether an erase is left for the mesh to do here: [`Erased::unapplied`] holds anything, or an erase
+    /// stopped midway is open (`open`), a peer's or this machine's engineer's, but not one by text
+    /// (`open_text`), which only that command finishes. What the mesh asks after each session (borg-mesh
+    /// sync/erases.rs `applied`), and `apply_received` does.
+    #[must_use]
+    pub fn any_unapplied(&self) -> bool {
+        (self.open && !self.open_text)
+            || self.carried.iter().any(|l| !self.applied.contains(l))
+            || self.carried_hashes.iter().any(|h| !self.applied_hashes.contains(h))
+    }
+
+    /// Whether the mesh refuses the line `line` of its synced log `file`, of hash `h` (borg-mesh lines.rs
+    /// `hash`): an erase removed that very line, or the line is of an erased lesson, any version of it
+    /// from any peer: in the lessons (`lessons.jsonl`) its `id`; in the constraints (veto.rs `FILE`) its
+    /// own id or the lesson it was ratified from, as conscience.rs reads them (`ConstraintOf::erased`);
+    /// or it is a reasoning excerpt ([`REASONING`]) of an erased episode, as notes.rs `append_reasoning`
+    /// refuses one (`of_episodes`). O(1) for the hash; a line of those three logs is read for its ids only
+    /// while some lesson, or for an excerpt some episode, is erased.
+    #[must_use]
+    pub fn refuses(&self, file: &str, line: &str, h: &[u8; 32]) -> bool {
+        self.hashes.contains(h) || of_lessons(file, line, &self.lessons) || self.of_episodes(file, line)
+    }
+
+    /// Whether the mesh refuses to offer the line `line` of its synced log `file`, of hash `h`: an erase
+    /// removed that very line, or the line is a version of a lesson or constraint an erase names that is
+    /// not erased here yet (`outstanding`: a peer's record not applied, or an erase stopped midway), a
+    /// version the record's hashes may not name. Once an erase is applied its lessons' lines are gone
+    /// from the logs, and the mesh stores none again (`refuses`). The mesh asks it only of the lessons
+    /// and the constraints ([`Erased::by_id_on_offer`]); the reasoning it replicates or answers an ask
+    /// with goes by [`Erased::refuses`], which also refuses an excerpt of an erased episode. O(1) for the
+    /// hash; a line is parsed for its ids only while an erase is outstanding.
+    #[must_use]
+    pub fn refuses_offered(&self, file: &str, line: &str, h: &[u8; 32]) -> bool {
+        self.hashes.contains(h) || of_lessons(file, line, &self.outstanding)
+    }
+
+    /// Whether the line `line` of the log `file` is a reasoning excerpt ([`REASONING`]) that names an
+    /// erased episode in its `episodes`, which notes.rs `append_reasoning` refuses to write: an excerpt a
+    /// session of that episode attached later, or a `force` re-attach copied, has new bytes, so no
+    /// record names its hash. A line naming no erased episode as a whole token (`names`) is never parsed;
+    /// one that names one and does not parse is refused, as the erase removes it (`Rule::Reasoning`).
+    /// Only the episodes this node learned of: the team's record names none (`travels`), so a node that
+    /// held no line of an erased lesson when it applied the erase refuses its excerpts by hash alone.
+    fn of_episodes(&self, file: &str, line: &str) -> bool {
+        file == REASONING
+            && !self.episodes.is_empty()
+            && names(line.as_bytes(), &|t: &str| self.episodes.contains(t))
+            && serde_json::from_str::<NoteOf>(line).ok().is_none_or(|n| n.episodes.iter().any(|e| self.episodes.contains(&**e)))
+    }
+
+    /// Whether [`Erased::refuses_offered`] reads a line of `file` for its ids: an erase is outstanding
+    /// and `file` is the lessons' or the constraints' log. Otherwise its hash decides.
+    #[must_use]
+    pub fn by_id_on_offer(&self, file: &str) -> bool {
+        !self.outstanding.is_empty() && (file == LESSONS || file == crate::veto::FILE)
+    }
+
+    /// Whether a decision by [`Erased::refuses_offered`] made under one holds under the other, with no
+    /// set compared: both refuse nothing.
+    #[must_use]
+    pub fn refuses_none(&self) -> bool {
+        self.hashes.is_empty() && self.outstanding.is_empty()
     }
 
     /// Whether `e` is an erased episode coming back: its id; unless it is an answer (matched by id
@@ -464,6 +858,20 @@ impl Erased {
             || (!answer && !self.said.is_empty() && self.said.contains(&said_key(said.session, said.words)))
             || (said.prompt && self.prompts.get(said.session).is_some_and(|t| t.iter().any(|ms| ms.abs_diff(said.ms) < learn::SAME_MS.unsigned_abs())))
     }
+}
+
+/// Whether the line `line` of the synced log `file` is a version of a lesson of `lessons`: in the
+/// lessons (`lessons.jsonl`) its `id`; in the constraints (veto.rs `FILE`) its own id or the lesson it
+/// was ratified from, as conscience.rs reads them (`ConstraintOf::erased`). Parsed only when `lessons`
+/// is not empty and `file` is one of the two.
+fn of_lessons(file: &str, line: &str, lessons: &HashSet<String>) -> bool {
+    if lessons.is_empty() {
+        return false;
+    }
+    if file == LESSONS {
+        return serde_json::from_str::<IdOf>(line).is_ok_and(|l| lessons.contains(&*l.id));
+    }
+    file == crate::veto::FILE && serde_json::from_str::<ConstraintOf>(line).is_ok_and(|c| c.erased(lessons))
 }
 
 /// The order [`Erased::read`] and [`stamp`] look at the erase files in: [`PENDING`] before [`FILE`]
@@ -755,6 +1163,9 @@ enum Rule {
     /// A state file of an erased episode's session (`Sets::of_session`): `State`, and also each line
     /// that holds that episode's words (`Sets::words`), which its prompt lines carry without an id.
     Said,
+    /// A session's state file of borg's bookkeeping alone (`LEDGER_FILES`): `State`, but never searched
+    /// for the phrase (`Phrase::held`).
+    Ledger,
     /// A session's presence record (presence.rs): its `prompt` is cleared when it is an erased episode's
     /// (`Sets::prompts`, or its words in that session).
     Presence,
@@ -767,8 +1178,32 @@ enum Rule {
     Stats,
     /// Origin records of the removed synced lines.
     Origins,
+    /// The team's outcomes (outcome.rs `TEAM_FILE`): redacted lines of ids and counts, which no id rule
+    /// changes. A line goes by its hash (an erase received) or the phrase.
+    Plain,
+    /// The messages (msg.rs `FILE`): `Plain`, rewritten under the log's own lock, which its writers take
+    /// instead of the fence (`Erase::run`).
+    Messages,
+    /// The absorbs (absorb.rs `FILE`): `Plain`, but a line whose phrase is in its note loses its note
+    /// alone (`null`), so the lesson stays absorbed.
+    Absorbs,
     /// This module's leftover temporary file: deleted whole.
     Leftover,
+}
+
+impl Rule {
+    /// The members that are borg's bookkeeping in this rule's files beside `BOOKKEEPING`, a word another
+    /// file uses for text (sorted): an outcome's `reason` and `route` (outcome.rs: a fixed word, why a
+    /// delivery took its route; a veto's `reason` and a hand-off's are the engineer's), `at` (`AT_END`),
+    /// `line` (the lesson line format) and `run` (`async`), and a presence record's `event` (the hook event
+    /// last seen; a hand-off message's `event` holds its note).
+    fn bookkeeping(self) -> &'static [&'static str] {
+        match self {
+            Rule::Outcomes => &["at", "line", "reason", "route", "run"],
+            Rule::Presence => &["event"],
+            _ => &[],
+        }
+    }
 }
 
 /// One file the erase looks at.
@@ -778,6 +1213,9 @@ struct Target {
     rule: Rule,
     /// A synced log (or the quarantine of synced lines): its removed lines' hashes go into the record.
     synced: bool,
+    /// A synced log or a copy of one beside it (`steer::rewrite`'s leftover, a copy made by hand): a line
+    /// whose hash an erase named goes (`judge`), whether or not the record takes its hash (`synced`).
+    by_hash: bool,
 }
 
 /// Whether `name` is a lock file (`<file>.lock`, live.rs `locked`).
@@ -794,30 +1232,33 @@ fn is_tmp(path: &Path) -> bool {
 /// statistics last but one, and the origin records last. A rewrite's leftover temporary file beside any
 /// of them is deleted (`Rule::Leftover`).
 fn targets(home: &Path) -> Vec<Target> {
-    let top: [(&str, Rule, bool); 9] = [
-        ("lessons.jsonl", Rule::Lessons, true),
+    let top: [(&str, Rule, bool); 12] = [
+        (LESSONS, Rule::Lessons, true),
         (crate::reach::PERSONAL_FILE, Rule::Lessons, false),
         ("episodes.jsonl", Rule::Episodes, false),
         (learn::candidates::FILE, Rule::Episodes, false),
         (learn::candidates::JUDGED_FILE, Rule::Episodes, false),
         (crate::veto::FILE, Rule::Constraints, true),
-        ("reasoning.jsonl", Rule::Reasoning, true),
+        (REASONING, Rule::Reasoning, true),
         ("cues.jsonl", Rule::Cues, false),
         ("outcomes.jsonl", Rule::Outcomes, false),
+        (crate::outcome::TEAM_FILE, Rule::Plain, true),
+        (crate::msg::FILE, Rule::Messages, true),
+        (crate::absorb::FILE, Rule::Absorbs, true),
     ];
     let names: Vec<String> = std::fs::read_dir(home)
         .map(|d| d.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| e.file_name().into_string().ok()).collect())
         .unwrap_or_default();
     let mut out = Vec::new();
     for (name, rule, synced) in top {
-        out.push(Target { path: home.join(name), rule, synced });
+        out.push(Target { path: home.join(name), rule, synced, by_hash: synced });
         let prefix = format!("{name}.");
         let mut copies: Vec<&String> = names.iter().filter(|n| n.starts_with(&prefix) && !is_lock(Path::new(n))).collect();
         copies.sort();
         for c in copies {
             let path = home.join(c);
             let rule = if is_tmp(&path) { Rule::Leftover } else { rule };
-            out.push(Target { path, rule, synced: false });
+            out.push(Target { path, rule, synced: false, by_hash: synced });
         }
     }
     let mesh = crate::mesh::dir(home);
@@ -829,25 +1270,22 @@ fn targets(home: &Path) -> Vec<Target> {
         (mesh.join("directives.jsonl"), Rule::Named, false),
     ] {
         leftover(&mut out, &path);
-        out.push(Target { path, rule, synced });
+        out.push(Target { path, rule, synced, by_hash: synced });
     }
     for dir in state_dirs(home) {
-        out.extend(files_in(&dir).into_iter().filter(|p| !ids_only(p)).map(|path| {
-            let rule = if is_tmp(&path) { Rule::Leftover } else { Rule::State };
-            Target { path, rule, synced: false }
-        }));
+        out.extend(files_in(&dir).into_iter().filter(|p| !ids_only(p)).map(|path| Target { rule: state_rule(&path), path, synced: false, by_hash: false }));
     }
     // presence.rs's own temporary files (`.<session>.<pid>.tmp`) are a write that stopped: left to it.
     let presence = files_in(&crate::presence::dir(home)).into_iter().filter(|p| p.extension().is_some_and(|x| x == "json"));
-    out.extend(presence.map(|path| Target { path, rule: Rule::Presence, synced: false }));
+    out.extend(presence.map(|path| Target { path, rule: Rule::Presence, synced: false, by_hash: false }));
     for name in ["events.jsonl", "backfill.jsonl"] {
         let path = stats.join(name);
         leftover(&mut out, &path);
-        out.push(Target { path, rule: Rule::Stats, synced: false });
+        out.push(Target { path, rule: Rule::Stats, synced: false, by_hash: false });
     }
     let origins = crate::mesh::origins_path(home);
     leftover(&mut out, &origins);
-    out.push(Target { path: origins, rule: Rule::Origins, synced: false });
+    out.push(Target { path: origins, rule: Rule::Origins, synced: false, by_hash: false });
     out
 }
 
@@ -888,15 +1326,42 @@ const ID_FILES: [&str; 2] = ["queued", "cost"];
 
 /// Whether the state file `path` is one of `ID_FILES` (or a file of theirs, `<session>.queued.wake`).
 fn ids_only(path: &Path) -> bool {
-    let kind = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once('.')).map_or("", |(_, k)| k);
-    ID_FILES.iter().any(|f| kind.strip_prefix(f).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
+    ID_FILES.iter().any(|f| state_kind(path).strip_prefix(f).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
+}
+
+/// What follows the session in the state file `path`'s name (`ctx`, `task`, `queued.wake`, ...).
+fn state_kind(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once('.')).map_or("", |(_, k)| k)
+}
+
+/// State files of borg's bookkeeping alone, by what follows the session in their name, which the phrase
+/// is not searched in (`Rule::Ledger`); an erased id on a line of theirs takes the line, as in any state
+/// file. A session's working marks (notes.rs `mark`: `prompt <ms>`, `stop <ms>`), its test runs (hook.rs:
+/// `pass <ms>`, `fail <ms>`), where it started (notes.rs `remember_start`: its repo, commit and time), the
+/// paths it wrote (handoff/mod.rs `note_written`), the stores `borg correct` recorded into (moves.rs
+/// `corrected_file`), and its detached checks' count and last result (`check_async.rs`: a number; `Checked`,
+/// a check id and the lesson ids it queued). Not `where`, which holds a Grep or Glob pattern or a short
+/// command the drone ran (hook.rs `touched`), nor `swept`, which carries the task and the drone's last
+/// text (sweep.rs, assimilate.rs `Carry`). Sorted.
+const LEDGER_FILES: [&str; 7] = ["active", "checked", "checks", "correct", "head", "tests", "wrote"];
+
+/// The rule of the state file `path`: a rewrite's leftover, a file of bookkeeping (`LEDGER_FILES`), or
+/// any other.
+fn state_rule(path: &Path) -> Rule {
+    if is_tmp(path) {
+        Rule::Leftover
+    } else if LEDGER_FILES.binary_search(&state_kind(path)).is_ok() {
+        Rule::Ledger
+    } else {
+        Rule::State
+    }
 }
 
 /// The leftover temporary file of a rewrite of `path`, when there is one, as a target.
 fn leftover(out: &mut Vec<Target>, path: &Path) {
     let tmp = tmp_of(path);
     if tmp.is_file() {
-        out.push(Target { path: tmp, rule: Rule::Leftover, synced: false });
+        out.push(Target { path: tmp, rule: Rule::Leftover, synced: false, by_hash: false });
     }
 }
 
@@ -1050,15 +1515,16 @@ struct OutcomeOf<'a> {
 }
 
 /// The outcome `line` with its `reasons` and `whys` entries cleared where they align with an erased
-/// lesson (`Put`); `Keep` when it holds none of those (the line stays as its bytes). A line that does
-/// not parse, or whose `reasons` or `whys` is no array of strings, no reader counts: it goes (`Drop`).
-fn cleared(line: &str, lessons: &HashSet<String>) -> Edit {
+/// lesson or hold the phrase (`Put`); `Keep` when it holds none of those (the line stays as its bytes).
+/// A line that does not parse, or whose `reasons` or `whys` is no array of strings, no reader counts: it
+/// goes (`Drop`). So does a line whose text still holds the phrase once those are cleared (in another
+/// field, `Phrase::held`).
+fn cleared(line: &str, lessons: &HashSet<String>, phrase: Option<&Phrase>) -> Edit {
+    let holds = |b: &[u8]| phrase.is_some_and(|p| p.hit(b));
+    let hit = phrase.is_some_and(|p| p.held(Rule::Outcomes, line.as_bytes()));
     let Ok(o) = serde_json::from_str::<OutcomeOf>(line) else { return Edit::Drop };
-    if o.reasons.is_none() && o.whys.is_none() {
-        return Edit::Keep;
-    }
     let at: Vec<usize> = o.lessons.iter().enumerate().filter(|(_, l)| lessons.contains(&***l)).map(|(i, _)| i).collect();
-    if at.is_empty() {
+    if !hit && ((o.reasons.is_none() && o.whys.is_none()) || at.is_empty()) {
         return Edit::Keep;
     }
     let mut unreadable = false;
@@ -1066,15 +1532,28 @@ fn cleared(line: &str, lessons: &HashSet<String>) -> Edit {
         if !matches!(k, "reasons" | "whys") {
             return None;
         }
-        blank(v, &at).unwrap_or_else(|_| {
+        blank(v, |i, s| at.contains(&i) || holds(s.as_bytes())).unwrap_or_else(|_| {
             unreadable = true;
             None
         })
     });
     match new {
+        Some(s) if phrase.is_some_and(|p| p.held(Rule::Outcomes, s.as_bytes())) => Edit::Drop,
         Some(s) => Edit::Put(s),
-        None if unreadable => Edit::Drop,
+        None if unreadable || hit => Edit::Drop,
         None => Edit::Keep,
+    }
+}
+
+/// The JSON object `line` with its member `key` set to the raw JSON `value` (`Put`), every other member
+/// keeping its bytes: a text field cleared. The line goes whole (`Drop`) when it has no such member or
+/// cannot be rewritten, or its text still holds the phrase afterwards (in another field, `Phrase::held`):
+/// its text must go.
+fn clear(rule: Rule, line: Option<&str>, key: &str, value: &str, phrase: Option<&Phrase>) -> Edit {
+    match line.and_then(|t| with_members(t, |k, _| (k == key).then(|| value.to_string()))) {
+        Some(s) if phrase.is_some_and(|p| p.held(rule, s.as_bytes())) => Edit::Drop,
+        Some(s) => Edit::Put(s),
+        None => Edit::Drop,
     }
 }
 
@@ -1105,16 +1584,18 @@ fn with_members(line: &str, mut new: impl FnMut(&str, &str) -> Option<String>) -
     String::from_utf8(out).ok()
 }
 
-/// The JSON string array `raw` with the non-empty strings at `at` made empty; None when none was.
+/// The JSON string array `raw` with the non-empty strings `gone` picks (by index and text) made empty;
+/// None when none was.
 ///
 /// # Errors
 /// `raw` is no array of strings (or nulls).
-fn blank(raw: &str, at: &[usize]) -> serde_json::Result<Option<String>> {
+fn blank(raw: &str, gone: impl Fn(usize, &str) -> bool) -> serde_json::Result<Option<String>> {
     let mut items: Vec<Option<Text>> = serde_json::from_str(raw)?;
     let mut any = false;
-    for &i in at {
-        if let Some(Some(t)) = items.get_mut(i)
+    for (i, item) in items.iter_mut().enumerate() {
+        if let Some(t) = item
             && !t.is_empty()
+            && gone(i, t)
         {
             *t = Text(Cow::Borrowed(""));
             any = true;
@@ -1154,6 +1635,364 @@ struct Sets {
     words: Option<regex::bytes::Regex>,
     /// [`prompt_key`] of each erased episode's words: what presence.rs shows of its prompt.
     prompts: FxSet<u64>,
+    /// `--text`: the phrase every line holding it goes for, or loses the text field that holds it
+    /// (module doc "By text").
+    phrase: Option<Phrase>,
+}
+
+/// The phrase of `borg memory forget --text` as one matcher (module doc "By text"), a second for a
+/// presence prompt or statistics event's text cut through it (`cut_through`), and a third for a presence
+/// prompt, a prompt's first line, that a line end typed inside the phrase cut (`first_line_of`). It is written
+/// nowhere: no record, file or log holds it, and its `Debug` shows none of it.
+#[derive(Clone)]
+pub struct Phrase {
+    whole: regex::bytes::Regex,
+    cut: Option<regex::bytes::Regex>,
+    head: Option<regex::bytes::Regex>,
+    /// It has more than one word, so a plain-text file may hold it across its lines (`spanning`).
+    words: bool,
+}
+
+impl std::fmt::Debug for Phrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Phrase(..)")
+    }
+}
+
+/// What may stand between two words of a phrase where a file holds it: a run of whitespace or control
+/// characters (msg.rs `flat` makes a control character a space, stats.rs `excerpt` collapses a run into
+/// one), as text or as `serde_json` escapes them in a JSON string (`\n`, `\t`, `\u0001`, ...).
+const GAP: &str = r"(?:[\s\p{Cc}]|\\[bfnrt]|\\u00[01][0-9a-fA-F])+";
+
+/// The members of a stored JSON line, at any depth, whose values are borg's bookkeeping in every file
+/// that is searched, never text an engineer, an agent or a model wrote: ids and the ids a line lists
+/// (`lessons`, `episodes`, `supersedes`, an outcome's `free`, `placebo`, `nofree` and `tail`, a seen
+/// message's `ids`, ...), who and where (an engineer's address, a drone's label, a node, a collective, a
+/// repo, a session, a directory, a path, the files a drone touched, a message's address), hashes,
+/// commits, check ids, signatures and keys (`check`, `seen`, `fit`, `prompt_hash`, `fix`), dates, the
+/// model and borg's version, and the kinds, channels, sources, signals and policies borg picks from a
+/// fixed set (a cue's `kind` too: cues.rs `parse` keeps only `KINDS`). A member that is bookkeeping in
+/// one file and text in another is listed for its file alone (`Rule::bookkeeping`): an outcome's
+/// `reason` is a fixed word, a veto's is the engineer's. `Phrase::held` does not search them, nor any
+/// key, number or boolean: a customer's name that is also part of a repo's name, a colleague's name in
+/// their address, a number inside a timestamp, an id or a hash takes no line. Every other member is
+/// searched, one added later included: an episode's `rejected_tool` (the refused call's input with its
+/// name), a statistics event's `why` (a review finding's category among them) and a hand-off's `event`.
+/// Sorted (`binary_search`).
+const BOOKKEEPING: [&str; 60] = [
+    "answered_by",
+    "area",
+    "by",
+    "c",
+    "cause",
+    "channel",
+    "check",
+    "chosen",
+    "collective",
+    "commit",
+    "cwd",
+    "date",
+    "day",
+    "decision_key",
+    "decision_session",
+    "disagreeing",
+    "engineer",
+    "engineers",
+    "episodes",
+    "files",
+    "fit",
+    "fix",
+    "free",
+    "groups",
+    "h",
+    "harness",
+    "harness_version",
+    "head",
+    "id",
+    "ids",
+    "key",
+    "kind",
+    "lesson",
+    "lessons",
+    "mode",
+    "model",
+    "name",
+    "node",
+    "nofree",
+    "path",
+    "placebo",
+    "policy",
+    "pool",
+    "prompt_hash",
+    "r",
+    "re",
+    "reach",
+    "repo",
+    "s",
+    "seen",
+    "session",
+    "sig",
+    "signals",
+    "source",
+    "strength",
+    "supersedes",
+    "tail",
+    "to",
+    "version",
+    "via",
+];
+
+/// Guard: the fewest characters of the phrase's start (the whole phrase when it is shorter) that make a
+/// text borg cut through it (`Phrase::cut_through`) or a presence prompt's first line (`first_line_of`)
+/// count as holding it. Method: a start of a letter or two ends many a cut text or prompt about something
+/// else ("…please run a…" for "a secret"), so a phrase found nowhere would be reported found and those
+/// texts cleared; and it shows no more of the phrase than a guess.
+const START_CHARS: usize = 4;
+
+/// What must precede a start of `phrase` (its words joined by one space) in a cut text or a prompt: the
+/// text's start or a character that is no letter or digit, so a start counts only at a word's start
+/// ("data" does not end in a start of "ta secret"). Nothing when the phrase itself begins with no letter
+/// or digit.
+fn word_start(phrase: &str) -> &'static str {
+    if phrase.chars().next().is_some_and(char::is_alphanumeric) { r"(?:\A|[^\p{L}\p{N}])" } else { "" }
+}
+
+/// Whether `c` separates a phrase's words (`GAP`).
+fn gap(c: char) -> bool {
+    c.is_whitespace() || c.is_control()
+}
+
+/// `text`'s words (split at `gap`) joined by one space: the form stats.rs `excerpt` keeps of it.
+fn collapsed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for w in text.split(gap).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+impl Phrase {
+    /// `text` without its leading and trailing whitespace, matched case-insensitively (Unicode simple case
+    /// folding, ASCII included: the regex crate's `(?i)`): each word as it stands or as a JSON string
+    /// holds it (a quote or a backslash escaped as `serde_json` writes them; a non-ASCII character it
+    /// writes as itself), and the whitespace or control characters between two words as any run of them
+    /// (`GAP`): a line end, a tab or a run of spaces in the phrase matches a text borg flattened or
+    /// collapsed (a message, a statistics event), and one a JSON line holds escaped. One regex, which the
+    /// regex crate searches in one pass: O(bytes) per line.
+    ///
+    /// # Errors
+    /// [`PhraseError::Empty`] when `text` is only whitespace or control characters;
+    /// [`PhraseError::TooLong`] when the matcher exceeds the regex crate's size limit.
+    pub fn new(text: &str) -> Result<Phrase, PhraseError> {
+        let t = text.trim();
+        let words: Vec<&str> = t.split(gap).filter(|w| !w.is_empty()).collect();
+        if words.is_empty() {
+            return Err(PhraseError::Empty);
+        }
+        let mut pattern = String::new();
+        for (i, w) in words.iter().enumerate() {
+            if i > 0 {
+                pattern.push_str(GAP);
+            }
+            let json = serde_json::to_string(w).map_err(|_| PhraseError::TooLong)?;
+            pattern.push_str("(?:");
+            pattern.push_str(&regex::escape(w));
+            if let Some(body) = json.get(1..json.len().saturating_sub(1)).filter(|body| body != w) {
+                pattern.push('|');
+                pattern.push_str(&regex::escape(body));
+            }
+            pattern.push(')');
+        }
+        // The error names no pattern: its text would be the phrase's.
+        let whole = regex::bytes::RegexBuilder::new(&pattern).case_insensitive(true).build().map_err(|_| PhraseError::TooLong)?;
+        // A text cut with a `…` ending in a start of the phrase: a presence prompt (presence.rs `first_line`,
+        // `PROMPT_CHARS` characters) or a statistics event's text (stats.rs `excerpt`, `FEED_CHARS`), so
+        // at most the longer of the two of it, longest first, in the form `excerpt` keeps (`collapsed`;
+        // `cut_through` collapses the text too). A start counts from `START_CHARS` characters on (its
+        // trailing space aside), and at a word's start (`word_start`). Should it not build, every cut
+        // text counts as one.
+        let one = words.join(" ");
+        let least = START_CHARS.min(one.chars().count());
+        let most = crate::presence::PROMPT_CHARS.max(crate::stats::FEED_CHARS);
+        let ends: Vec<usize> = one.char_indices().map(|(i, c)| i + c.len_utf8()).take(most).collect();
+        let starts: Vec<String> =
+            ends.iter().rev().filter_map(|&end| one.get(..end)).filter(|s| s.trim_end().chars().count() >= least).map(regex::escape).collect();
+        let anchor = word_start(&one);
+        let cut = regex::bytes::RegexBuilder::new(&format!("{anchor}(?:{})…\\z", starts.join("|"))).case_insensitive(true).build().ok();
+        // presence.rs `first_line` keeps only a prompt's first line, which may end at any gap between two
+        // of the phrase's words: the prompt was typed across a line end there (the phrase's own first line
+        // is one such start). So a prompt ending in its first words, as many as hold `START_CHARS`
+        // characters, or more, at a word's start (`word_start`), in the form `collapsed` keeps
+        // (`first_line_of` collapses the prompt too): `w1 w2(?: w3(?: w4)?)?\z`, one group per further
+        // word, O(the phrase's length). Its whole ending a prompt is a `hit` too. A prompt `first_line`
+        // did not cut holds at most `PROMPT_CHARS` characters, so only the words of a start that fits count
+        // (one that cut ends in `…`, `cut_through`'s). Should it not build, every prompt counts as one.
+        let mut fits = 0usize;
+        let mut chars = 0usize;
+        let mut need = 0usize;
+        for w in &words {
+            chars += w.chars().count() + usize::from(fits > 0);
+            if chars > crate::presence::PROMPT_CHARS {
+                break;
+            }
+            fits += 1;
+            if need == 0 && chars >= least {
+                need = fits;
+            }
+        }
+        let head = (words.len() > 1 && need > 0).then(|| {
+            let mut pattern = String::with_capacity(t.len() * 2);
+            pattern.push_str(anchor);
+            for (i, w) in words.iter().take(fits).enumerate() {
+                if i >= need {
+                    pattern.push_str("(?:");
+                }
+                if i > 0 {
+                    pattern.push(' ');
+                }
+                pattern.push_str(&regex::escape(w));
+            }
+            pattern.push_str(&")?".repeat(fits.saturating_sub(need)));
+            pattern.push_str("\\z");
+            let r = regex::bytes::RegexBuilder::new(&pattern).case_insensitive(true).build();
+            r.ok().or_else(|| regex::bytes::Regex::new("").ok())
+        });
+        Ok(Phrase { whole, cut, head: head.flatten(), words: words.len() > 1 })
+    }
+
+    /// Whether `bytes` hold the phrase, anywhere.
+    fn hit(&self, bytes: &[u8]) -> bool {
+        self.whole.is_match(bytes)
+    }
+
+    /// Whether the stored line `line` of a file under `rule` holds the phrase in its text: in a JSON
+    /// object, a string value of a member that is no `BOOKKEEPING` nor the rule's own
+    /// (`Rule::bookkeeping`), at any depth (never a key, a number or an id, name, repo, session, path,
+    /// time or hash); in a line that is no JSON object (a state file's text) or does not parse, anywhere;
+    /// in a state file of bookkeeping alone (`Rule::Ledger`), never. `hit` first, O(its bytes): only a
+    /// line holding it somewhere is parsed, borrowed (`Members`, raw values), each string matched as its
+    /// JSON holds it, each member looked up in O(log n).
+    fn held(&self, rule: Rule, line: &[u8]) -> bool {
+        if rule == Rule::Ledger || !self.hit(line) {
+            return false;
+        }
+        match std::str::from_utf8(line).map(str::trim_ascii_start) {
+            Ok(t) if t.starts_with('{') => self.in_text(t, rule.bookkeeping()).unwrap_or(true),
+            _ => true,
+        }
+    }
+
+    /// `held` of the raw JSON value `json`, the members `also` (sorted) skipped beside `BOOKKEEPING`; None
+    /// when it does not parse.
+    fn in_text(&self, json: &str, also: &[&str]) -> Option<bool> {
+        match json.as_bytes().first() {
+            Some(b'"') => Some(self.hit(json.as_bytes())),
+            Some(b'{') => {
+                let m: crate::jsonl::Members = serde_json::from_str(json).ok()?;
+                for (k, v) in &m.0 {
+                    let kept = BOOKKEEPING.binary_search(&&**k).is_ok() || also.binary_search(&&**k).is_ok();
+                    if !kept && self.in_text(v.get(), also)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            Some(b'[') => {
+                let items: Vec<&RawValue> = serde_json::from_str(json).ok()?;
+                for v in items {
+                    if self.in_text(v.get(), also)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// Whether `text`, a presence record's prompt that presence.rs cut (`first_line`) or a statistics
+    /// event's text that stats.rs cut (`excerpt`), both ending in `…`, was cut through the phrase: it
+    /// ends in a start of it, which `hit` does not see, of `START_CHARS` characters or more at a word's
+    /// start (`word_start`).
+    fn cut_through(&self, text: &str) -> bool {
+        text.ends_with('…') && self.cut.as_ref().is_none_or(|r| r.is_match(collapsed(text).as_bytes()))
+    }
+
+    /// Whether `prompt`, a presence record's prompt (presence.rs `first_line`: a prompt's first line), ends
+    /// in a start of the phrase's words, its first words holding `START_CHARS` characters or more, at a
+    /// word's start (`word_start`), as a prompt typed with a line end inside the phrase shows it (a phrase
+    /// spanning lines, or one whose words the engineer broke across lines): also when its next line was
+    /// no rest of the phrase, as `cut_through` takes a start that began other words. Never for a one-word
+    /// phrase, which no line end splits.
+    fn first_line_of(&self, prompt: &str) -> bool {
+        !prompt.is_empty() && self.head.as_ref().is_some_and(|r| r.is_match(collapsed(prompt).as_bytes()))
+    }
+
+    /// Whether the presence record's `prompt` was cut through the phrase (`cut_through`, `first_line_of`).
+    fn cut_prompt(&self, prompt: &str) -> bool {
+        self.cut_through(prompt) || self.first_line_of(prompt)
+    }
+
+    /// Whether the statistics event `e`'s text was cut through the phrase (`cut_through`).
+    fn cut_event(&self, e: &EventOf) -> bool {
+        e.has_text() && e.text.and_then(|t| serde_json::from_str::<Text>(t.get()).ok()).is_some_and(|t| self.cut_through(&t))
+    }
+
+    /// Whether `line`, of a file under `rule`, holds a text borg cut through the phrase, which `hit` does
+    /// not see and `judge` clears: a presence record's prompt (`cut_prompt`) or a statistics event's text
+    /// (`cut_event`; only an event whose JSON holds `…"`, a text stats.rs cut, is parsed). `search` asks
+    /// here and `judge` the same two checks on the record it parsed, so what the dry run counts is what
+    /// `--apply` clears.
+    fn cut_in(&self, rule: Rule, line: &[u8]) -> bool {
+        match rule {
+            Rule::Presence => parsed::<PresenceOf>(line).is_some_and(|p| self.cut_prompt(or_empty(p.prompt.as_ref()))),
+            Rule::Stats => cut_mark(line) && parsed::<EventOf>(line).is_some_and(|e| self.cut_event(&e)),
+            _ => false,
+        }
+    }
+
+    /// The lines (0-based, as `pass` reads them) of the plain-text file `path` that hold part of the phrase
+    /// across a line end: a session's task (hook.rs, a raw prompt) holds its line ends as they are, and
+    /// `hit` sees one line at a time. None for a one-word phrase, which no line end splits, or when no
+    /// match spans one. One read of the file, O(its bytes); a missing file holds none.
+    ///
+    /// # Errors
+    /// A file that cannot be read.
+    fn spanning(&self, path: &Path) -> std::io::Result<Option<FxSet<usize>>> {
+        if !self.words {
+            return Ok(None);
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut lines = FxSet::default();
+        let (mut at, mut line) = (0usize, 0usize);
+        for m in self.whole.find_iter(&bytes) {
+            let ends = memchr::memchr_iter(b'\n', &bytes[m.start()..m.end()]).count();
+            if ends == 0 {
+                continue;
+            }
+            line += memchr::memchr_iter(b'\n', &bytes[at..m.start()]).count();
+            lines.extend(line..=line + ends);
+            line += ends;
+            at = m.end();
+        }
+        Ok((!lines.is_empty()).then_some(lines))
+    }
+}
+
+/// Why a phrase is refused (`Phrase::new`). Neither message holds the phrase.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PhraseError {
+    #[error("--text wants a phrase")]
+    Empty,
+    #[error("the phrase is too long to search for")]
+    TooLong,
 }
 
 impl Sets {
@@ -1232,56 +2071,85 @@ struct Found {
     notes: BTreeSet<(String, String)>,
 }
 
-/// What `rule` does with `line`; the synced lines it removes are hashed into `found`. A line whose
-/// projection does not parse (torn by a crash or a full disk, or not UTF-8), which every reader skips,
-/// goes when it names an erased id as a whole token: it holds nothing a reader counts, and may hold the
-/// text.
-fn judge(rule: Rule, line: &[u8], sets: &Sets, synced: bool, found: &mut Found) -> Edit {
-    fn parsed<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Option<T> {
-        std::str::from_utf8(line).ok().and_then(|t| serde_json::from_str(t).ok())
-    }
+/// `line` parsed as `T`, borrowing from it; None when it is no UTF-8 or no such JSON.
+fn parsed<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Option<T> {
+    std::str::from_utf8(line).ok().and_then(|t| serde_json::from_str(t).ok())
+}
+
+/// Whether the JSON line `line` holds a string ending in `…` (`…"`): a statistics event whose text
+/// stats.rs cut (`excerpt`) holds one. O(its bytes), no parse.
+fn cut_mark(line: &[u8]) -> bool {
+    memchr::memmem::find(line, "…\"".as_bytes()).is_some()
+}
+
+/// What `rule` does with `line`; the synced lines it removes or changes are hashed into `found`. A line
+/// whose projection does not parse (torn by a crash or a full disk, or not UTF-8), which every reader
+/// skips, goes when it names an erased id as a whole token: it holds nothing a reader counts, and may
+/// hold the text. A line of a synced log or of a copy of one (`by_hash`) whose hash an erase named (a
+/// peer's, or one stopped midway) goes whatever its rule; only a synced log's (`synced`) hash goes into
+/// the record. With a phrase (`--text`), a line holding it in its text (`Phrase::held`) goes, or,
+/// where the rule keeps a line's ids and counts (the outcomes, statistics, presence and absorbs), loses
+/// the text field that holds it and goes only when its text still holds it.
+fn judge(rule: Rule, line: &[u8], sets: &Sets, (synced, by_hash): (bool, bool), found: &mut Found) -> Edit {
     let text = || std::str::from_utf8(line).ok();
+    // Hashed only while an erase names a hash: O(1) per line after the hash.
+    let hash = if by_hash && !sets.hashes.is_empty() { text().map(crate::mesh::line_hash) } else { None };
+    if let Some(h) = hash
+        && sets.hashes.contains(&h)
+    {
+        if synced {
+            found.hashes.insert(h);
+        }
+        return Edit::Drop;
+    }
+    let phrase = sets.phrase.as_ref();
+    let hit = phrase.is_some_and(|p| p.held(rule, line));
     let unreadable = || sets.named(line);
     let gone = match rule {
-        Rule::Lessons | Rule::Cues => parsed::<IdOf>(line).map_or_else(unreadable, |l| sets.lessons.contains(&*l.id)),
-        Rule::Episodes => parsed::<IdOf>(line).map_or_else(unreadable, |e| sets.episodes.contains(&*e.id)),
-        Rule::Constraints => parsed::<ConstraintOf>(line).map_or_else(unreadable, |c| c.erased(&sets.lessons)),
+        Rule::Lessons | Rule::Cues => hit || parsed::<IdOf>(line).map_or_else(unreadable, |l| sets.lessons.contains(&*l.id)),
+        Rule::Episodes => hit || parsed::<IdOf>(line).map_or_else(unreadable, |e| sets.episodes.contains(&*e.id)),
+        Rule::Constraints => hit || parsed::<ConstraintOf>(line).map_or_else(unreadable, |c| c.erased(&sets.lessons)),
         // An erased episode in `episodes` is a whole id token: a line naming none stays unparsed.
-        Rule::Reasoning if !sets.named(line) => false,
+        Rule::Reasoning if !hit && !sets.named(line) => false,
         Rule::Reasoning => match parsed::<NoteOf>(line) {
-            Some(n) if n.episodes.iter().any(|e| sets.episodes.contains(&**e)) => {
+            Some(n) if hit || n.episodes.iter().any(|e| sets.episodes.contains(&**e)) => {
                 if !n.commit.is_empty() {
                     found.notes.insert((n.repo.into_owned(), n.commit.into_owned()));
                 }
                 true
             }
             Some(_) => false,
-            None => unreadable(),
+            None => hit || unreadable(),
         },
         Rule::Outcomes => {
-            // Only a line that names an erased lesson is parsed; one that does not parse goes.
-            if !names(line, &|t: &str| sets.lessons.contains(t)) {
+            // Only a line that names an erased lesson or holds the phrase is parsed; one that does not
+            // parse goes.
+            if !hit && !names(line, &|t: &str| sets.lessons.contains(t)) {
                 return Edit::Keep;
             }
-            return text().map_or(Edit::Drop, |t| cleared(t, &sets.lessons));
+            return text().map_or(Edit::Drop, |t| cleared(t, &sets.lessons, phrase));
         }
-        Rule::Named => sets.named(line),
-        Rule::State => sets.named(line) && !id_marker(line),
-        Rule::Said => !id_marker(line) && (sets.named(line) || sets.words.as_ref().is_some_and(|w| w.is_match(line))),
+        Rule::Named => hit || sets.named(line),
+        Rule::State | Rule::Ledger => hit || (sets.named(line) && !id_marker(line)),
+        Rule::Said => hit || (!id_marker(line) && (sets.named(line) || sets.words.as_ref().is_some_and(|w| w.is_match(line)))),
         // No erased episode's prompt to clear (`Sets::erased_prompt` is false for every record): only a
         // line naming an erased id is parsed, to see whether it is unreadable.
-        Rule::Presence if sets.prompts.is_empty() && (sets.sessions.is_empty() || sets.words.is_none()) && !sets.named(line) => false,
+        // By text, every record is read: its prompt may be cut through the phrase (`Phrase::cut_through`).
+        Rule::Presence if !hit && phrase.is_none() && sets.prompts.is_empty() && (sets.sessions.is_empty() || sets.words.is_none()) && !sets.named(line) => {
+            false
+        }
         Rule::Presence => {
-            let Some(p) = parsed::<PresenceOf>(line) else { return if unreadable() { Edit::Drop } else { Edit::Keep } };
-            if !sets.erased_prompt(&p) {
+            let Some(p) = parsed::<PresenceOf>(line) else { return if hit || unreadable() { Edit::Drop } else { Edit::Keep } };
+            let cut = || phrase.is_some_and(|ph| ph.cut_prompt(or_empty(p.prompt.as_ref())));
+            if !hit && !sets.erased_prompt(&p) && !cut() {
                 return Edit::Keep;
             }
             // Should the line not be rewritable, it goes whole: its prompt must.
-            return text().and_then(|t| with_members(t, |k, _| (k == "prompt").then(|| "\"\"".to_string()))).map_or(Edit::Drop, Edit::Put);
+            return clear(rule, text(), "prompt", "\"\"", phrase);
         }
         Rule::Queen => {
-            // The queue is parsed per line only when a queen lesson is erased.
-            let named = sets.named(line);
+            // The queue is parsed per line only when a queen lesson is erased or the line holds the phrase.
+            let named = hit || sets.named(line);
             let q = (named || !sets.decisions.is_empty()).then(|| text().and_then(|t| serde_json::from_str::<QuestionOf>(t).ok())).flatten();
             let gone = named || q.as_ref().and_then(|q| q.decision_key.as_deref()).is_some_and(|k| sets.decisions.contains(k));
             if gone && let Some(q) = q {
@@ -1291,35 +2159,57 @@ fn judge(rule: Rule, line: &[u8], sets: &Sets, synced: bool, found: &mut Found) 
         }
         // Only an event's text: the event stays with its kind, ids and counts, as an outcome line does,
         // so the published rollups (stats.rs `rollup`, which never folds the text) keep their counts.
-        Rule::Stats => {
-            let named = sets.named(line);
-            if !named && sets.events.is_empty() && sets.subjects.is_empty() {
-                return Edit::Keep;
-            }
-            // An event that names an erased id but does not parse is counted by no rollup: it goes.
-            let Some(t) = text() else { return if named { Edit::Drop } else { Edit::Keep } };
-            let gone = match serde_json::from_str::<EventOf>(t) {
-                Ok(e) => e.has_text() && (named || sets.own_event(&e)),
-                Err(_) => return if named { Edit::Drop } else { Edit::Keep },
-            };
-            if !gone {
-                return Edit::Keep;
-            }
-            // Should the line not be rewritable, it goes whole: its text must.
-            return with_members(t, |k, _| (k == "text").then(|| "\"\"".to_string())).map_or(Edit::Drop, Edit::Put);
-        }
+        Rule::Stats => return stats_event(line, sets, hit),
         Rule::Origins => {
-            text().and_then(crate::mesh::OriginRef::parse).and_then(|o| o.hash()).is_some_and(|h| sets.hashes.contains(&h) || found.hashes.contains(&h))
+            hit || text().and_then(crate::mesh::OriginRef::parse).and_then(|o| o.hash()).is_some_and(|h| sets.hashes.contains(&h) || found.hashes.contains(&h))
+        }
+        Rule::Plain | Rule::Messages => hit,
+        // The absorb stays without its note: a new line, which travels as this node's; the line it
+        // replaces is removed, by its hash, here and on the members.
+        Rule::Absorbs => {
+            if !hit {
+                return Edit::Keep;
+            }
+            let edit = clear(rule, text(), "note", "null", phrase);
+            if synced && let Some(t) = text() {
+                found.hashes.insert(hash.unwrap_or_else(|| crate::mesh::line_hash(t)));
+            }
+            return edit;
         }
         Rule::Leftover => true,
     };
     if !gone {
         return Edit::Keep;
     }
-    if synced && let Ok(t) = std::str::from_utf8(line) {
-        found.hashes.insert(crate::mesh::line_hash(t));
+    if synced && let Some(t) = text() {
+        found.hashes.insert(hash.unwrap_or_else(|| crate::mesh::line_hash(t)));
     }
     Edit::Drop
+}
+
+/// `judge` of a statistics event (`Rule::Stats`): its `text` cleared when it names an erased id, is an
+/// erased episode's own event, holds the phrase in its text (`hit`, `Phrase::held`) or was cut through it; the line goes whole when
+/// it cannot be rewritten, or when it names an erased id and does not parse.
+fn stats_event(line: &[u8], sets: &Sets, hit: bool) -> Edit {
+    let phrase = sets.phrase.as_ref();
+    let named = hit || sets.named(line);
+    // By text, an event whose text stats.rs cut (`excerpt`: it ends in `…`, so its JSON in `…"`) is
+    // parsed: it may be cut through the phrase (`Phrase::cut_through`).
+    let cut = phrase.filter(|_| cut_mark(line));
+    if !named && cut.is_none() && sets.events.is_empty() && sets.subjects.is_empty() {
+        return Edit::Keep;
+    }
+    // An event that names an erased id but does not parse is counted by no rollup: it goes.
+    let Some(t) = std::str::from_utf8(line).ok() else { return if named { Edit::Drop } else { Edit::Keep } };
+    let gone = match serde_json::from_str::<EventOf>(t) {
+        Ok(e) => hit || (e.has_text() && (named || sets.own_event(&e) || cut.is_some_and(|ph| ph.cut_event(&e)))),
+        Err(_) => return if named { Edit::Drop } else { Edit::Keep },
+    };
+    if !gone {
+        return Edit::Keep;
+    }
+    // Should the line not be rewritable, it goes whole: its text must.
+    clear(Rule::Stats, Some(t), "text", "\"\"", phrase)
 }
 
 // ---------------------------------------------------------------- the plan
@@ -1335,6 +2225,10 @@ struct Graph {
     /// The lessons with a tombstone `borg move` left (reach.rs `MOVED`): their text lives on in the
     /// collective they were moved to.
     moved: HashSet<String>,
+    /// The lessons with a line in the team's lessons (`LESSONS`) or a copy of it: synced to the team's
+    /// members, tombstones included (a personal lesson's earlier versions there were synced too). A
+    /// lesson only in `personal.jsonl` is the engineer's alone.
+    team: HashSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -1373,9 +2267,13 @@ pub(crate) fn each_line(path: &Path, mut f: impl FnMut(&str)) {
 fn graph(targets: &[Target]) -> Graph {
     let mut g = Graph::default();
     for t in targets.iter().filter(|t| t.rule == Rule::Lessons) {
+        let team = t.path.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(LESSONS.as_bytes()));
         each_line(&t.path, |line| {
             let Ok(l) = serde_json::from_str::<LinksOf>(line) else { return };
             *crate::jsonl::slot(&mut g.lines, &l.id, || 0) += 1;
+            if team && !g.team.contains(&*l.id) {
+                g.team.insert(l.id.to_string());
+            }
             if l.question.is_some_and(|q| q.get().strip_prefix('"').and_then(|q| q.strip_suffix('"')) == Some(crate::reach::MOVED)) && !g.moved.contains(&*l.id)
             {
                 g.moved.insert(l.id.to_string());
@@ -1457,6 +2355,7 @@ impl std::fmt::Display for Deleted {
 
 /// What an erase would do (`plan`) or did (`apply`).
 #[derive(Debug, Default, Clone)]
+#[allow(clippy::struct_excessive_bools, reason = "independent facts of one plan, each read on its own; no state machine")]
 pub struct Plan {
     pub home: PathBuf,
     /// The lessons erased, with how many lines (versions) of each the lessons files hold.
@@ -1489,10 +2388,58 @@ pub struct Plan {
     /// The writes borg skipped while the erase held the store's write fence (fence.rs `skipped`): of hooks
     /// whose wait (`fence::HOOK_WAIT` in all) ran out, of writers that waited `fence::WRITER_WAIT`.
     pub skipped: u64,
+    /// Of the lessons and constraints erased, those the team's record names, which the mesh carries to
+    /// the collective's members (module doc "The record"): each with a line in the team's lessons or a
+    /// copy of it (`Graph::team`), a constraint (its log is synced), or the team's in the erase this one
+    /// finishes; and [`ID_BYTES`]-shaped. A lesson only in `personal.jsonl`, or one whose scope cannot be
+    /// told (no line of it is left here), stays on this machine. For an erase received from a peer
+    /// (`apply_received`), whose team's record is the peer's, only those of an erase of this machine's
+    /// engineer it finishes (`erasing.json` not marked `peer`).
+    pub team: BTreeSet<String>,
+    /// `--text`: each file holding the phrase, with how many of its lines do and the lessons, episodes
+    /// or constraints those lines are of (`search`); None for an erase by id.
+    pub hits: Option<Vec<Hit>>,
     /// An erase stopped midway, which this one finishes: its record.
     pending: Option<Record>,
     /// The latest time of an erase the store held when planned (`Erased::newest`).
     newest: i64,
+    /// An erase received from a peer (`apply_received`): it writes no team's record of its own.
+    peer: bool,
+    /// `--text`: the phrase is part of an id the erase names (`Erase::in_ids`), which this output shows.
+    pub phrase_in_ids: bool,
+    /// An erase received from a peer that finishes one of this machine's engineer stopped midway
+    /// (`erasing.json` not marked `peer`): the team's record that erase writes, under its time and
+    /// engineer, its team ids, and the hashes of `erasing.json` no team's record names already (so the
+    /// peer's own hashes never echo back). None when it carries nothing. An erase by text the apply keeps
+    /// open (`keeps_text_open`) and the engineer finishes later writes a team's record of its own, at its
+    /// own time; that one's hashes leave out those this record names (`carried`), its ids may repeat.
+    local: Option<Record>,
+    /// This node is an `observe` member (`observer`, read when planned): every member refuses the erases
+    /// it signs, so it writes no team's record (`carries`), and nothing it erased travels should it be
+    /// made a writer later: its record names no `team` and is marked `peer` (`record`), so a run that
+    /// finishes it after a stop, the mesh's or an erase of other ids, writes no team's record of it
+    /// (`prepare`, `theirs`).
+    observer: bool,
+    /// The line hashes a team's record held here names already (`Erased::carried_hashes`, a peer's or an
+    /// earlier one's): an engineer's team's record leaves them out (`team_hashes`), so a peer's erase this
+    /// one finishes is not published again under this engineer.
+    carried: HashSet<[u8; 32]>,
+}
+
+/// One file holding the phrase of `--text` (`search`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hit {
+    pub path: PathBuf,
+    /// How many of its lines hold it in their text (`Phrase::held`).
+    pub lines: usize,
+    /// How many of its other lines hold a text borg cut through it, a presence prompt or a statistics
+    /// event's text ending in a start of it (`Phrase::cut_in`), which loses that text.
+    pub cut: usize,
+    /// What the ids are: "lesson", "episode" or "constraint"; None for a file whose lines are no
+    /// lesson's, episode's or constraint's own (their text alone goes).
+    pub of: Option<&'static str>,
+    /// The ids of the lessons, episodes or constraints whose lines hold it: erased whole.
+    pub ids: BTreeSet<String>,
 }
 
 impl Plan {
@@ -1504,6 +2451,37 @@ impl Plan {
 
     fn shown(&self, p: &Path) -> String {
         p.strip_prefix(&self.home).map_or_else(|_| p.display().to_string(), |r| r.display().to_string())
+    }
+
+    /// `describe`'s lines of an erase by text's search (`hits`) into `out`; true when the plan ends there
+    /// (the phrase found nowhere and no erase pending).
+    fn hits_lines(&self, hits: &[Hit], out: &mut Vec<String>) -> bool {
+        if hits.is_empty() && self.pending.is_none() {
+            out.push("  not found: the phrase is in no file this erase searches (below); nothing changes".into());
+            out.extend(self.out_of_reach.iter().filter(|l| l.starts_with(SEARCHED)).map(|l| format!("  {l}")));
+            // Not here is not gone: a member's store, a session still running or a cut text may hold it.
+            let rest: Vec<String> = self.out_of_reach.iter().filter(|l| !l.starts_with(SEARCHED)).map(|l| format!("  {l}")).collect();
+            if !rest.is_empty() {
+                out.push("out of borg's reach here, where the phrase may still be:".into());
+                out.extend(rest);
+            }
+            return true;
+        }
+        let n: usize = hits.iter().map(|h| h.lines).sum();
+        let cut: usize = hits.iter().map(|h| h.cut).sum();
+        out.push(format!("  the phrase is in {n} line(s); a lesson's, episode's or constraint's line takes it whole, any other line goes or loses its text:"));
+        if cut > 0 {
+            out.push(format!("  and {cut} cut text(s) end in a start of it (a presence prompt, a statistics event's text): each loses its text"));
+        }
+        for h in hits {
+            let of = match h.of {
+                Some(what) if !h.ids.is_empty() => format!(", of {what}(s) {}", h.ids.iter().map(String::as_str).collect::<Vec<_>>().join(", ")),
+                _ => String::new(),
+            };
+            let cut = if h.cut > 0 { format!(", {} cut text(s) ending in a start of it", h.cut) } else { String::new() };
+            out.push(format!("    {}: {} line(s){of}{cut}", self.shown(&h.path), h.lines));
+        }
+        false
     }
 
     /// What the erase changes, one line each.
@@ -1520,6 +2498,11 @@ impl Plan {
         }
         if !self.unknown.is_empty() {
             out.push(format!("  not found: {} (no lesson or episode of this collective, and none erased here before)", self.unknown.join(", ")));
+            return out;
+        }
+        if let Some(hits) = &self.hits
+            && self.hits_lines(hits, &mut out)
+        {
             return out;
         }
         if self.is_empty() {
@@ -1548,9 +2531,37 @@ impl Plan {
         if self.vectors {
             out.push("  vectors/: drop the index; rebuilt from the remaining lessons".into());
         }
-        out.push(format!("  {FILE}: append one record: the ids, the episodes' keys and {} line hash(es), no text", self.hash_count()));
-        if self.pending.is_some() {
-            out.push(format!("  {PENDING}: an erase stopped midway; this one finishes it"));
+        let (hashes, carried) = (self.hash_count(), self.team_hash_count());
+        if self.carries(carried) {
+            let team: Vec<&str> = self.team.iter().map(String::as_str).collect();
+            let those = match carried {
+                0 => None,
+                n if n == hashes => Some("those hashes".to_string()),
+                n => Some(format!("{n} of those hashes (a team's record names the others already)")),
+            };
+            let what = match (team.is_empty(), those) {
+                (true, Some(h)) => format!("{h} alone"),
+                (false, Some(h)) => format!("lessons {} and {h}", team.join(", ")),
+                (_, None) => format!("lessons {}", team.join(", ")),
+            };
+            out.push(format!(
+                "  {FILE}: append two records, no text: this machine's (the ids, the episodes' keys and {hashes} line hash(es)), and the team's \
+                 ({what}), {}",
+                carried_to(&self.home)
+            ));
+        } else {
+            out.push(format!("  {FILE}: append one record: the ids, the episodes' keys and {hashes} line hash(es), no text"));
+        }
+        match &self.pending {
+            Some(p) if p.text && self.hits.is_some() => out.push(format!(
+                "  {PENDING}: an erase by text stopped midway; this one finishes it, given the same phrase (borg cannot tell: it writes the phrase nowhere)"
+            )),
+            Some(p) if p.text => out.push(format!(
+                "  {PENDING}: an erase by text stopped midway; this one erases what it had found, but it stays open: only \
+                 `borg memory forget --text - --apply` run again with the same phrase finishes it"
+            )),
+            Some(_) => out.push(format!("  {PENDING}: an erase stopped midway; this one finishes it")),
+            None => {}
         }
         if !self.out_of_reach.is_empty() {
             out.push("out of borg's reach (this erase does not change them):".into());
@@ -1563,6 +2574,15 @@ impl Plan {
     fn hash_count(&self) -> usize {
         let earlier = self.pending.iter().flat_map(|p| &p.hashes).filter(|h| crate::mesh::lower_hex::<32>(h).is_none_or(|b| !self.hashes.contains(&b)));
         self.hashes.len() + earlier.count()
+    }
+
+    /// Of the record's line hashes (`hash_count`), how many the team's record carries: those no team's
+    /// record held here names already (`carried`).
+    fn team_hash_count(&self) -> usize {
+        let theirs = self.theirs();
+        let new = |b: &[u8; 32]| !self.carried.contains(b) && !theirs.contains(b);
+        let earlier = self.pending.iter().flat_map(|p| &p.hashes).filter_map(|h| crate::mesh::lower_hex::<32>(h));
+        self.hashes.iter().filter(|b| new(b)).count() + earlier.filter(|b| !self.hashes.contains(b) && new(b)).count()
     }
 
     /// The record of this erase at `ms` by `by`, an interrupted erase's hashes merged in. Its time is
@@ -1580,7 +2600,63 @@ impl Plan {
             episodes: self.episodes.values().cloned().collect(),
             hashes: hashes.into_iter().collect(),
             at: self.at,
+            mesh: false,
+            team: if self.observer { Vec::new() } else { self.team.iter().cloned().collect() },
+            peer: (self.peer && self.local.is_none()) || self.observer,
+            text: self.by_text(),
         }
+    }
+
+    /// Whether the record is marked as an erase by text (`Record::text`): this one is, or it finishes what
+    /// one stopped midway had found.
+    fn by_text(&self) -> bool {
+        self.hits.is_some() || self.pending.as_ref().is_some_and(|p| p.text)
+    }
+
+    /// Whether this erase finishes what an erase by text stopped midway had found, without its phrase
+    /// (an erase by id, or a peer's): that erase stays open (`Record::text`), `finish` puts its pending
+    /// record back.
+    fn keeps_text_open(&self) -> bool {
+        self.hits.is_none() && self.pending.as_ref().is_some_and(|p| p.text)
+    }
+
+    /// Whether this erase writes the team's record, `hashes` line hashes of it the team's (`team_hashes`):
+    /// one this machine's engineer ran that took a team lesson or constraint, or removed a synced line no
+    /// team's record names yet; or a peer's (`apply_received`) that finishes such an erase stopped midway
+    /// (`local`). Never on an `observe` member (`observer`).
+    fn carries(&self, hashes: usize) -> bool {
+        if self.observer {
+            false
+        } else if self.peer {
+            self.local.is_some()
+        } else {
+            !self.team.is_empty() || hashes > 0
+        }
+    }
+
+    /// The team's record beside this machine's `own` (module doc "The record"): its time, engineer and
+    /// line hashes no team's record held here names yet (`carried`), and the team's lessons alone
+    /// (`team`); no episode, no outcome-log length. For a peer's erase, the one of the engineer's erase it
+    /// finishes (`local`). None when it carries nothing (`carries`).
+    fn team_record(&self, own: &Record) -> Option<Record> {
+        let theirs = self.theirs();
+        let new = |b: [u8; 32]| !self.carried.contains(&b) && !theirs.contains(&b);
+        let hashes: Vec<String> = own.hashes.iter().filter(|h| crate::mesh::lower_hex::<32>(h).is_none_or(new)).cloned().collect();
+        if !self.carries(hashes.len()) {
+            return None;
+        }
+        if self.peer {
+            return self.local.clone();
+        }
+        Some(Record { kind: KIND, ms: own.ms, by: team_by(&own.by), lessons: own.team.clone(), hashes, mesh: true, ..Record::default() })
+    }
+
+    /// The line hashes of the erase stopped midway that this one finishes when its team's record is not
+    /// this engineer's to write (`Record::peer`: a peer's, carried by the peer's record, or one this node
+    /// ran as an `observe` member, which never travels): the team's record leaves them out. Empty
+    /// otherwise.
+    fn theirs(&self) -> HashSet<[u8; 32]> {
+        self.pending.iter().filter(|p| p.peer).flat_map(|p| &p.hashes).filter_map(|h| crate::mesh::lower_hex::<32>(h)).collect()
     }
 
     /// The git notes of the removed reasoning excerpts, as out of reach.
@@ -1628,6 +2704,10 @@ fn pending(home: &Path) -> Pending {
         episodes: r.episodes.iter().map(GoneRef::owned).collect(),
         hashes: r.hashes.iter().map(|h| h.to_string()).collect(),
         at: r.at,
+        mesh: r.mesh,
+        team: r.team.iter().map(|l| l.to_string()).collect(),
+        peer: r.peer,
+        text: r.text,
     })
 }
 
@@ -1638,31 +2718,132 @@ fn pending_of(home: &Path) -> Option<(i64, String)> {
     parse(text.trim_end()).map(|r| (r.ms, r.by.to_string()))
 }
 
-/// Whether `erased.jsonl` of `home` holds the record of the erase at `ms` by `by` (an erase that stopped
-/// after appending it, before removing `PENDING`).
+/// Whether `erased.jsonl` of `home` holds this machine's record (no `mesh`) of the erase at `ms` by `by`
+/// (an erase that stopped after appending it, before removing `PENDING`). The team's record of it, at the
+/// same time and by the same engineer, is not it: it lacks the episodes' keys and the outcome log's
+/// length.
 fn recorded(home: &Path, ms: i64, by: &str) -> bool {
     let mut found = false;
-    each_line(&home.join(FILE), |line| found |= guard(line).is_some_and(|r| r.ms == ms && r.by == by));
+    each_line(&home.join(FILE), |line| found |= guard(line).is_some_and(|r| !r.mesh && r.ms == ms && r.by == by));
     found
 }
 
 /// Plans erasing `ids` (lesson or episode ids) from the store `home`, changing nothing (module doc).
 #[must_use]
 pub fn plan(home: &Path, ids: &[&str]) -> Plan {
-    dry(home, ids, &targets(home))
+    dry(home, Ask::Ids(ids), &targets(home))
+}
+
+/// Plans erasing what holds `phrase` from the store `home` (`--text`, module doc "By text"), changing
+/// nothing.
+#[must_use]
+pub fn plan_text(home: &Path, phrase: &Phrase) -> Plan {
+    dry(home, Ask::Text(phrase), &targets(home))
+}
+
+/// Where an erase comes from: this machine's engineer, or a peer's records received over the mesh
+/// (`apply_received`), with the line hashes they name that this machine has not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source<'a> {
+    Here,
+    Peer(&'a [[u8; 32]]),
+}
+
+/// What an erase is asked for: ids, or a phrase (`--text`).
+#[derive(Debug, Clone, Copy)]
+enum Ask<'a> {
+    Ids(&'a [&'a str]),
+    Text(&'a Phrase),
 }
 
 /// `plan` over `targets`. A file that cannot be read ends the plan there, with its error
 /// (`Plan::error`); `--apply` stops at it too.
-fn dry(home: &Path, ids: &[&str], targets: &[Target]) -> Plan {
-    let mut e = prepare(home, ids, targets);
-    if e.plan.blocked.is_some() || !e.plan.unknown.is_empty() {
+fn dry(home: &Path, ask: Ask, targets: &[Target]) -> Plan {
+    let mut e = match asked(home, ask, targets, Source::Here) {
+        Ok(e) => e,
+        Err(err) => return Plan { home: home.to_path_buf(), error: Some(chain(&err)), ..Plan::default() },
+    };
+    if e.plan.blocked.is_some() || !e.plan.unknown.is_empty() || e.nothing_found() {
         return e.plan;
     }
     if let Err(err) = e.dry_run(targets) {
         e.plan.error = Some(chain(&err));
     }
     e.plan
+}
+
+/// The erase `ask` names, prepared (`prepare`): for a phrase, the ids of the lessons, episodes and
+/// constraints whose lines hold it (`search`), erased whole, and the phrase for every other line.
+///
+/// # Errors
+/// A file the search cannot read.
+fn asked(home: &Path, ask: Ask, targets: &[Target], from: Source) -> Result<Erase, FileError> {
+    match ask {
+        Ask::Ids(ids) => Ok(prepare(home, ids, targets, from, None)),
+        Ask::Text(phrase) => {
+            let hits = search(targets, phrase)?;
+            let ids: BTreeSet<&str> = hits.iter().flat_map(|h| h.ids.iter().map(String::as_str)).collect();
+            let ids: Vec<&str> = ids.into_iter().collect();
+            let mut e = prepare(home, &ids, targets, from, Some(phrase));
+            e.plan.hits = Some(hits);
+            Ok(e)
+        }
+    }
+}
+
+/// The files of `targets` holding `phrase` (`--text`), one pass each, O(its bytes): per file, how many
+/// lines hold it in their text (`Phrase::held`), and, in the lessons, episode and constraint files (and their copies), the ids of the
+/// lines that do (a lesson's or episode's `id`, a constraint's own). A state file is read once more for
+/// the phrase across its lines (`Phrase::spanning`): each line holding part of it counts. Apart, the
+/// presence records and statistics events whose text borg cut through it (`Phrase::cut_in`, as `judge`
+/// asks): an erase that finds the phrase only there still clears them. A rewrite's leftover is not
+/// searched: it is deleted whole; nor is a state file of bookkeeping alone (`LEDGER_FILES`).
+///
+/// # Errors
+/// A file that cannot be read.
+fn search(targets: &[Target], phrase: &Phrase) -> Result<Vec<Hit>, FileError> {
+    let mut out = Vec::new();
+    for t in targets.iter().filter(|t| !matches!(t.rule, Rule::Leftover | Rule::Ledger)) {
+        let of = match t.rule {
+            Rule::Lessons => Some("lesson"),
+            Rule::Episodes => Some("episode"),
+            Rule::Constraints => Some("constraint"),
+            _ => None,
+        };
+        let mut hit = Hit { path: t.path.clone(), of, ..Hit::default() };
+        let spans = if t.rule == Rule::State { phrase.spanning(&t.path).map_err(at_file(&t.path))? } else { None };
+        let mut n = 0usize;
+        pass(&t.path, false, |line| {
+            let spanned = spans.as_ref().is_some_and(|s| s.contains(&n));
+            n += 1;
+            if spanned || phrase.held(t.rule, line) {
+                hit.lines += 1;
+                if let Some(id) = of.and_then(|_| owner(t.rule, line)) {
+                    hit.ids.insert(id);
+                }
+            } else if phrase.cut_in(t.rule, line) {
+                hit.cut += 1;
+            }
+            Edit::Keep
+        })
+        .map_err(at_file(&t.path))?;
+        if hit.lines > 0 || hit.cut > 0 {
+            out.push(hit);
+        }
+    }
+    Ok(out)
+}
+
+/// The id of the lesson, episode or constraint whose line `line` of a file under `rule` is: its `id`
+/// (a constraint's trimmed, as conscience.rs reads it). None for a line that does not parse or names
+/// none; it goes by the phrase alone.
+fn owner(rule: Rule, line: &[u8]) -> Option<String> {
+    let t = std::str::from_utf8(line).ok()?;
+    let id = match rule {
+        Rule::Constraints => serde_json::from_str::<ConstraintOf>(t).ok()?.id.trim().to_string(),
+        _ => serde_json::from_str::<IdOf>(t).ok()?.id.into_owned(),
+    };
+    (!id.trim().is_empty()).then_some(id)
 }
 
 /// The erased episodes' keys from their lines, their own statistics events' keys, and the lines of their
@@ -1724,12 +2905,12 @@ fn keys(targets: &[Target], episodes: &HashSet<String>) -> Keys {
 }
 
 /// The ids of the constraints ratified from one of `lessons`, and of those among `asked` (ids asked for
-/// that name no lesson or episode here), over the constraints file and its copies. conscience.rs
-/// `constraints` delivers a constraint under its own id, so the judge's reasons, a hook's answer and the
-/// statistics name that id, never the lesson's: it is erased with the lesson, or alone when asked for
-/// by that id (its lesson may never have reached this store). An id that is a lesson of the store
-/// (`is_lesson`) is left out, so a clash never takes a kept lesson. One borrowed pass per file, O(its
-/// bytes).
+/// that no lessons file holds and that name no episode here, also one an erase record names already),
+/// over the constraints file and its copies. conscience.rs `constraints` delivers a constraint under its
+/// own id, so the judge's reasons, a hook's answer and the statistics name that id, never the lesson's:
+/// it is erased with the lesson, or alone when asked for by that id (its lesson may never have reached
+/// this store). An id that is a lesson of the store (`is_lesson`, a line in a lessons file) is left out,
+/// so a clash never takes a kept lesson. One borrowed pass per file, O(its bytes).
 fn ratified(targets: &[Target], lessons: &HashSet<String>, asked: &HashSet<&str>, is_lesson: &impl Fn(&str) -> bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if lessons.is_empty() && asked.is_empty() {
@@ -1740,8 +2921,25 @@ fn ratified(targets: &[Target], lessons: &HashSet<String>, asked: &HashSet<&str>
             let Ok(c) = serde_json::from_str::<ConstraintOf>(line) else { return };
             let id = c.id.trim();
             let reached = lessons.contains(c.lesson.trim()) || asked.contains(id);
-            if !id.is_empty() && reached && !lessons.contains(id) && !is_lesson(id) && !out.contains(id) {
+            if !id.is_empty() && reached && !is_lesson(id) && !out.contains(id) {
                 out.insert(id.to_string());
+            }
+        });
+    }
+    out
+}
+
+/// The lessons the constraints were ratified from (their `lesson`), over the constraints file and its
+/// copies: a received erase follows no episode to such a personal lesson (`prepare`). One borrowed pass
+/// per file, O(its bytes).
+fn constraint_lessons(targets: &[Target]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for t in targets.iter().filter(|t| t.rule == Rule::Constraints) {
+        each_line(&t.path, |line| {
+            let Ok(c) = serde_json::from_str::<ConstraintOf>(line) else { return };
+            let lesson = c.lesson.trim();
+            if !lesson.is_empty() && !out.contains(lesson) {
+                out.insert(lesson.to_string());
             }
         });
     }
@@ -1757,8 +2955,8 @@ struct Erase {
 
 /// The plan of erasing `ids` before any pass: the lessons and episodes they reach, with the keys and
 /// sets to judge lines by. An erase pending in a file that cannot be read blocks it (`Plan::blocked`).
-fn prepare(home: &Path, ids: &[&str], targets: &[Target]) -> Erase {
-    let mut plan = Plan { home: home.to_path_buf(), ..Plan::default() };
+fn prepare(home: &Path, ids: &[&str], targets: &[Target], from: Source, phrase: Option<&Phrase>) -> Erase {
+    let mut plan = Plan { home: home.to_path_buf(), peer: matches!(from, Source::Peer(_)), ..Plan::default() };
     match pending(home) {
         Pending::Open(r) => plan.pending = Some(r),
         Pending::Unreadable => plan.blocked = Some(home.join(PENDING)),
@@ -1771,26 +2969,38 @@ fn prepare(home: &Path, ids: &[&str], targets: &[Target]) -> Erase {
     let plan = &mut e.plan;
     let before = Erased::read(home);
     plan.newest = before.newest;
+    plan.observer = observer(home);
+    plan.carried.clone_from(&before.carried_hashes);
     let g = graph(targets);
     let is_lesson = |id: &str| g.episodes_of.contains_key(id) || before.lessons.contains(id);
-    let (mut lesson_seeds, mut episode_seeds): (Vec<String>, Vec<String>) = ids.iter().map(|id| (*id).to_string()).partition(|id| is_lesson(id));
-    if let Some(p) = &plan.pending {
-        lesson_seeds.extend(p.lessons.iter().cloned());
-        episode_seeds.extend(p.episodes.iter().map(|e| e.id.clone()));
+    let seeds: (Vec<String>, Vec<String>) = ids.iter().map(|id| (*id).to_string()).partition(|id| is_lesson(id));
+    let (mut lessons, mut episodes, only_theirs) = reach(&g, ids, seeds, plan.pending.as_ref(), from, targets);
+    // A veto message a peer's erase removes takes the episode made of it here, alone: not the lessons
+    // learned from it, which are the team's (synced to the sender, whose erase names those it took), nor
+    // their other episodes, so the members stay alike.
+    if matches!(from, Source::Peer(_)) {
+        episodes.extend(vetoes(home, &before.hashes));
     }
-    let (mut lessons, mut episodes) = closure(&g, lesson_seeds, episode_seeds);
     // The episodes' keys from their lines, else from the interrupted erase's record, else bare.
     let Keys { gone: mut keys, said, subjects, finders, prompts, own } = keys(targets, &episodes);
     for e in plan.pending.iter().flat_map(|p| &p.episodes) {
         keys.entry(e.id.clone()).or_insert_with(|| e.clone());
     }
     let episode = |id: &str| keys.contains_key(id) || g.lessons_of.contains_key(id) || before.episodes.contains(id);
-    // An id that is no lesson or episode may be a constraint's own: the id borg delivers it under.
-    let asked: HashSet<&str> = ids.iter().copied().filter(|id| !is_lesson(id) && !episode(id)).collect();
+    // An id that no lessons file holds and is no episode may be a constraint's own: the id borg delivers
+    // it under. One an erase record names already (a peer's team's record lists its constraints among its
+    // lessons) seeded the walk as a lesson: a constraint line of that id makes it the constraint.
+    let asked: HashSet<&str> = ids.iter().copied().filter(|id| !g.episodes_of.contains_key(*id) && !episode(id)).collect();
     plan.constraints = ratified(targets, &lessons, &asked, &|id| g.episodes_of.contains_key(id));
-    // Asked for but known nowhere: a typo, or another collective's id. Nothing is erased then.
+    lessons.retain(|l| !plan.constraints.contains(l));
+    // Asked for but known nowhere: a typo, or another collective's id. Nothing is erased then. An id
+    // the phrase's search found (a line too torn for the keys to read) is no ask: dropped, its line goes
+    // by the phrase.
     let known = |id: &str| is_lesson(id) || episode(id) || plan.constraints.contains(id);
     plan.unknown = ids.iter().filter(|id| !known(id)).map(|id| (*id).to_string()).collect();
+    if phrase.is_some() {
+        plan.unknown.clear();
+    }
     if !plan.unknown.is_empty() {
         return e;
     }
@@ -1799,9 +3009,36 @@ fn prepare(home: &Path, ids: &[&str], targets: &[Target]) -> Erase {
     plan.lessons = lessons.iter().map(|l| (l.clone(), g.lines.get(l).copied().unwrap_or(0))).collect();
     plan.episodes = episodes.iter().map(|e| (e.clone(), keys.remove(e).unwrap_or_else(|| Gone { id: e.clone(), ..Gone::default() }))).collect();
     lessons.extend(plan.constraints.iter().cloned());
+    // The team ids of the engineer's erase this one finishes, if it does.
+    let finished: HashSet<&str> = plan.pending.iter().filter(|p| !p.peer).flat_map(|p| &p.team).map(String::as_str).collect();
+    match from {
+        Source::Here => {
+            let theirs = |l: &String| only_theirs.as_ref().is_some_and(|t| t.contains(l));
+            let team = |l: &String| (g.team.contains(l) || plan.constraints.contains(l) || finished.contains(l.as_str())) && !theirs(l);
+            plan.team = lessons.iter().filter(|l| team(l) && id_shaped(l)).cloned().collect();
+        }
+        // A peer's erase is the peer's record; an engineer's it finishes still needs the team's record
+        // that erase would have written (its ids, and its hashes no team's record names yet).
+        Source::Peer(_) => {
+            plan.team = lessons.iter().filter(|l| finished.contains(l.as_str()) && id_shaped(l)).cloned().collect();
+            if let Some(p) = plan.pending.as_ref().filter(|p| !p.peer) {
+                let new = |h: &&String| crate::mesh::lower_hex::<32>(h).is_some_and(|b| !before.carried_hashes.contains(&b));
+                let hashes: Vec<String> = p.hashes.iter().filter(new).cloned().collect();
+                plan.local = (!plan.team.is_empty() || !hashes.is_empty()).then(|| Record {
+                    kind: KIND,
+                    ms: p.ms,
+                    by: team_by(&p.by),
+                    lessons: plan.team.iter().cloned().collect(),
+                    hashes,
+                    mesh: true,
+                    ..Record::default()
+                });
+            }
+        }
+    }
     plan.done_before = lessons.iter().all(|l| before.lessons.contains(l)) && episodes.iter().all(|e| before.episodes.contains(e));
     let decisions = lessons.iter().filter_map(|l| l.strip_prefix(QUEEN_LESSON)).map(str::to_string).collect();
-    let mut sets = Sets { lessons, episodes, subjects, finders, prompts, own, decisions, words: matcher(&said), ..Sets::default() };
+    let mut sets = Sets { lessons, episodes, subjects, finders, prompts, own, decisions, words: matcher(&said), phrase: phrase.cloned(), ..Sets::default() };
     drop(said);
     for e in plan.episodes.values().filter(|e| !e.session.is_empty()) {
         sets.events.insert(event_key(&e.session, e.ms));
@@ -1811,11 +3048,82 @@ fn prepare(home: &Path, ids: &[&str], targets: &[Target]) -> Erase {
         sets.sessions.insert(crate::notes::safe(&e.session));
     }
     sets.hashes = plan.pending.iter().flat_map(|p| &p.hashes).filter_map(|h| crate::mesh::lower_hex::<32>(h)).collect();
-    plan.out_of_reach = out_of_reach(home, &sets, &plan.episodes, &g.moved);
+    match from {
+        Source::Here => plan.out_of_reach = out_of_reach(home, &sets, &plan.episodes, &g.moved, &plan.team),
+        Source::Peer(received) => {
+            // Every synced line an erase here or a peer's removed goes, and its origin record. The
+            // hashes received are this machine's record's too, also those of lines it never held: each
+            // erase is applied once (`Erased::unapplied`).
+            sets.hashes.extend(before.hashes.iter().copied());
+            plan.hashes.extend(received.iter().copied());
+        }
+    }
     // An interrupted erase's record has a boundary only once it rewrote the outcome log: it stays.
     plan.at = plan.pending.as_ref().and_then(|p| p.at);
     e.sets = sets;
     e
+}
+
+/// The lessons and episodes an erase of `ids` (`seeds`: those that are lessons, the rest) reaches, and
+/// for a peer's erase stopped midway that the engineer's own finishes, the lessons only that one named,
+/// which stay out of the team's record. A peer's erase names the lessons the sender's erase took, the
+/// team's among them: here it takes those, the episodes they list here, and the personal lessons learned
+/// from those episodes (this machine's alone), never another team lesson an episode of this store
+/// reaches, nor a personal lesson a constraint was ratified from (the constraint is the team's:
+/// `constraints.jsonl` syncs). The sender held no such version, so its erase did not take it (nor the
+/// constraint); taken here alone, this machine would refuse it by id (the constraint by its lesson too)
+/// while the members keep it. The members stay alike: an engineer erases it by its id. The same holds
+/// for a peer's erase stopped midway that the engineer's own erase finishes (`Record::peer` in
+/// `erasing.json`).
+fn reach(
+    g: &Graph,
+    ids: &[&str],
+    (mut lesson_seeds, mut episode_seeds): (Vec<String>, Vec<String>),
+    pending: Option<&Record>,
+    from: Source,
+    targets: &[Target],
+) -> (HashSet<String>, HashSet<String>, Option<HashSet<String>>) {
+    let peer_pending = pending.filter(|p| p.peer && matches!(from, Source::Here));
+    let ratified_from = if matches!(from, Source::Peer(_)) || peer_pending.is_some() { constraint_lessons(targets) } else { HashSet::new() };
+    let peers = |l: &str| !g.team.contains(l) && !ratified_from.contains(l);
+    // What the engineer's own ids reach, every lesson an episode leads to, and what the peer's record
+    // reaches by the peer's rule: the ids only that one named stay out of the team's record.
+    if let Some(p) = peer_pending {
+        let (mut ls, mut es) = closure(g, lesson_seeds, episode_seeds, &|_| true);
+        let only: HashSet<String> = p.lessons.iter().filter(|l| !ls.contains(*l) && !ids.contains(&l.as_str())).cloned().collect();
+        let (theirs, their_episodes) = closure(g, p.lessons.clone(), p.episodes.iter().map(|e| e.id.clone()).collect(), &peers);
+        ls.extend(theirs);
+        es.extend(their_episodes);
+        return (ls, es, Some(only));
+    }
+    if let Some(p) = pending {
+        lesson_seeds.extend(p.lessons.iter().cloned());
+        episode_seeds.extend(p.episodes.iter().map(|e| e.id.clone()));
+    }
+    let (ls, es) = match from {
+        Source::Here => closure(g, lesson_seeds, episode_seeds, &|_| true),
+        Source::Peer(_) => closure(g, lesson_seeds, episode_seeds, &peers),
+    };
+    (ls, es, None)
+}
+
+/// The episodes this node recorded from the veto messages an erase removes by hash (`hashes`): a veto
+/// sent from another machine to a session here (veto.rs `apply`) made an episode of its reason, its
+/// statistics event and, through `borg learn`, maybe a lesson. The sender's erase by text took the
+/// message's line, whose hash its team's record carries; these, made here from it, go with it by the id
+/// rules. One pass over `messages.jsonl` (bounded, msg.rs `bound`), one blake3 per line, a line parsed
+/// only when an erase named its hash.
+fn vetoes(home: &Path, hashes: &HashSet<[u8; 32]>) -> Vec<String> {
+    let mut out = Vec::new();
+    if hashes.is_empty() {
+        return out;
+    }
+    each_line(&crate::msg::path(home), |line| {
+        if hashes.contains(&crate::mesh::line_hash(line)) {
+            out.extend(crate::veto::episode_of(home, line));
+        }
+    });
+    out
 }
 
 /// A file an erase could not read or write.
@@ -1853,20 +3161,33 @@ pub enum ForgetError {
         source: FileError,
         pending: PathBuf,
     },
+    /// `Stopped`, for an erase by text (`Record::text`): only the same `--text` command run again
+    /// finishes it, since the phrase is written nowhere.
+    #[error(
+        "stopped midway; the erase is pending in {} and only `borg memory forget --text - --apply` run again with the same phrase finishes it",
+        pending.display()
+    )]
+    StoppedText {
+        #[source]
+        source: FileError,
+        pending: PathBuf,
+    },
 }
 
 impl Erase {
     /// Every pass without writing, then the caches and what is derived: the dry run.
     fn dry_run(&mut self, targets: &[Target]) -> Result<(), FileError> {
-        targets.iter().try_for_each(|t| self.run(t, false))?;
+        targets.iter().try_for_each(|t| self.run(t, None))?;
         self.caches(false)?;
         self.derived();
         Ok(())
     }
 
-    /// `t`'s pass, or its deletion whole, into the plan; writing with `writes`. The queen questions the
-    /// queue's pass removes join the sets, for the statistics after it. An error names `t`'s file.
-    fn run(&mut self, t: &Target, writes: bool) -> Result<(), FileError> {
+    /// `t`'s pass, or its deletion whole, into the plan; writing with `record` (what [`PENDING`] holds of
+    /// the plan, `rewrite`). The queen questions the queue's pass removes join the sets, for the
+    /// statistics after it. An error names the file that failed.
+    fn run(&mut self, t: &Target, record: Option<&dyn Fn(&Plan) -> Record>) -> Result<(), FileError> {
+        let writes = record.is_some();
         let rule = match t.rule {
             Rule::Leftover => {
                 if writes {
@@ -1875,16 +3196,67 @@ impl Erase {
                 self.plan.deleted.push((t.path.clone(), Deleted::Leftover));
                 return Ok(());
             }
-            // No erased lesson, or no erased episode: no line of these can change.
-            Rule::Lessons | Rule::Cues | Rule::Constraints | Rule::Outcomes if self.sets.lessons.is_empty() => return Ok(()),
-            Rule::Episodes | Rule::Reasoning if self.sets.episodes.is_empty() => return Ok(()),
-            // No synced line removed: no origin record can go. The synced logs are passed before it.
-            Rule::Origins if self.sets.hashes.is_empty() && self.found.hashes.is_empty() => return Ok(()),
             Rule::State if self.sets.of_session(&t.path) => Rule::Said,
             rule => rule,
         };
-        let (sets, found) = (&self.sets, &mut self.found);
-        let (count, len) = pass(&t.path, writes, |line| judge(rule, line, sets, t.synced, found)).map_err(at_file(&t.path))?;
+        // No erased lesson, or no erased episode: no line of these can change; nor of the logs only a
+        // hash or the phrase changes. No synced line removed: no origin record can go (the synced logs
+        // are passed before it). Unless a phrase is searched for, or an erased hash is looked for in a
+        // synced log or a copy of one. A state file of bookkeeping (`Ledger`), which the phrase is not
+        // searched in, changes only by an erased id.
+        let idle = match rule {
+            Rule::Lessons | Rule::Cues | Rule::Constraints | Rule::Outcomes => self.sets.lessons.is_empty(),
+            Rule::Episodes | Rule::Reasoning => self.sets.episodes.is_empty(),
+            Rule::Origins => self.sets.hashes.is_empty() && self.found.hashes.is_empty(),
+            Rule::Plain | Rule::Messages | Rule::Absorbs => true,
+            Rule::Ledger => self.sets.lessons.is_empty() && self.sets.episodes.is_empty() && self.sets.queen.is_empty(),
+            _ => false,
+        };
+        if idle && (self.sets.phrase.is_none() || rule == Rule::Ledger) && (!t.by_hash || self.sets.hashes.is_empty()) {
+            return Ok(());
+        }
+        // A state file holding the phrase across its lines loses each line holding part of it (no state file
+        // is synced: no hash to record).
+        let spans = match (&self.sets.phrase, rule) {
+            (Some(p), Rule::State | Rule::Said) => p.spanning(&t.path).map_err(at_file(&t.path))?,
+            _ => None,
+        };
+        let (sets, found, plan) = (&self.sets, &mut self.found, &mut self.plan);
+        let judged = |found: &mut Found| {
+            let mut n = 0usize;
+            pass(&t.path, writes, |line| {
+                let spanned = spans.as_ref().is_some_and(|s| s.contains(&n));
+                n += 1;
+                if spanned { Edit::Drop } else { judge(rule, line, sets, (t.synced, t.by_hash), found) }
+            })
+            .map_err(at_file(&t.path))
+        };
+        // The messages' writers take the log's lock instead of the fence (msg.rs `write_decided`, `ack`;
+        // borg-mesh sync.rs `store_messages`): a rewrite of it, or of a copy a writer may be making
+        // (`steer::rewrite`'s temporary file), runs under that lock, as the mesh's quarantine's does, and
+        // records the change for the log's readers (msg.rs `wrote`: a removed message is a cut). Those
+        // writers may have appended since the dry passes, so this pass can remove lines `erasing.json`
+        // does not name yet: it is written again with their hashes before the lock goes, so a peer's line
+        // stored again after it (`store_messages`, which decides under that lock) is refused.
+        let (count, len) = match record.filter(|_| rule == Rule::Messages) {
+            Some(record) => {
+                let log = t.path.with_file_name(crate::msg::FILE);
+                crate::live::locked(&log, || {
+                    let before = crate::msg::mark_of(&log);
+                    let done = judged(found)?;
+                    if t.path == log && done.0.any() {
+                        crate::msg::wrote(&log, before.as_deref(), crate::msg::Change::Cut, false);
+                    }
+                    if found.hashes.iter().any(|h| !plan.hashes.contains(h)) {
+                        plan.hashes.extend(found.hashes.iter().copied());
+                        let pending = plan.home.join(PENDING);
+                        write_pending(&plan.home, &record(plan)).map_err(at_file(&pending))?;
+                    }
+                    Ok(done)
+                })?
+            }
+            None => judged(found)?,
+        };
         if t.rule == Rule::Queen {
             self.sets.queen.extend(self.found.queen.drain());
         }
@@ -1926,28 +3298,104 @@ impl Erase {
         self.plan.hashes.extend(self.found.hashes.iter().copied());
         let home = &self.plan.home;
         let reach_plan = home.join("reach-plan.json");
-        if std::fs::read(&reach_plan).is_ok_and(|b| self.sets.named(&b)) {
+        let phrase = self.sets.phrase.as_ref();
+        if std::fs::read(&reach_plan).is_ok_and(|b| self.sets.named(&b) || phrase.is_some_and(|p| p.hit(&b))) {
             self.plan.deleted.push((reach_plan, Deleted::ReachPlan));
         }
         self.plan.vectors = crate::vectors::names_any(&home.join("lessons.jsonl"), &|id| self.sets.lessons.contains(id));
         let notes = std::mem::take(&mut self.found.notes);
         self.plan.notes(&notes);
+        if !self.plan.peer {
+            self.travels();
+            self.in_ids();
+        }
+    }
+
+    /// Whether a phrase was searched for and found nowhere, with no erase pending to finish: nothing to do.
+    fn nothing_found(&self) -> bool {
+        self.plan.pending.is_none() && self.plan.hits.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// In a collective that syncs over the mesh, once the passes know the synced lines removed: what the
+    /// team's record carries to the members, and what a member on an older protocol keeps (out of
+    /// reach, first). Nothing when it writes no team's record (`Plan::carries`).
+    fn travels(&mut self) {
+        let hashes = self.plan.team_hash_count();
+        if !syncs(&self.plan.home) {
+            return;
+        }
+        if self.plan.observer {
+            // What a writer's erase would carry (`carries`, this machine's engineer's): this one carries
+            // nothing, now or once this node is made a writer.
+            if !self.plan.team.is_empty() || hashes > 0 {
+                self.plan.out_of_reach.insert(
+                    0,
+                    "this node is an `observe` member of a collective that syncs over the mesh: it writes no team's record, so this erase \
+                     stays on this machine, also should it be made a writer later (the members keep the erased lines); a member who may \
+                     write erases them there"
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        if !self.plan.carries(hashes) {
+            return;
+        }
+        let lessons = if self.plan.team.is_empty() {
+            String::new()
+        } else {
+            format!("the erase of {} and ", self.plan.team.iter().map(String::as_str).collect::<Vec<_>>().join(", "))
+        };
+        // By text the phrase does not travel: a member drops what the record names, not its own copies.
+        let applies = if self.sets.phrase.is_some() { " (those lessons and lines, never the phrase: its own copies stay)" } else { "" };
+        self.plan.out_of_reach.insert(
+            0,
+            format!(
+                "this collective syncs over the mesh: {lessons}the hashes of the {hashes} synced line(s) it removes travel to its members \
+                 ({FILE}, {}{}), and each applies it at its next sync{applies}; a member on an older protocol does not: it keeps the erased lines \
+                 and offers them again, which this node refuses (`borg status` counts those members per erase; upgrade their borg)",
+                crate::protocol::ANNOUNCE_PREFIX,
+                crate::protocol::ERASES
+            ),
+        );
+    }
+
+    /// `--text`: the ids the erase record names (the lessons, constraints and episodes, and the episodes'
+    /// sessions) that hold the phrase themselves, as out of reach: a record names them by id.
+    fn in_ids(&mut self) {
+        let Some(p) = &self.sets.phrase else { return };
+        let gones = self.plan.episodes.values().flat_map(|g| [g.id.as_str(), g.session.as_str()]);
+        let ids: BTreeSet<&str> =
+            self.plan.lessons.keys().chain(&self.plan.constraints).map(String::as_str).chain(gones).filter(|id| p.hit(id.as_bytes())).collect();
+        if !ids.is_empty() {
+            // As `travels` decides: an `observe` member writes no team's record.
+            let travels = !self.plan.observer && ids.iter().any(|id| self.plan.team.contains(*id)) && syncs(&self.plan.home);
+            let ids = ids.into_iter().collect::<Vec<_>>().join(", ");
+            let carried = if travels { ", and the team's record carries the team's among them to the collective's members" } else { "" };
+            self.plan.out_of_reach.push(format!(
+                "the phrase is part of the id(s) {ids}: the erase record names them by id, so it holds the phrase there{carried}; \
+                 this output names them too"
+            ));
+            self.plan.phrase_in_ids = true;
+        }
     }
 
     /// The writing passes under the store's write fence (module doc "Safety"): every target but the
     /// episode files, the caches derived from the outcome log, then the episode files; `erasing.json`
-    /// written again with the outcome log's length once that log is rewritten (`record`).
+    /// written again (`record`) with the outcome log's length once that log is rewritten, and with the
+    /// hashes of messages a writer appended since the dry passes, under the messages' lock (`run`).
     fn rewrite(&mut self, targets: &[Target], record: &impl Fn(&Plan) -> Record) -> Result<(), FileError> {
+        let record: &dyn Fn(&Plan) -> Record = record;
         let at = self.plan.at;
         for t in targets.iter().filter(|t| t.rule != Rule::Episodes) {
-            self.run(t, true)?;
+            self.run(t, Some(record))?;
             if t.rule == Rule::Outcomes && self.plan.at != at {
                 let pending = self.plan.home.join(PENDING);
                 write_pending(&self.plan.home, &record(&self.plan)).map_err(at_file(&pending))?;
             }
         }
         self.caches(true)?;
-        targets.iter().filter(|t| t.rule == Rule::Episodes).try_for_each(|t| self.run(t, true))
+        targets.iter().filter(|t| t.rule == Rule::Episodes).try_for_each(|t| self.run(t, Some(record)))
     }
 }
 
@@ -1960,8 +3408,9 @@ fn remove(path: &Path) -> std::io::Result<()> {
 }
 
 /// The lessons and episodes the seeds reach (module doc "What is erased"): a breadth-first walk over the
-/// episode lists, each id once.
-fn closure(g: &Graph, lessons: Vec<String>, episodes: Vec<String>) -> (HashSet<String>, HashSet<String>) {
+/// episode lists, each id once. A lesson reached through an episode is taken only when `follow` says so
+/// (a seed always is): an erase received from a peer follows none of the team's (`prepare`).
+fn closure(g: &Graph, lessons: Vec<String>, episodes: Vec<String>, follow: &dyn Fn(&str) -> bool) -> (HashSet<String>, HashSet<String>) {
     let (mut ls, mut es): (HashSet<String>, HashSet<String>) = (HashSet::new(), HashSet::new());
     let mut todo: VecDeque<(bool, String)> = lessons.into_iter().map(|l| (true, l)).chain(episodes.into_iter().map(|e| (false, e))).collect();
     while let Some((lesson, id)) = todo.pop_front() {
@@ -1969,27 +3418,46 @@ fn closure(g: &Graph, lessons: Vec<String>, episodes: Vec<String>) -> (HashSet<S
         if seen.contains(&id) {
             continue;
         }
-        todo.extend(next.into_iter().flatten().map(|n| (!lesson, n.clone())));
+        todo.extend(next.into_iter().flatten().filter(|n| lesson || follow(n)).map(|n| (!lesson, n.clone())));
         seen.insert(id);
     }
     (ls, es)
 }
 
-/// What borg cannot erase: the peers' copies when the collective syncs over the mesh, lessons an outside
-/// store absorbed, the transcripts of the sessions an erased lesson was delivered to, the hand-offs
-/// offered from an erased episode's session, whose briefs live on the repos' remotes, the messages to or
-/// from that session (a veto sent from another machine carries the engineer's words), and that
-/// session's transcript, which the coding harness keeps. The hand-off log and `messages.jsonl` are one
-/// pass each, only when an erased episode has a session.
-fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, moved: &HashSet<String>) -> Vec<String> {
-    let mut out = Vec::new();
+/// What borg cannot erase: the erase of a lesson that is not the team's (a personal lesson never on the
+/// team) stays on this machine when the collective syncs over the mesh, but for the synced lines it
+/// removes, which the members drop (a constraint ratified from it by the constraint's id, a reasoning
+/// excerpt by hash), and so does the erase of an id that cannot travel (not `id_shaped`) but for its
+/// synced lines' hashes (what the team's record carries is said once the passes know it, `Erase::travels`),
+/// lessons an outside store absorbed, the transcripts of the sessions an erased lesson was delivered to,
+/// the hand-offs offered from an erased episode's session, whose briefs live on the repos' remotes, the
+/// messages to or from that session (a veto sent from another machine carries the engineer's words; by
+/// text, those that do not hold the phrase), and that session's transcript, which the coding harness
+/// keeps; by text, also what was not searched (`SEARCHED`) and what the members keep
+/// (`out_of_reach_by_text`). The hand-off log and `messages.jsonl` are
+/// one pass each, only when an erased episode has a session.
+fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, moved: &HashSet<String>, team: &BTreeSet<String>) -> Vec<String> {
+    let phrase = sets.phrase.as_ref();
+    let mut out = if phrase.is_some() { out_of_reach_by_text(home) } else { Vec::new() };
     if syncs(home) {
-        out.push(
-            "this collective syncs over the mesh: its peers keep the erased lines of the synced logs (lessons, constraints, reasoning), \
-             and the next sync brings them back here, where borg never delivers them; erases do not travel to peers yet. \
-             Stop the mesh on every member, run this erase on each, then start it again; running it again here removes what came back"
-                .to_string(),
-        );
+        let mesh = format!("{}{}", crate::protocol::ANNOUNCE_PREFIX, crate::protocol::ERASES);
+        let (own, odd): (BTreeSet<&str>, BTreeSet<&str>) = sets.lessons.iter().filter(|l| !team.contains(*l)).map(String::as_str).partition(|l| id_shaped(l));
+        if !own.is_empty() {
+            out.push(format!(
+                "the erase of {} stays on this machine: personal (`personal.jsonl`, never synced), or no line of it is left here to tell; \
+                 the members learn none of its episodes, and drop only the synced lines its erase removes, once on {mesh}: a constraint \
+                 ratified from it by the constraint's id (listed among the ids that travel; its line names the lesson), and a reasoning \
+                 excerpt of its episodes the mesh handed them by its hash",
+                own.into_iter().collect::<Vec<_>>().join(", "),
+            ));
+        }
+        if !odd.is_empty() {
+            out.push(format!(
+                "the id of {} cannot travel (longer than {ID_BYTES} bytes, or bytes a record that travels refuses): the members drop only \
+                 the synced lines its erase removes, by their hash, once on {mesh}",
+                odd.into_iter().collect::<Vec<_>>().join(", "),
+            ));
+        }
     }
     if !sets.lessons.is_empty() {
         out.push(
@@ -2002,7 +3470,9 @@ fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, mov
         let mut held: Vec<_> = absorbed.values().filter(|r| r.absorbed() && sets.lessons.contains(&r.id)).collect();
         held.sort_by(|a, b| a.id.cmp(&b.id));
         for r in held {
-            let note = r.note.as_deref().map_or_else(String::new, |n| format!(" (held in {})", crate::stats::excerpt(n, 80)));
+            // A note holding the phrase is cleared by this erase, and never shown.
+            let note = r.note.as_deref().filter(|n| !phrase.is_some_and(|p| p.hit(n.as_bytes())));
+            let note = note.map_or_else(String::new, |n| format!(" (held in {})", crate::stats::excerpt(n, 80)));
             out.push(format!("lesson {} is absorbed by a store outside borg{note}: that copy is not borg's to erase", r.id));
         }
     }
@@ -2028,15 +3498,17 @@ fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, mov
     }
     let messages = crate::msg::path(home);
     let mut n = 0usize;
-    // A dry pass, O(the file's bytes); `messages.jsonl` holds 8 days at most (msg.rs `bound`).
+    // A dry pass, O(the file's bytes); `messages.jsonl` holds 8 days at most (msg.rs `bound`). A message
+    // holding the phrase goes, and is not counted.
     let _ = pass(&messages, false, |line| {
-        n += usize::from(names(line, &|t: &str| sessions.contains(t)));
+        n += usize::from(names(line, &|t: &str| sessions.contains(t)) && !phrase.is_some_and(|p| p.held(Rule::Messages, line)));
         Edit::Keep
     });
     if n > 0 {
+        let why = if phrase.is_some() { "they do not hold the phrase" } else { "this erase does not change messages" };
         out.push(format!(
             "{}: {n} message(s) to or from an erased episode's session (a veto sent from another machine carries the engineer's words) \
-             stay (and on the peers, when the collective syncs) until borg drops them {} days after they were sent; this erase does not change messages",
+             stay (and on the peers, when the collective syncs) until borg drops them {} days after they were sent; {why}",
             crate::msg::FILE,
             crate::msg::TTL_MS / crate::clock::DAY_MS
         ));
@@ -2045,6 +3517,89 @@ fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, mov
         out.push(format!(
             "session {s}: the coding harness's own transcript of it, which borg captured the episode from, still holds the words; borg does not change it"
         ));
+    }
+    out
+}
+
+/// `out_of_reach` by text: what was not searched (`SEARCHED`), the sessions still running, and in a
+/// collective that syncs, what the members keep: the copies of this machine's presence, a dropped veto's
+/// episode, the hand-off offers, and their own stores, which a received erase does not search (it
+/// carries no phrase: `apply_received`); and their synced lines holding the phrase not yet here, which
+/// no erased hash or id refuses (borg-mesh sync.rs `store_lines`), so their next sync brings it back.
+fn out_of_reach_by_text(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(format!(
+        "{SEARCHED} every file this erase rewrites (the lessons, episodes, candidates, constraints, cues, reasoning, outcomes, queen \
+         questions, inbox, session state, presence, statistics and the mesh's quarantine and directives, and their copies), the \
+         team outcomes, the messages and the absorbs, in the text their lines hold, not in the ids, email addresses, names, \
+         repos, sessions, paths, hashes, check ids, dates, fixed words, field names or numbers among it (a session's state lines of \
+         plain text are searched whole, the paths, commands and repo names it touched among them, and so are an episode's refused \
+         tool call and a statistics event's reason); not borg's bookkeeping: the files of ids and counts alone (a session's queue \
+         and cost files, the vector index), a session's state files of bookkeeping (its working marks, test runs, start, the paths \
+         it wrote, the stores `borg correct` recorded into, its detached checks' count and result), nor those that hold names, email addresses and repo, clone and collective names (for \
+         example the statistics rollups in `stats.jsonl`, which name each engineer, `stats/ignores.jsonl`, `names.json`, \
+         `handoff/clones.json`, `experts.jsonl`, `assimilated.jsonl`, `placed.jsonl`, `queen/sessions.jsonl`, \
+         `messages/dropped.jsonl`, the mesh's member files, the engineer of each other erase record in `{FILE}`, and every \
+         other file of ids, counts, names and email addresses); \
+         not the members' drones' presence (`mesh/presence.jsonl`: the first line of each one's latest prompt, signed by its \
+         member, sent again at every sync and kept a day), the hand-off log, a codex waiter's wake log, the harness's transcripts, \
+         git notes, or hand-off briefs on the repos' remotes"
+    ));
+    out.push(format!(
+        "a long text borg cut where the phrase straddles the cut keeps the part of the phrase on its side of the cut, which the \
+         search does not see; among them, cut without a mark: a session's task (its prompt's first {} characters, in its state, \
+         the episodes made in it and the reasoning excerpts of its commits), an episode's correction and a veto's reason (the \
+         first {}), a review finding's details (the first {}), the agent's proposal kept with an episode (its last {} \
+         characters: the end of the phrase stays), and a review finding's episode's task and proposal: the builder's prompt (its \
+         first {} characters) and its account of the work (its last {}); and a message longer than {} characters, cut with a `…`, \
+         which syncs",
+        learn::TASK_CHARS,
+        learn::EXCERPT_CHARS,
+        crate::review_fix::DETAIL_CHARS,
+        learn::PROPOSAL_CHARS,
+        crate::review_fix::DETAIL_CHARS * 2,
+        crate::review_fix::DETAIL_CHARS * 2,
+        crate::msg::WIRE_TEXT
+    ));
+    out.push(
+        "a session still running, or not yet swept, whose transcript holds the phrase: borg reads that transcript again at the \
+         session's next turn end or its end, and a correction there holding the phrase that was not in the store when the erase \
+         ran comes in as a new episode (with its statistics event, and any lesson learned from it); a model call running during the erase (a session's judge, a check) may \
+         write it into a reason. End those sessions, let them be swept, then run the same `--text - --apply` again"
+            .to_string(),
+    );
+    if syncs(home) {
+        out.push(
+            "the members' copies of this machine's drones' presence: the first line of each session's latest prompt, \
+             which the mesh carried to them and they keep a day; borg does not change them"
+                .to_string(),
+        );
+        out.push(format!(
+            "a veto sent from here to a drone on another machine whose message borg dropped already ({} days after it was sent): \
+             the episode that member made of its words stays there; an erase by text run there takes it",
+            crate::msg::TTL_MS / crate::clock::DAY_MS
+        ));
+        out.push(
+            "the members' own stores: the erase carries only the team's lesson ids and the synced lines' hashes, never the phrase, so a \
+             member drops the same lessons and synced lines and keeps its own copies: the episodes, candidates, session state, outcome \
+             reasons, statistics and presence of its own sessions that hold the phrase (its engineer typed it, or answered a message \
+             holding it), and the reasoning it has not replicated. Run the same `borg memory forget --text - --apply` on each member"
+                .to_string(),
+        );
+        out.push(
+            "what can bring the phrase back here by sync: a member's synced lines holding it that have not reached this machine yet \
+             (its new team lessons, a new version of a lesson this erase did not take, a constraint, message, team outcome or absorb; \
+             also those of a member on an older protocol), and a member's reasoning excerpt holding it, which the mesh stores here \
+             when this machine is one of the excerpt's two replicas or a `borg notes fetch` run here receives it: this erase names \
+             no hash or id of them, so they arrive at the next sync (or fetch) and are stored here. \
+             Run the same `--text - --apply` on each member first (or once each has synced here), then here again"
+                .to_string(),
+        );
+        out.push(
+            "the members that took or declined a hand-off keep its offer (its note and the head of its brief) in their hand-off log, \
+             which no erase searches; the message that carried it goes, by its hash"
+                .to_string(),
+        );
     }
     out
 }
@@ -2087,6 +3642,25 @@ fn other_collectives(home: &Path, sets: &Sets, moved: &HashSet<String>) -> Vec<S
 fn syncs(home: &Path) -> bool {
     let dir = crate::mesh::dir(home);
     ["node.key", "membership.json", "peers.json"].iter().any(|f| dir.join(f).is_file())
+}
+
+/// Protocol: the role whose erases the members refuse (borg-mesh lines.rs `OBSERVE`, `may_sign`).
+const OBSERVE: &str = "observe";
+
+/// Whether this node is an `observe` member of the collective at `home` (msg.rs `role_here`): every
+/// member refuses the erases it signs, so it writes no team's record (`Plan::carries`).
+fn observer(home: &Path) -> bool {
+    crate::msg::role_here(home).as_deref() == Some(OBSERVE)
+}
+
+/// Where the team's record goes, as the dry run says it (`Plan::describe`): to the members, or why not.
+/// An `observe` member writes none (`Plan::carries`).
+fn carried_to(home: &Path) -> &'static str {
+    if syncs(home) {
+        "which the mesh carries to the collective's members"
+    } else {
+        "kept for the mesh's members: this collective does not sync now, so it travels only once it does"
+    }
 }
 
 /// Writes `r` to [`PENDING`] whole and durably: a temporary file, synced, renamed into place, and the
@@ -2146,11 +3720,52 @@ fn append_record(path: &Path, line: &str) -> std::io::Result<()> {
 /// read (nothing changed then); a write that failed (the erase stays pending then, and a run again
 /// finishes it).
 pub fn apply(home: &Path, ids: &[&str], by: &str, now: i64) -> Result<Plan, ForgetError> {
-    apply_within(home, ids, by, now, crate::fence::ERASE_WAIT)
+    apply_within(home, Ask::Ids(ids), by, now, crate::fence::ERASE_WAIT, Source::Here)
 }
 
-/// [`apply`], waiting at most `wait` for all the fences together.
-fn apply_within(home: &Path, ids: &[&str], by: &str, now: i64, wait: std::time::Duration) -> Result<Plan, ForgetError> {
+/// Erases what holds `phrase` from the store `home` (`--text`, module doc "By text"), as [`apply`] erases
+/// ids: under the same fences the files are searched again, the lessons, episodes and constraints whose
+/// lines hold it are erased whole, and every other line holding it goes or loses the text field that
+/// holds it; one record, which never holds the phrase. A phrase found nowhere changes nothing.
+///
+/// # Errors
+/// As [`apply`]; a file the search cannot read changes nothing.
+pub fn apply_text(home: &Path, phrase: &Phrase, by: &str, now: i64) -> Result<Plan, ForgetError> {
+    apply_within(home, Ask::Text(phrase), by, now, crate::fence::ERASE_WAIT, Source::Here)
+}
+
+/// Applies the erases received over the mesh that this machine has not applied yet
+/// ([`Erased::unapplied`]: the lessons and line hashes a peer's record names and no record of this
+/// machine's own does), as [`apply`] applies an engineer's, with the same rules and guards, under the
+/// same fences: every version of each lesson, its episodes and their traces here, the personal lessons
+/// learned from those episodes (no team lesson the record does not name: `prepare`), and every line of a
+/// synced log (the messages, the team outcomes and the absorbs included), or a copy of one beside it,
+/// whose hash an erase named. It
+/// writes this machine's own record (no `mesh`, by `by` at `now`; marked `peer` unless it finishes an
+/// erase of this machine's engineer, see below), naming the hashes received too, also when nothing of
+/// them was left here, so each is applied once; the peer's record is the team's, and no record of the
+/// peer's erase travels from here. A veto message among the lines it removes takes the
+/// episode this node made of it (`vetoes`), alone. An erase stopped midway (`Erased::open`) is finished
+/// too: a peer's, or the engineer's, whose team's record it then writes (`Plan::local`); not one by text
+/// (`Erased::open_text`), which only the same command finishes: what it had found is erased, and it stays
+/// open (`finish`). None when there
+/// is nothing to apply. The mesh runs it after a sync session has let go of every lock (borg-mesh
+/// sync.rs `erases`).
+///
+/// # Errors
+/// As [`apply`]; the erases stay unapplied then, and the next call applies them.
+pub fn apply_received(home: &Path, by: &str, now: i64) -> Result<Option<Plan>, ForgetError> {
+    let before = Erased::read(home);
+    let todo = before.unapplied();
+    if todo.is_empty() && (!before.open || before.open_text) {
+        return Ok(None);
+    }
+    let ids: Vec<&str> = todo.lessons.iter().map(String::as_str).collect();
+    apply_within(home, Ask::Ids(&ids), by, now, crate::fence::ERASE_WAIT, Source::Peer(&todo.hashes)).map(Some)
+}
+
+/// [`apply`], waiting at most `wait` for all the fences together; `from` says whose erase it is.
+fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Duration, from: Source) -> Result<Plan, ForgetError> {
     let dirs = fence_dirs(home);
     // One erase at a time, and no borg writer while it runs: every fence it rewrites under, exclusive,
     // in path order, all within one wait.
@@ -2170,11 +3785,23 @@ fn apply_within(home: &Path, ids: &[&str], by: &str, now: i64, wait: std::time::
         Pending::None | Pending::Open(_) => {}
     }
     let targets = targets(home);
-    let mut e = prepare(home, ids, &targets);
+    let mut e = asked(home, ask, &targets, from).map_err(ForgetError::Unchanged)?;
     if let Some(path) = e.plan.blocked.take() {
         return Err(ForgetError::Unreadable { path });
     }
-    if !e.plan.unknown.is_empty() {
+    // The phrase is written nowhere: an engineer it is part of (an address at the company it names) is
+    // left out of the records, this machine's, `erasing.json` and the team's; and so out of those of an
+    // erase that finishes, without the phrase, what such an erase stopped midway had found (by id, or a
+    // peer's), whose pending record left the engineer out.
+    let by = match ask {
+        Ask::Text(p) if p.hit(by.as_bytes()) => "",
+        _ if e.plan.pending.as_ref().is_some_and(|p| p.text && p.by.is_empty()) => "",
+        _ => by,
+    };
+    // A peer's erase with nothing left to apply once under the fences: the erase stopped midway it was
+    // to finish was finished meanwhile.
+    let nothing_received = matches!(from, Source::Peer(h) if h.is_empty()) && matches!(ask, Ask::Ids(ids) if ids.is_empty());
+    if !e.plan.unknown.is_empty() || e.nothing_found() || (nothing_received && e.plan.pending.is_none()) {
         return Ok(e.plan);
     }
     // Passes without writing, on a copy of the plan. Only an erase that reaches nothing new, with none
@@ -2184,18 +3811,28 @@ fn apply_within(home: &Path, ids: &[&str], by: &str, now: i64, wait: std::time::
     if e.plan.done_before && e.plan.pending.is_none() {
         dry.dry_run(&targets).map_err(ForgetError::Unchanged)?;
         if dry.plan.is_empty() {
+            // A peer's erase that left nothing here: this machine's record says it was applied.
+            if dry.plan.peer {
+                finish(home, &dry.plan, &dry.plan.record(now, by)).map_err(ForgetError::Unchanged)?;
+            }
             return Ok(dry.plan);
         }
     } else {
-        targets.iter().filter(|t| t.synced).try_for_each(|t| dry.run(t, false)).map_err(ForgetError::Unchanged)?;
+        targets.iter().filter(|t| t.synced).try_for_each(|t| dry.run(t, None)).map_err(ForgetError::Unchanged)?;
     }
-    // Written before the first rewrite, with the hashes the dry passes saw (no writer runs under the
-    // fence, so the writing passes remove the same): an erase stopped from here on stays guarded, and a
-    // run again finishes it. Before it is written no rewrite ran.
+    // Written before the first rewrite, with the hashes the dry passes saw: an erase stopped from here
+    // on stays guarded, and a run again finishes it. Before it is written no rewrite ran. No fenced
+    // writer runs under the fences, so the writing passes of those logs remove the same; the messages'
+    // writers take the log's lock instead and may append meanwhile, so their pass writes it again with
+    // what it removed beyond these before it lets that lock go (`Erase::run`).
     e.plan.hashes.extend(dry.found.hashes);
     let record = |p: &Plan| p.record(now, by);
     write_pending(home, &record(&e.plan)).map_err(|source| ForgetError::Unchanged(FileError { path: pending_path.clone(), source }))?;
-    let stopped = |source: FileError| ForgetError::Stopped { source, pending: pending_path.clone() };
+    step(Step::Rewrite);
+    let text = e.plan.by_text();
+    let stopped = |source: FileError| {
+        if text { ForgetError::StoppedText { source, pending: pending_path.clone() } } else { ForgetError::Stopped { source, pending: pending_path.clone() } }
+    };
     e.rewrite(&targets, &record).map_err(stopped)?;
     e.derived();
     for (p, _) in e.plan.deleted.iter().filter(|(_, why)| *why == Deleted::ReachPlan) {
@@ -2212,21 +3849,59 @@ fn apply_within(home: &Path, ids: &[&str], by: &str, now: i64, wait: std::time::
         e.plan.vectors = crate::vectors::drop_index_naming(&lessons, &erased).map_err(at_file(&crate::vectors::model::index_dir(&lessons))).map_err(stopped)?;
     }
     let plan = e.plan;
-    finish(home, &plan.record(now, by)).map_err(stopped)?;
+    step(Step::Finish);
+    finish(home, &plan, &plan.record(now, by)).map_err(stopped)?;
     if plan.vectors {
         crate::vectors::refresh(&lessons);
     }
     Ok(plan)
 }
 
-/// The last steps of the erase `rec`, under the store's fence held shared, so another erase, which may
-/// have taken the fences once this one let go, never runs in between: `rec` appended to `erased.jsonl`,
-/// read back, and `erasing.json` removed when it still names this erase (`Plan::record`: no other erase
-/// shares its time and engineer). One that took the fences after this one let go wrote its own, and
-/// finished this one with it or stopped, its guard still needed.
-fn finish(home: &Path, rec: &Record) -> Result<(), FileError> {
+/// Where a test's step runs in `apply_within` (`STEPS`): before the first rewrite, once `erasing.json`
+/// is written (`Rewrite`), and before the records are appended, once the fences are let go (`Finish`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Rewrite,
+    Finish,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' steps for `apply_within` on this thread, each run once at its `Step`.
+    static STEPS: std::cell::RefCell<Vec<(Step, TestStep)>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// A test's step (`STEPS`).
+#[cfg(test)]
+type TestStep = Box<dyn FnOnce()>;
+
+/// Runs a test's step set in `STEPS` for `at`; nothing outside tests.
+#[inline]
+fn step(at: Step) {
+    #[cfg(test)]
+    if let Some(f) = STEPS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.iter().position(|(a, _)| *a == at).map(|i| s.remove(i).1)
+    }) {
+        f();
+    }
+    #[cfg(not(test))]
+    let _ = at;
+}
+
+/// The last steps of the erase `rec` of `plan`, under the store's fence held shared, so another erase,
+/// which may have taken the fences once this one let go, never runs in between: the team's record
+/// (`Plan::team_record`) and `rec` appended to `erased.jsonl`, read back, and `erasing.json` removed when
+/// it still names this erase (`Plan::record`: no other erase shares its time and engineer). One that
+/// took the fences after this one let go wrote its own, and finished this one with it or stopped, its
+/// guard still needed.
+fn finish(home: &Path, plan: &Plan, rec: &Record) -> Result<(), FileError> {
     let records = home.join(FILE);
-    let line = serde_json::to_string(rec).map_err(std::io::Error::from).map_err(at_file(&records))?;
+    let json = |r: &Record| serde_json::to_string(r).map_err(std::io::Error::from).map_err(at_file(&records));
+    // The team's record first, this machine's own after it, in one append: the own record is what
+    // `recorded` looks for, so an append torn between them leaves the erase pending, never unguarded.
+    let mut line = plan.team_record(rec).map(|t| json(&t)).transpose()?.map(|t| t + "\n").unwrap_or_default();
+    line.push_str(&json(rec)?);
     let _fence = crate::fence::around(&records).map_err(std::io::Error::from).map_err(at_file(&records))?;
     append_record(&records, &line).map_err(at_file(&records))?;
     // `erasing.json` is the only guard left until the record reads back: one glued to a torn line, or
@@ -2235,13 +3910,21 @@ fn finish(home: &Path, rec: &Record) -> Result<(), FileError> {
         return Err(FileError { path: records, source: std::io::Error::other("the record does not read back") });
     }
     if pending_of(home).is_some_and(|(ms, by)| ms == rec.ms && by == rec.by) {
-        let _ = std::fs::remove_file(home.join(PENDING));
+        // An erase by text this one finished without its phrase stays open, as it was (`Record::text`).
+        match plan.pending.as_ref().filter(|_| plan.keeps_text_open()) {
+            Some(open) => write_pending(home, open).map_err(at_file(&home.join(PENDING)))?,
+            None => {
+                let _ = std::fs::remove_file(home.join(PENDING));
+            }
+        }
     }
     Ok(())
 }
 
-/// `e` and every error under it (`source`), joined by ": ".
-fn chain(e: &dyn std::error::Error) -> String {
+/// `e` and every error under it (`source`), joined by ": ": as `borg memory forget` prints an error,
+/// and the mesh an erase it could not apply (borg-mesh sync/erases.rs).
+#[must_use]
+pub fn chain(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
     let mut at = e.source();
     while let Some(s) = at {
@@ -2260,6 +3943,111 @@ fn unreadable(path: &Path) -> String {
     )
 }
 
+// ---------------------------------------------------------------- across the mesh
+
+/// An erase the mesh carries that members of the collective have not carried (`uncarried`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uncarried {
+    pub ms: i64,
+    pub by: String,
+    pub lessons: Vec<String>,
+    /// How many synced lines it removed, by hash (an erase by text may take no lesson, only lines).
+    pub lines: usize,
+    /// The members, by key, whose last completed session with this node ran on a protocol older than
+    /// protocol.rs `ERASES`: such a member neither receives nor applies an erase.
+    pub members: Vec<String>,
+}
+
+impl Uncarried {
+    /// What it erased, as the views name it: its lessons, else how many lines.
+    #[must_use]
+    pub fn what(&self) -> String {
+        if self.lessons.is_empty() { format!("{} line(s)", self.lines) } else { self.lessons.join(", ") }
+    }
+
+    /// Who erased it, as the views print it: the record's engineer, a peer's free text, cleaned as a
+    /// peer's name is (names.rs `clean`: no bidi or invisible character, no control character), or "an
+    /// engineer not named" when the record left the engineer out (an erase by text whose phrase is part
+    /// of the address).
+    #[must_use]
+    pub fn engineer(&self) -> String {
+        let by = crate::names::clean(&self.by);
+        if by.is_empty() { "an engineer not named".to_string() } else { by }
+    }
+
+    /// What every view says of it (`borg status`, `borg doctor`, `borg web`), at `now`, each member as
+    /// `name` names it: who has not carried it, what that means here, and what to do.
+    #[must_use]
+    pub fn line(&self, now: i64, name: impl Fn(&str) -> String) -> String {
+        let who: Vec<String> = self.members.iter().map(|k| name(k)).collect();
+        format!(
+            "erase of {} by {} ({} ago): not carried by {} member(s) on {}{} or older ({}); they keep its lines and offer them again, \
+             which this node refuses: on their machine, {}",
+            self.what(),
+            self.engineer(),
+            crate::clock::ago(now.saturating_sub(self.ms)),
+            who.len(),
+            crate::protocol::ANNOUNCE_PREFIX,
+            crate::protocol::ERASES - 1,
+            who.join(", "),
+            crate::protocol::update_commands()
+        )
+    }
+}
+
+/// Each team's record in `home`'s [`FILE`] (one that `travels`, whatever its time: this machine's own or
+/// a peer's) with the members that have not carried it: those whose last completed session with this
+/// node (protocol.rs `versions`) ran on a protocol older than protocol.rs `ERASES`. Empty when no member
+/// is on such a protocol, and then [`FILE`] is not read. This machine's own records (no `mesh`) never
+/// travel and are never counted: a personal lesson's erase is not, and neither is a tombstone (a move's,
+/// or a lesson made personal), which is no erase. Nor, on an `observe` member (`observer`), the team's
+/// records of its own erases (the time and engineer of a record of this machine's own): it writes none
+/// (`Plan::carries`), and one it wrote while it was a writer every member refuses now, whatever its
+/// protocol (borg-mesh lines.rs `may_sign`, by the signer's current role). A peer's record this node holds passed
+/// the signer's check when it was stored (borg-mesh lines.rs `may_sign`). One pass over [`FILE`].
+#[must_use]
+pub fn uncarried(home: &Path) -> Vec<Uncarried> {
+    let members: Vec<String> = crate::protocol::versions(home).into_iter().filter(|(_, v)| v.protocol < crate::protocol::ERASES).map(|(k, _)| k).collect();
+    if members.is_empty() {
+        return Vec::new();
+    }
+    let observer = observer(home);
+    let (mut out, mut own) = (Vec::new(), HashSet::new());
+    each_line(&home.join(FILE), |line| {
+        if let Some(r) = team_of(line, i64::MAX) {
+            out.push(Uncarried {
+                ms: r.ms,
+                by: r.by.to_string(),
+                lessons: r.lessons.iter().map(|l| l.to_string()).collect(),
+                lines: r.hashes.len(),
+                members: members.clone(),
+            });
+        } else if observer && let Some(r) = guard(line).filter(|r| !r.mesh) {
+            own.insert((r.ms, r.by.to_string()));
+        }
+    });
+    if observer {
+        out.retain(|u| !own.contains(&(u.ms, u.by.clone())));
+    }
+    out
+}
+
+/// What `borg status` and `borg doctor` say of an erase by text stopped midway in `home`, the store of
+/// the collective `collective` ([`Erased::open_text`]): no run but the same command again finishes it,
+/// since the phrase is written nowhere, routed to that store (`--dir`), as those commands list every
+/// collective wherever they run; None when there is none. Two stats while nothing changed
+/// ([`Erased::current`]).
+#[must_use]
+pub fn stopped_line(home: &Path, collective: &str) -> Option<String> {
+    let e = Erased::current(home);
+    (e.open && e.open_text).then(|| {
+        format!(
+            "an erase by text stopped midway ({PENDING} holds what it found, guarded); run `borg memory forget --text - --apply --dir \
+             <a repo of {collective}>` again with the same phrase to finish it"
+        )
+    })
+}
+
 // ---------------------------------------------------------------- the command
 
 /// `borg memory forget <id>... [--apply]` in the collective `collective` at `home`, run from `cwd`; the
@@ -2267,35 +4055,102 @@ fn unreadable(path: &Path) -> String {
 #[must_use]
 pub fn main(collective: &str, home: &Path, cwd: &str, ids: &[&str], apply_it: bool) -> i32 {
     let result = if apply_it { apply(home, ids, &learn::engineer(cwd), learn::now_ms()) } else { Ok(plan(home, ids)) };
+    report(collective, result, apply_it, None)
+}
+
+/// `borg memory forget --text <phrase>|- [--apply]` (module doc "By text"): `text` is the phrase, or `-`
+/// to read it from stdin, so it stays out of the shell's history and the process list. The dry run
+/// shows the phrase back on this terminal only (stdout a terminal); `--apply` never shows it. The exit
+/// code: 2 for an empty phrase, 1 when it is found nowhere.
+#[must_use]
+pub fn main_text(collective: &str, home: &Path, cwd: &str, text: &str, apply_it: bool) -> i32 {
+    use std::io::{IsTerminal, Read};
+    let mut read = String::new();
+    let text = if text == "-" {
+        if let Err(e) = std::io::stdin().read_to_string(&mut read) {
+            eprintln!("borg memory forget: stdin: {e}");
+            return 2;
+        }
+        read.as_str()
+    } else {
+        text
+    };
+    let phrase = match Phrase::new(text) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("borg memory forget: {e}");
+            return 2;
+        }
+    };
+    let result = if apply_it { apply_text(home, &phrase, &learn::engineer(cwd), learn::now_ms()) } else { Ok(plan_text(home, &phrase)) };
+    let in_ids = result.as_ref().is_ok_and(|p| p.phrase_in_ids);
+    let terminal = !apply_it && std::io::stdout().is_terminal();
+    // Off a terminal, the output says whether it holds the phrase anyway: an id the record names, or a
+    // name, a path or a word it prints (the collective, the store, a file, a repo, borg's own words,
+    // this very line's among them).
+    let shown = |lines: &[String]| {
+        const HIDDEN: &str = "  phrase: not shown (borg writes it nowhere)";
+        if terminal {
+            format!("  phrase: {:?}, case-insensitive (shown on this terminal only; borg writes it nowhere)", text.trim())
+        } else if in_ids {
+            "  phrase: not shown, but it is part of an id this output names (below), as the erase record names it".to_string()
+        } else if phrase.hit(HIDDEN.as_bytes()) || lines.iter().any(|l| phrase.hit(l.as_bytes())) {
+            "  phrase: not shown, but this output holds it (below: in a name, a path or borg's own words); borg writes it nowhere".to_string()
+        } else {
+            HIDDEN.to_string()
+        }
+    };
+    report(collective, result, apply_it, Some(&shown))
+}
+
+/// The phrase's line of `borg memory forget --text`, given every other line of the output (`report`).
+type Shown<'a> = &'a dyn Fn(&[String]) -> String;
+
+/// Prints the outcome of `borg memory forget` (`shown`: the phrase's line, after the first, for
+/// `--text`, given every other line printed); the exit code.
+fn report(collective: &str, result: Result<Plan, ForgetError>, apply_it: bool, shown: Option<Shown>) -> i32 {
     match result {
         Ok(p) => {
-            for l in p.describe(collective) {
+            let (mut lines, code) = outcome(&p, collective, apply_it);
+            if let Some(s) = shown {
+                let s = s(&lines);
+                lines.insert(1.min(lines.len()), s);
+            }
+            for l in lines {
                 println!("{l}");
             }
-            if !p.unknown.is_empty() || p.blocked.is_some() || p.error.is_some() {
-                return 1;
-            }
-            match (apply_it, p.is_empty()) {
-                (_, true) => {}
-                (true, false) => println!("erased: this cannot be undone"),
-                (false, false) => println!(
-                    "dry run: nothing changed, and nothing is guaranteed until --apply: borg keeps writing meanwhile, and --apply plans again under the store's write fence"
-                ),
-            }
-            if p.skipped > 0 {
-                println!(
-                    "{} write(s) of borg were skipped while the erase held the store (a hook waits {} ms at most in all)",
-                    p.skipped,
-                    crate::fence::HOOK_WAIT.as_millis()
-                );
-            }
-            0
+            code
         }
         Err(e) => {
             eprintln!("borg memory forget: {}", chain(&e));
             1
         }
     }
+}
+
+/// The lines `report` prints of the plan `p` but the phrase's, and the exit code.
+fn outcome(p: &Plan, collective: &str, apply_it: bool) -> (Vec<String>, i32) {
+    let mut lines = p.describe(collective);
+    let not_found = p.hits.as_ref().is_some_and(Vec::is_empty) && p.pending.is_none();
+    if !p.unknown.is_empty() || p.blocked.is_some() || p.error.is_some() || not_found {
+        return (lines, 1);
+    }
+    match (apply_it, p.is_empty()) {
+        (_, true) => {}
+        (true, false) => lines.push("erased: this cannot be undone".to_string()),
+        (false, false) => lines.push(
+            "dry run: nothing changed, and nothing is guaranteed until --apply: borg keeps writing meanwhile, and --apply plans again under the store's write fence"
+                .to_string(),
+        ),
+    }
+    if p.skipped > 0 {
+        lines.push(format!(
+            "{} write(s) of borg were skipped while the erase held the store (a hook waits {} ms at most in all)",
+            p.skipped,
+            crate::fence::HOOK_WAIT.as_millis()
+        ));
+    }
+    (lines, 0)
 }
 
 #[cfg(test)]
@@ -2317,6 +4172,12 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The text of `erased.jsonl` of `home`, and this machine's own record in it (the last without `mesh`).
+    fn own_record(home: &Path) -> String {
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        text.lines().rev().find(|l| parse(l).is_some_and(|r| !r.mesh)).unwrap_or_else(|| panic!("no own record: {text}")).to_string()
     }
 
     fn temp(name: &str) -> Temp {
@@ -2499,13 +4360,21 @@ mod tests {
         assert!(!home.join("select-summary.json").exists() && !home.join("beliefs.bin").exists(), "derived caches go");
         assert!(std::fs::read_to_string(home.join("state").join("s9.proposal")).unwrap().contains("Lsec2: unrelated"), "a longer id is no match");
         // The record: ids and keys, no text.
-        let rec = std::fs::read_to_string(home.join(FILE)).unwrap();
-        assert_eq!(rec.lines().count(), 1);
-        let r = parse(rec.trim_end()).expect("a well-formed record");
+        let all = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert_eq!(all.lines().count(), 2, "the team's record, then this machine's: {all}");
+        let rec = own_record(&home);
+        let r = parse(&rec).expect("a well-formed record");
         assert_eq!((r.by.as_ref(), r.ms, r.at), ("ann@example.com", 99, Some(outcomes.len() as u64)));
         assert_eq!(r.episodes[0].words, learn::words_key(&format!("no, {SECRET}")));
         assert_eq!(r.hashes.len(), 4, "two lesson lines, one constraint, one reasoning line: {rec}");
-        assert!(!rec.contains("vault") && !home.join(PENDING).exists());
+        assert!(!all.contains("vault") && !home.join(PENDING).exists());
+        // The team's record: the lessons of the team's log and its constraint, the hashes; no episode,
+        // no outcome-log length, nothing of this machine's.
+        let team = all.lines().next().unwrap();
+        assert!(travels(team, 99), "{team}");
+        let t = parse(team).unwrap();
+        assert_eq!((t.lessons.iter().map(|l| &**l).collect::<Vec<_>>(), t.hashes.len(), t.ms), (vec!["Lsec", "c1"], 4, 99));
+        assert!(!travels(&rec, 99), "this machine's own record never travels");
         // Again: nothing left to erase, nothing written.
         let after = snapshot(&home);
         let again = apply(&home, &["Lsec"], "ann@example.com", 100).unwrap();
@@ -2546,14 +4415,15 @@ mod tests {
         write_pending(&home, &p.record(50, "ann@example.com")).unwrap();
         // Only the lessons rewritten, as a run killed then would leave them.
         let sets = Sets { lessons: p.lessons.keys().cloned().collect(), ..Sets::default() };
-        pass(&home.join("lessons.jsonl"), true, |l| judge(Rule::Lessons, l, &sets, false, &mut Found::default())).unwrap();
+        pass(&home.join("lessons.jsonl"), true, |l| judge(Rule::Lessons, l, &sets, (false, false), &mut Found::default())).unwrap();
         assert!(learn::Known::read(&home).holds(&episode("e1", "s1", 1000, "x")), "guarded while pending");
         let done = apply(&home, &["Lsec"], "bob@example.com", 99).unwrap();
         assert!(!done.is_empty());
         assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
-        let rec = std::fs::read_to_string(home.join(FILE)).unwrap();
-        let r = parse(rec.trim_end()).unwrap();
+        let rec = own_record(&home);
+        let r = parse(&rec).unwrap();
         assert_eq!((r.ms, r.by.as_ref()), (99, "bob@example.com"), "the finishing erase's own record");
+        assert!(r.team.iter().any(|l| &**l == "Lsec"), "the team's lessons, though their lines were gone when it ran again: {rec}");
         assert!(r.lessons.iter().any(|l| &**l == "Lsec") && r.episodes.iter().any(|e| e.id == "e1"), "naming what the interrupted one reached");
         assert!(!home.join(PENDING).exists());
     }
@@ -2569,7 +4439,8 @@ mod tests {
         append(&home.join("episodes.jsonl"), &[serde_json::to_string(&episode("e5", "s5", 5000, other)).unwrap()]);
         append(&home.join("lessons.jsonl"), &[lesson("Lother", 1, other, &["e5"])]);
         // Erase A, at 50 by ann: its rewrite done, its fences let go, its record not yet appended.
-        let a = plan(&home, &["Lsec"]).record(50, "ann@example.com");
+        let planned = plan(&home, &["Lsec"]);
+        let a = planned.record(50, "ann@example.com");
         write_pending(&home, &a).unwrap();
         // Erase B, started in the same millisecond, finds A's pending record and stops midway.
         let blocked = tmp_of(&home.join("queen").join("queue.jsonl"));
@@ -2580,7 +4451,7 @@ mod tests {
         let b = pending_of(&home).unwrap();
         assert_ne!(b, (50, "ann@example.com".to_string()), "B's pending record names B");
         // A appends its record: B's pending record stays.
-        finish(&home, &a).unwrap();
+        finish(&home, &planned, &a).unwrap();
         assert_eq!(pending_of(&home), Some(b), "A leaves B's pending record");
         assert!(matches!(pending(&home), Pending::Open(_)));
         assert!(learn::Known::read(&home).holds(&episode("e5", "s5", 5000, "x")), "what B reached stays guarded");
@@ -2636,7 +4507,7 @@ mod tests {
             drop(held);
         });
         rx.recv().unwrap();
-        let busy = apply_within(&home, &["Lsec"], "ann@example.com", 99, std::time::Duration::from_millis(50));
+        let busy = apply_within(&home, Ask::Ids(&["Lsec"]), "ann@example.com", 99, std::time::Duration::from_millis(50), Source::Here);
         assert!(matches!(busy, Err(ForgetError::Fence(crate::fence::FenceError::Busy { .. }))), "{busy:?}");
         let said = chain(&busy.unwrap_err());
         assert!(said.starts_with("nothing was changed: ") && said.contains("try again"), "{said}");
@@ -2676,7 +4547,7 @@ mod tests {
         let mut ms: Vec<i64> =
             text.lines().filter_map(|l| serde_json::from_str::<crate::outcome::Outcome>(l).ok()).filter(|o| o.session == "w").map(|o| o.ms).collect();
         ms.sort_unstable();
-        assert_eq!(ms, (0..N as i64).collect::<Vec<_>>(), "every line of the writer, once each");
+        assert_eq!(ms, (0..i64::try_from(N).unwrap()).collect::<Vec<_>>(), "every line of the writer, once each");
         assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
     }
 
@@ -2744,6 +4615,86 @@ mod tests {
         let kept = std::fs::read_to_string(home.join("presence").join("s1.json")).unwrap();
         assert_eq!(kept, rec.to_string().replace(&format!("no, {SECRET}"), "") + "\n");
         assert_eq!(std::fs::read_to_string(home.join("presence").join("s2.json")).unwrap(), other + "\n");
+    }
+
+    /// By text, a presence prompt presence.rs cut through the phrase (only its start before the `…`) is
+    /// cleared too, though it does not hold the phrase whole; one cut elsewhere stays.
+    #[test]
+    fn a_presence_prompt_cut_through_the_phrase_is_cleared() {
+        let home = store("text-presence-cut");
+        put(
+            &home.join(crate::msg::FILE),
+            &[serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "all", "ms": 5,
+            "text": format!("the {PHRASE} ships")})
+            .to_string()],
+        );
+        let record = |session: &str, prompt: String| {
+            serde_json::json!({"session": session, "prompt": crate::presence::first_line(&prompt), "event": "prompt", "ms": 9}).to_string()
+        };
+        let through = record("s7", format!("{} {PHRASE} again", "x".repeat(94)));
+        let elsewhere = record("s8", format!("{} {PHRASE} again", "y".repeat(120)));
+        assert!(through.contains("Zebra…") && !through.contains(PHRASE), "{through}");
+        put(&home.join("presence").join("s7.json"), std::slice::from_ref(&through));
+        put(&home.join("presence").join("s8.json"), std::slice::from_ref(&elsewhere));
+        apply_text(&home, &Phrase::new("zebra project").unwrap(), "ann@example.com", 99).unwrap();
+        assert!(holding(&home, "Zebra").is_empty(), "{:?}", holding(&home, "Zebra"));
+        assert_eq!(std::fs::read_to_string(home.join("presence").join("s8.json")).unwrap(), elsewhere + "\n");
+    }
+
+    /// By text, a statistics event whose text stats.rs cut (`excerpt` at `FEED_CHARS`) through the phrase
+    /// (a message sent, msg.rs `send`) loses its text, though it does not hold the phrase whole; one cut
+    /// elsewhere keeps it, and the message itself goes.
+    #[test]
+    fn a_statistics_text_cut_through_the_phrase_is_cleared() {
+        let home = store("text-stats-cut");
+        let long = format!("{} TOKEN-abc123xyz", "x".repeat(137));
+        let message = serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "collective", "ms": 5, "text": long}).to_string();
+        put(&home.join(crate::msg::FILE), std::slice::from_ref(&message));
+        let event = |session: &str, text: String| {
+            serde_json::json!({"kind": crate::stats::MSG_SENT, "session": session, "ms": 9, "why": "tell",
+                "text": crate::stats::excerpt(&text, crate::stats::FEED_CHARS)})
+            .to_string()
+        };
+        let through = event("s7", format!("to collective: {long}"));
+        let elsewhere = event("s8", format!("to collective: {} TOKEN-abc123xyz", "y".repeat(200)));
+        assert!(through.contains("TOKEN-") && !through.contains("TOKEN-abc123xyz") && through.contains("…"), "{through}");
+        assert!(!elsewhere.contains("TOKEN"), "{elsewhere}");
+        append(&home.join("stats").join("events.jsonl"), &[through, elsewhere.clone()]);
+        apply_text(&home, &Phrase::new("token-abc123xyz").unwrap(), "ann@example.com", 99).unwrap();
+        assert!(holding(&home, "TOKEN-").is_empty(), "{:?}", holding(&home, "TOKEN-"));
+        let events = std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap();
+        assert!(events.lines().any(|l| l == elsewhere), "{events}");
+        assert!(events.contains(r#""session":"s7""#), "the event stays, without its text: {events}");
+    }
+
+    /// By text, the phrase found only in texts borg cut through it, a statistics event of a message
+    /// msg.rs dropped since and a presence prompt whose first line ends inside a one-line phrase, is
+    /// found: the dry run counts them, exits 0, and `--apply` clears both, the records staying.
+    #[test]
+    fn a_phrase_left_only_in_cut_texts_is_found_and_cleared() {
+        let home = store("text-cut-only");
+        let event = serde_json::json!({"kind": crate::stats::MSG_SENT, "session": "s7", "ms": 9, "why": "tell",
+            "text": crate::stats::excerpt(&format!("to collective: {} quokka alpha", "x".repeat(135)), crate::stats::FEED_CHARS)})
+        .to_string();
+        assert!(event.contains("quokka al") && !event.contains("quokka alpha"), "{event}");
+        append(&home.join("stats").join("events.jsonl"), std::slice::from_ref(&event));
+        let presence =
+            serde_json::json!({"session": "s8", "prompt": crate::presence::first_line("please check quokka\nalpha ridge"), "event": "prompt", "ms": 9});
+        put(&home.join("presence").join("s8.json"), &[presence.to_string()]);
+        let phrase = Phrase::new("quokka alpha").unwrap();
+        let p = plan_text(&home, &phrase);
+        let hits = p.hits.clone().unwrap();
+        assert_eq!(hits.iter().map(|h| (h.lines, h.cut)).collect::<Vec<_>>(), [(0, 1), (0, 1)], "{hits:?}");
+        let (shown, code) = outcome(&p, "default", false);
+        assert_eq!(code, 0, "{shown:?}");
+        assert!(shown.iter().any(|l| l.contains("2 cut text(s) end in a start of it")), "{shown:?}");
+        assert!(!shown.iter().any(|l| l.contains("not found")), "{shown:?}");
+        let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        assert_eq!(outcome(&done, "default", true).1, 0);
+        assert!(holding(&home, "quokka").is_empty(), "{:?}", holding(&home, "quokka"));
+        let events = std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap();
+        assert!(events.contains(r#""session":"s7""#), "the event stays, without its text: {events}");
+        assert!(std::fs::read_to_string(home.join("presence").join("s8.json")).unwrap().contains(r#""session":"s8""#));
     }
 
     /// The hooks' id-only state lines (`#borg-p`/`#borg-pf` propensities that hook.rs `tagged_p` needs for
@@ -3071,8 +5022,8 @@ mod tests {
         let constraints = std::fs::read_to_string(home.join(crate::veto::FILE)).unwrap();
         assert!(!constraints.contains("c1") && !constraints.contains("zebra88") && constraints.contains("c2"), "{constraints}");
         assert!(std::fs::read_to_string(home.join("lessons.jsonl")).unwrap().contains(SECRET), "the lesson stays");
-        let rec = std::fs::read_to_string(home.join(FILE)).unwrap();
-        let r = parse(rec.trim_end()).unwrap();
+        let rec = own_record(&home);
+        let r = parse(&rec).unwrap();
         assert_eq!((r.lessons.iter().map(|l| &**l).collect::<Vec<_>>(), r.episodes.len()), (vec!["c1", "c9"], 0));
         assert!(plan(&home, &["c9"]).is_empty(), "erased before: nothing left");
     }
@@ -3084,7 +5035,10 @@ mod tests {
         let home = store("reach");
         let plain = plan(&home, &["Lsec"]).out_of_reach.join("\n");
         assert!(!plain.contains("mesh") && !plain.contains(crate::msg::FILE) && plain.contains("delivered to"), "{plain}");
+        let said = |home: &Path| plan(home, &["Lsec"]).describe("default").join("\n");
+        assert!(said(&home).contains("this collective does not sync now"), "{}", said(&home));
         put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        assert!(said(&home).contains("which the mesh carries to the collective's members"), "{}", said(&home));
         put(
             &home.join(crate::msg::FILE),
             &[
@@ -3136,8 +5090,8 @@ mod tests {
         let outcomes = std::fs::read_to_string(home.join("outcomes.jsonl")).unwrap();
         assert!(outcomes.contains(r#""lessons":["c1","c2"],"ms":9"#) && outcomes.contains(r#""reasons":["","c2 held"]"#), "{outcomes}");
         assert_eq!(std::fs::read_to_string(home.join("state").join("s4.ctx")).unwrap(), "#borg-asked c1,c2 @0123456789ab\n");
-        let rec = std::fs::read_to_string(home.join(FILE)).unwrap();
-        let r = parse(rec.trim_end()).unwrap();
+        let rec = own_record(&home);
+        let r = parse(&rec).unwrap();
         assert_eq!(r.lessons.iter().map(|l| &**l).collect::<Vec<_>>(), ["Lsec", "c1"]);
         // Received again, under its own id, from a peer that kept it: never delivered.
         append(
@@ -3253,8 +5207,8 @@ mod tests {
         assert!(erased.lessons.contains("Lsec") && erased.episodes.contains("e1"), "{erased:?}");
         let text = std::fs::read_to_string(home.join(FILE)).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!((lines.len(), lines[0]), (2, fragment));
-        assert!(guard(lines[0]).is_none() && guard(lines[1]).is_some_and(|r| r.ms == 99));
+        assert_eq!((lines.len(), lines[0]), (3, fragment));
+        assert!(guard(lines[0]).is_none() && guard(lines[1]).is_some_and(|r| r.ms == 99 && r.mesh) && guard(lines[2]).is_some_and(|r| r.ms == 99 && !r.mesh));
         assert!(!home.join(PENDING).exists() && text.ends_with('\n'));
     }
 
@@ -3303,5 +5257,1014 @@ mod tests {
         let (loaded, whole) = (summary::load(&lessons), summary::rebuild(&lessons));
         assert_eq!(loaded.key(), whole.key());
         assert_eq!(loaded, whole);
+    }
+
+    /// A team's record as a peer writes it (`Plan::team_record`).
+    fn team_line(ms: i64, by: &str, lessons: &[&str], hashes: &[[u8; 32]]) -> String {
+        let r = Record {
+            kind: KIND,
+            ms,
+            by: by.into(),
+            lessons: lessons.iter().map(|l| (*l).to_string()).collect(),
+            hashes: hashes.iter().map(|h| blake3::Hash::from_bytes(*h).to_hex().to_string()).collect(),
+            mesh: true,
+            ..Record::default()
+        };
+        serde_json::to_string(&r).unwrap()
+    }
+
+    /// A personal lesson (only in `personal.jsonl`, never synced) is the engineer's alone: its erase
+    /// writes this machine's record only, which never travels. Erased together with a team lesson, the
+    /// team's record names the team lesson alone.
+    #[test]
+    fn a_personal_lessons_erase_never_leaves_this_machine() {
+        let home = store("personal");
+        put(&home.join(crate::reach::PERSONAL_FILE), &[lesson("Lmine", 1, "my private habit", &["e9"]), lesson("Lboth", 1, "mine too", &["e2"])]);
+        apply(&home, &["Lmine"], "ann@example.com", 99).unwrap();
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert_eq!(text.lines().count(), 1, "this machine's record alone: {text}");
+        assert!(text.lines().all(|l| !travels(l, 99)), "{text}");
+        assert_eq!(holding(&home, "my private habit"), Vec::<PathBuf>::new());
+        // Lkeep is the team's; Lboth, sharing its episode e2, is personal: the team's record names Lkeep.
+        let p = apply(&home, &["Lkeep"], "ann@example.com", 120).unwrap();
+        assert_eq!(p.lessons.keys().map(String::as_str).collect::<Vec<_>>(), ["Lboth", "Lkeep"], "the closure over the shared episode");
+        assert_eq!(p.team.iter().map(String::as_str).collect::<Vec<_>>(), ["Lkeep", "c2"]);
+        let team: Vec<String> = std::fs::read_to_string(home.join(FILE)).unwrap().lines().filter(|l| travels(l, 120)).map(str::to_string).collect();
+        assert_eq!(team.len(), 1, "{team:?}");
+        assert!(!team[0].contains("Lboth") && !team[0].contains("Lmine") && !team[0].contains("e2"), "{}", team[0]);
+    }
+
+    /// A team's record travels only as borg writes it: the record's fields alone, lessons named by
+    /// id-shaped ids, no episode, no outcome-log length, not a machine's own, not stamped past the clock's
+    /// skew. A record of another shape is refused.
+    #[test]
+    fn a_team_record_travels_only_well_formed() {
+        let ok = team_line(100, "ann@x", &["L1", "queen-ab12", "c3"], &[[7; 32]]);
+        assert!(travels(&ok, 100));
+        let edit = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut v: serde_json::Value = serde_json::from_str(&ok).unwrap();
+            f(&mut v);
+            v.to_string()
+        };
+        for (what, bad) in [
+            (
+                "this machine's own, or an older borg's",
+                edit(&|v| {
+                    v.as_object_mut().unwrap().remove("mesh");
+                }),
+            ),
+            ("marked false", edit(&|v| v["mesh"] = false.into())),
+            ("a pending team list", edit(&|v| v["team"] = serde_json::json!(["L1"]))),
+            ("an outcome-log length", edit(&|v| v["at"] = 5.into())),
+            ("an episode's keys", edit(&|v| v["episodes"] = serde_json::json!([{"id": "e1", "session": "s1", "ms": 1, "words": 2}]))),
+            (
+                "no lesson and no hash",
+                edit(&|v| {
+                    v["lessons"] = serde_json::json!([]);
+                    v["hashes"] = serde_json::json!([]);
+                }),
+            ),
+            ("an id with words", edit(&|v| v["lessons"] = serde_json::json!(["the vault code is 7319"]))),
+            ("an id too long", edit(&|v| v["lessons"] = serde_json::json!(["L".repeat(ID_BYTES + 1)]))),
+            ("a text field", edit(&|v| v["text"] = "x".into())),
+            ("a hash that is no hash", edit(&|v| v["hashes"] = serde_json::json!(["zz"]))),
+            ("stamped past the skew", edit(&|v| v["ms"] = (100 + crate::msg::SKEW_MS + 1).into())),
+        ] {
+            assert!(!travels(&bad, 100), "{what} is refused: {bad}");
+        }
+        assert!(travels(&edit(&|v| v["lessons"] = serde_json::json!(["L".repeat(ID_BYTES)])), 100), "at the bound");
+        assert!(travels(&edit(&|v| v["lessons"] = serde_json::json!([])), 100), "hashes alone: an erase by text of synced lines");
+    }
+
+    /// A peer's erase received over the mesh is applied here once: by the same rules (every version of the
+    /// lesson, its episode, its constraint), with this machine's own record alone, and again it does
+    /// nothing. The mesh refuses any version of the lesson and its constraint by id, and an erased line
+    /// by its hash.
+    #[test]
+    fn a_received_erase_is_applied_once_and_refused_after() {
+        let home = store("received");
+        let old = lesson("Lsec", 1, SECRET, &["e1"]);
+        // A record an earlier borg wrote has no mark: this machine's own, applied, and it never travels.
+        let earlier = r#"{"kind":"erase","ms":10,"by":"ann@x","lessons":["Lold"],"episodes":[],"hashes":[]}"#;
+        append(&home.join(FILE), &[earlier.to_string(), team_line(50, "bob@x", &["Lsec"], &[crate::mesh::line_hash(&old)])]);
+        assert!(!travels(earlier, 99));
+        let e = Erased::read(&home);
+        assert_eq!(e.unapplied().lessons, ["Lsec"]);
+        assert!(e.refuses(LESSONS, &lesson("Lsec", 9, "any version", &[]), &[0; 32]), "any version, by id");
+        assert!(e.refuses(crate::veto::FILE, r#"{"id":"c7","lesson":"Lsec","text":"never"}"#, &[0; 32]), "its constraint");
+        assert!(e.refuses("stats.jsonl", "{}", &crate::mesh::line_hash(&old)), "an erased line, by its hash");
+        assert!(!e.refuses(LESSONS, &lesson("Lkeep", 2, KEEP, &[]), &[0; 32]));
+        let p = apply_received(&home, "ann@example.com", 99).unwrap().expect("applied");
+        assert!(p.team.is_empty() && p.lessons.contains_key("Lsec"));
+        assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert_eq!(text.lines().filter(|l| travels(l, 99)).count(), 1, "the peer's record alone travels: {text}");
+        assert!(Erased::read(&home).unapplied().is_empty());
+        assert!(apply_received(&home, "ann@example.com", 100).unwrap().is_none(), "applied once");
+        // A peer's erase of a lesson this store never held: applied (nothing to do), recorded as applied.
+        append(&home.join(FILE), &[team_line(60, "bob@x", &["Lelsewhere"], &[])]);
+        let before = snapshot(&home);
+        let p = apply_received(&home, "ann@example.com", 101).unwrap().expect("recorded");
+        assert!(p.is_empty(), "{p:?}");
+        assert!(Erased::read(&home).unapplied().is_empty(), "never applied again");
+        let after = snapshot(&home);
+        let changed: Vec<&PathBuf> = after.keys().filter(|p| before.get(*p) != after.get(*p)).collect();
+        assert_eq!(changed, [&home.join(FILE)], "only erased.jsonl changed");
+    }
+
+    /// A peer's erase takes the lessons it names, their episodes here, and the personal lessons learned
+    /// from those; a team lesson an episode of this store reaches, which the sender's erase did not name
+    /// (it held no version listing that episode), stays and is not refused, so the members stay alike.
+    /// So does a personal lesson a constraint was ratified from, and its constraint: the constraint is the
+    /// team's (synced), which the sender's erase did not take.
+    #[test]
+    fn a_received_erase_follows_no_episode_to_a_team_lesson_it_did_not_name() {
+        let home = store("received-closure");
+        let eb = episode("eB", "s5", 5000, "use the staging bucket");
+        append(&home.join("episodes.jsonl"), &[serde_json::to_string(&eb).unwrap()]);
+        append(&home.join("lessons.jsonl"), &[lesson("Lsec", 3, &format!("{SECRET}, again"), &["e1", "eB"]), lesson("L2", 1, "staging first", &["eB"])]);
+        put(&home.join(crate::reach::PERSONAL_FILE), &[lesson("Lmine", 1, "my staging habit", &["eB"]), lesson("Lratified", 1, "my bucket rule", &["eB"])]);
+        let cm = serde_json::json!({"id": "cM", "text": "always the staging bucket", "lesson": "Lratified", "by": "ann@example.com", "ms": 7, "repo": "app"})
+            .to_string();
+        append(&home.join(crate::veto::FILE), std::slice::from_ref(&cm));
+        append(&home.join(FILE), &[team_line(50, "bob@x", &["Lsec"], &[])]);
+        let p = apply_received(&home, "ann@example.com", 99).unwrap().expect("applied");
+        assert_eq!(p.lessons.keys().collect::<Vec<_>>(), ["Lmine", "Lsec"], "{p:?}");
+        assert_eq!(p.constraints.iter().collect::<Vec<_>>(), ["c1"], "the constraint of a named lesson alone: {p:?}");
+        assert!(p.episodes.contains_key("e1") && p.episodes.contains_key("eB"), "{p:?}");
+        assert!(!holding(&home, "staging first").is_empty(), "the team lesson stays");
+        assert!(!holding(&home, "my bucket rule").is_empty(), "the personal lesson a constraint was ratified from stays");
+        assert!(std::fs::read_to_string(home.join(crate::veto::FILE)).unwrap().contains(&cm), "and its constraint");
+        assert!(holding(&home, "my staging habit").is_empty() && holding(&home, SECRET).is_empty());
+        let e = Erased::read(&home);
+        assert!(!e.refuses(LESSONS, &lesson("L2", 2, "staging first", &[]), &[0; 32]), "and is not refused");
+        assert!(!e.refuses(crate::veto::FILE, &cm, &crate::mesh::line_hash(&cm)), "nor is the constraint");
+        assert!(e.refuses(LESSONS, &lesson("Lsec", 9, "any", &[]), &[0; 32]));
+    }
+
+    /// A team's record lists the constraints among its lessons: received, a constraint's id is the
+    /// constraint's (`Plan::constraints`), not a lesson of no line, so `borg mesh sync` counts it.
+    #[test]
+    fn a_received_constraint_is_counted_as_a_constraint() {
+        let home = store("received-constraint");
+        append(&home.join(FILE), &[team_line(50, "bob@x", &["Lsec", "c1"], &[])]);
+        let p = apply_received(&home, "ann@example.com", 99).unwrap().expect("applied");
+        assert_eq!(p.lessons.keys().collect::<Vec<_>>(), ["Lsec"], "{p:?}");
+        assert_eq!(p.constraints.iter().collect::<Vec<_>>(), ["c1"], "{p:?}");
+        assert_eq!(holding(&home, &format!("never {SECRET}")), Vec::<PathBuf>::new());
+        let record = std::fs::read_to_string(home.join(FILE)).unwrap();
+        let mine = record.lines().filter_map(parse).find(|r| r.ms != 50).expect("this machine's record");
+        assert!(mine.lessons.iter().any(|l| &**l == "c1") && mine.lessons.iter().any(|l| &**l == "Lsec"), "{record}");
+        // A constraint alone, its lesson kept.
+        let home = store("received-constraint-alone");
+        append(&home.join(FILE), &[team_line(50, "bob@x", &["c2"], &[])]);
+        let p = apply_received(&home, "ann@example.com", 99).unwrap().expect("applied");
+        assert!(p.lessons.is_empty() && p.constraints.iter().eq(["c2"]), "{p:?}");
+        assert!(!holding(&home, KEEP).is_empty(), "its lesson stays");
+    }
+
+    /// `borg status` and `borg doctor` count, per team's record, the members whose last session ran on a
+    /// protocol that carries no erase. This machine's own records (the erase of a personal lesson never on
+    /// the team) are never counted; nor is any record while every member is on a protocol that carries them.
+    #[test]
+    fn an_erase_not_carried_names_the_members_on_older_protocols() {
+        let home = store("uncarried");
+        put(&home.join(crate::reach::PERSONAL_FILE), &[lesson("Lmine", 1, "my private habit", &[])]);
+        apply(&home, &["Lmine"], "ann@example.com", 90).unwrap();
+        let version = |protocol: u32| crate::protocol::PeerVersion { borg: Some("0.13.0".into()), protocol, ms: 1, engineer: None };
+        crate::protocol::note_version(&home, "k15", &version(15)).unwrap();
+        assert!(uncarried(&home).is_empty(), "the erase of a personal lesson never on the team does not travel: nothing to carry");
+        apply(&home, &["Lsec"], "ann@example.com", 99).unwrap();
+        let u = uncarried(&home);
+        assert_eq!(u.len(), 1, "{u:?}");
+        assert_eq!((u[0].lessons.clone(), u[0].members.clone()), (vec!["Lsec".to_string(), "c1".to_string()], vec!["k15".to_string()]));
+        let line = u[0].line(99 + 60_000, |k| format!("peer {k}"));
+        assert!(
+            line.contains("not carried by 1 member(s) on borg/mesh/15 or older (peer k15)") && line.contains("`borg update` (borg 0.7 or newer), else"),
+            "{line}"
+        );
+        // Made an `observe` member since: every member refuses the erases it signed as a writer (by its
+        // role now), so none is counted as not carried; a new erase writes no team's record, and its dry
+        // run says the erase stays here.
+        let me = "ab".repeat(32);
+        put(&crate::msg::node_pub_path(&home), std::slice::from_ref(&me));
+        put(&crate::mesh::dir(&home).join("membership.json"), &[serde_json::json!({"members": [{"key": me, "role": "observe"}]}).to_string()]);
+        assert!(uncarried(&home).is_empty(), "an observer's own erase: refused, not uncarried");
+        let shown = plan(&home, &["Lkeep"]);
+        assert!(shown.out_of_reach.first().is_some_and(|l| l.contains("`observe` member")), "{:?}", shown.out_of_reach);
+        assert!(shown.describe("default").join("\n").contains("append one record"));
+        std::fs::remove_file(crate::mesh::dir(&home).join("membership.json")).unwrap();
+        crate::protocol::note_version(&home, "k15", &version(16)).unwrap();
+        assert!(uncarried(&home).is_empty(), "every member carries erases");
+    }
+
+    const PHRASE: &str = "Zebra Project";
+
+    /// Every file under `dir` holding `PHRASE` in any case this test writes it in.
+    fn holding_phrase(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = ["Zebra Project", "zebra project", "ZEBRA PROJECT", "zebra"].iter().flat_map(|n| holding(dir, n)).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The phrase matches case-insensitively, as it stands and as a JSON string holds it, and is shown by
+    /// nothing: its `Debug` and its errors hold none of it.
+    #[test]
+    fn the_phrase_matches_in_any_case_and_in_json_and_shows_nowhere() {
+        let p = Phrase::new("  say \"Hi\" to ÄRGER ").unwrap();
+        assert!(p.hit("we SAY \"hi\" TO ärger".as_bytes()), "as it stands");
+        assert!(!p.hit(br#"{"text":"we say \"HI\" to \u00c4rger"}"#), "a \\u escape, which serde_json never writes, is not matched");
+        assert!(p.hit(r#"{"text":"we say \"HI\" to Ärger"}"#.as_bytes()), "as a JSON string holds it");
+        assert!(!p.hit(b"say hi to aerger"));
+        assert!(!format!("{p:?}").contains("Hi") && !format!("{p:?}").to_lowercase().contains("rger"), "{p:?}");
+        assert_eq!(Phrase::new(" \n ").unwrap_err(), PhraseError::Empty);
+        assert_eq!(Phrase::new(" \u{1} ").unwrap_err(), PhraseError::Empty);
+        assert!(!PhraseError::TooLong.to_string().contains("Hi"));
+    }
+
+    /// The whitespace inside a phrase matches any run of whitespace or control characters, as text or as
+    /// a JSON string escapes it: a phrase spanning lines matches a text msg.rs flattened or stats.rs
+    /// collapsed, and its JSON line; other words between do not.
+    #[test]
+    fn whitespace_inside_the_phrase_matches_any_whitespace() {
+        let p = Phrase::new("ACME Corp\n  Berlin").unwrap();
+        for held in ["acme corp berlin", "ACME\tCorp   Berlin", r#"{"text":"ACME Corp\n  Berlin"}"#, r#"{"text":"acme\r\ncorp\u0001berlin"}"#] {
+            assert!(p.hit(held.as_bytes()), "{held}");
+        }
+        for not in ["ACME Corp Munich", "ACMECorp Berlin", "ACME, Corp Berlin"] {
+            assert!(!p.hit(not.as_bytes()), "{not}");
+        }
+        assert!(p.cut_through("to all: ACME  Corp Ber…") && p.cut_through("to all: ACME …") && !p.cut_through("to all: ACME Corp Mun…"));
+        // A prompt's first line ends at any gap a line end typed inside the phrase falls on: after its
+        // first word or more, the phrase spanning lines or not.
+        assert!(p.first_line_of("see ACME corp") && p.first_line_of("see acme") && p.first_line_of("see ACME\tCorp  "));
+        assert!(!p.first_line_of("see Corp") && !p.first_line_of("see ACME Corp Munich") && !p.first_line_of(""));
+        let one = Phrase::new("quokka alpha").unwrap();
+        assert!(one.first_line_of(&crate::presence::first_line("please check quokka\nalpha ridge")) && !one.first_line_of("please check alpha"));
+        assert!(!Phrase::new("ACME").unwrap().first_line_of("see ACME"), "a one-word phrase no line end splits");
+    }
+
+    /// A phrase spanning lines, as pasted on stdin: the message sent with it (msg.rs flattens it to one
+    /// line), its `MSG_SENT` event (stats.rs collapses it), a session's task holding it across its lines
+    /// and the presence prompt showing its first line all lose it; the task's other lines stay.
+    #[test]
+    fn a_phrase_spanning_lines_is_erased_where_borg_flattened_it() {
+        let home = store("text-lines");
+        let text = "please see Quokka Alpha\n  Beta Ridge";
+        let from = crate::msg::Sender { by: "engineer:ann@example.com".into(), name: "ann@example.com".into(), harness: "terminal".into(), node: "nA".into() };
+        let m = crate::msg::Message::new(crate::msg::Kind::Tell, &from, "all", None, 4000, text);
+        assert!(m.text.contains("Quokka Alpha Beta Ridge"), "flattened: {}", m.text);
+        put(&home.join(crate::msg::FILE), &[serde_json::to_string(&m).unwrap()]);
+        let event = serde_json::json!({"kind": crate::stats::MSG_SENT, "session": "s7", "ms": 9, "why": "tell",
+            "text": crate::stats::excerpt(&format!("to {}: {}", m.to, m.text), crate::stats::FEED_CHARS)});
+        append(&home.join("stats").join("events.jsonl"), &[event.to_string()]);
+        put(&home.join("state").join("s7.task"), &["first, a word".into(), "then quokka alpha".into(), "beta ridge, and".into(), "the rest".into()]);
+        let presence =
+            serde_json::json!({"session": "s7", "prompt": crate::presence::first_line("look at quokka alpha\nbeta ridge"), "event": "prompt", "ms": 9});
+        put(&home.join("presence").join("s7.json"), &[presence.to_string()]);
+        let phrase = Phrase::new("quokka alpha\r\n\tbeta ridge").unwrap();
+        let p = plan_text(&home, &phrase);
+        let hits = p.hits.clone().unwrap();
+        for f in [crate::msg::FILE, "events.jsonl", "s7.task"] {
+            assert!(hits.iter().any(|h| h.path.ends_with(f)), "{f}: {hits:?}");
+        }
+        assert!(hits.iter().any(|h| h.path.ends_with("s7.task") && h.lines == 2), "{hits:?}");
+        apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        assert!(holding(&home, "uokka").is_empty(), "{:?}", holding(&home, "uokka"));
+        assert_eq!(std::fs::read_to_string(home.join("state").join("s7.task")).unwrap(), "first, a word\nthe rest\n");
+        let events = std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap();
+        assert!(events.contains(r#""session":"s7""#), "the event stays, without its text: {events}");
+    }
+
+    /// A phrase in an episode's correction erases that episode and the lessons learned from it, whatever
+    /// their text; a line holding it that is no lesson's or episode's own goes, or loses the text field
+    /// that holds it, its ids and counts staying. The dry run groups the hits by file and id and changes
+    /// nothing; after `--apply` no file holds the phrase, the record included, and the rest stays.
+    #[test]
+    fn a_phrase_in_an_episodes_correction_erases_that_episode_and_its_lessons() {
+        let home = store("text-episode");
+        append(&home.join("episodes.jsonl"), &[serde_json::to_string(&episode("e7", "s7", 7000, &format!("no, never name the {PHRASE} here"))).unwrap()]);
+        append(&home.join("lessons.jsonl"), &[lesson("L7", 1, "keep codenames out of commit messages", &["e7"])]);
+        // Lines that are no lesson's or episode's own: an outcome reason of the kept lesson, an event of
+        // another session, a state line of another session.
+        append(
+            &home.join("outcomes.jsonl"),
+            &[serde_json::json!({"kind": "graded", "session": "s8", "lessons": ["Lkeep"], "ms": 9, "repo": "app", "whys": ["about the zebra project"]})
+                .to_string()],
+        );
+        append(
+            &home.join("stats").join("events.jsonl"),
+            &[serde_json::json!({"kind": "correction", "session": "s8", "ms": 8000, "text": "ZEBRA PROJECT again", "why": "pushback"}).to_string()],
+        );
+        put(&home.join("state").join("s8.ctx"), &["the zebra project is late".into(), "Lkeep:1".into()]);
+        let before = snapshot(&home);
+        let phrase = Phrase::new("ZEBRA project").unwrap();
+        let p = plan_text(&home, &phrase);
+        assert_eq!(snapshot(&home), before, "the dry run changes nothing");
+        assert_eq!(p.lessons.keys().collect::<Vec<_>>(), ["L7"], "the lesson learned from the episode, though its text holds no phrase");
+        assert_eq!(p.episodes.keys().collect::<Vec<_>>(), ["e7"]);
+        let hits = p.hits.clone().unwrap();
+        let episodes = hits.iter().find(|h| h.path.ends_with("episodes.jsonl")).unwrap();
+        assert_eq!((episodes.lines, episodes.of, episodes.ids.iter().map(String::as_str).collect::<Vec<_>>()), (1, Some("episode"), vec!["e7"]));
+        assert!(hits.iter().any(|h| h.path.ends_with("outcomes.jsonl") && h.of.is_none() && h.lines == 1), "{hits:?}");
+        let shown = p.describe("default").join("\n");
+        assert!(shown.contains("the phrase is in 4 line(s)") && shown.contains("episodes.jsonl: 1 line(s), of episode(s) e7"), "{shown}");
+        assert!(!shown.to_lowercase().contains("zebra"), "the plan never shows the phrase: {shown}");
+        assert!(shown.contains("the phrase was searched for in every file this erase rewrites"), "{shown}");
+
+        let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        assert!(done.lessons.contains_key("L7") && done.episodes.contains_key("e7"));
+        assert_eq!(holding_phrase(&home), Vec::<PathBuf>::new(), "the phrase is in no file, the record included");
+        assert!(holding(&home, "keep codenames").is_empty(), "the lesson learned from the episode goes whole");
+        assert!(holding(&home, KEEP).iter().any(|p| p.ends_with("lessons.jsonl")), "the other lesson stays");
+        let outcomes = std::fs::read_to_string(home.join("outcomes.jsonl")).unwrap();
+        let kept = outcomes.lines().find(|l| l.contains(r#""session":"s8""#)).unwrap_or_default();
+        assert!(kept.contains(r#""lessons":["Lkeep"]"#) && kept.contains(r#""whys":[""]"#), "the line stays, its why cleared: {outcomes}");
+        let events = std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap();
+        let event = events.lines().find(|l| l.contains(r#""session":"s8""#)).unwrap_or_default();
+        assert!(event.contains(r#""ms":8000"#) && event.contains(r#""text":"""#), "the event stays, its text cleared: {events}");
+        assert_eq!(std::fs::read_to_string(home.join("state").join("s8.ctx")).unwrap(), "Lkeep:1\n");
+        let e = Erased::read(&home);
+        assert!(e.lessons.contains("L7") && e.episodes.contains("e7"), "one record guards both");
+        assert!(learn::Known::read(&home).holds(&episode("e7", "s7", 7000, "x")), "never captured again");
+        // Again: the phrase is found nowhere, and nothing changes.
+        let after = snapshot(&home);
+        let again = apply_text(&home, &phrase, "ann@example.com", 100).unwrap();
+        assert_eq!(again.hits, Some(Vec::new()));
+        assert_eq!(snapshot(&home), after);
+    }
+
+    /// A phrase found nowhere changes nothing, and the command says so with exit code 1.
+    #[test]
+    fn a_phrase_that_matches_nothing_changes_nothing() {
+        let home = store("text-nothing");
+        let without_locks = |m: BTreeMap<PathBuf, Vec<u8>>| m.into_iter().filter(|(p, _)| !is_lock(p)).collect::<BTreeMap<_, _>>();
+        let before = without_locks(snapshot(&home));
+        let phrase = Phrase::new("no such words anywhere").unwrap();
+        let p = plan_text(&home, &phrase);
+        assert_eq!((p.hits.clone(), p.lessons.len(), p.files.len()), (Some(Vec::new()), 0, 0));
+        let shown = p.describe("default").join("\n");
+        assert!(shown.contains("not found: the phrase is in no file"), "{shown}");
+        assert!(shown.contains("where the phrase may still be") && shown.contains("a session still running"), "not here is not gone: {shown}");
+        let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        assert!(done.files.is_empty() && done.deleted.is_empty());
+        assert_eq!(without_locks(snapshot(&home)), before, "nothing changed, no record written");
+        assert_eq!(report("default", Ok(done), true, None), 1);
+    }
+
+    /// A phrase in a message: the message goes here, and its hash in the team's record, which names no
+    /// lesson and travels; a member that receives the record removes the same line, by its hash, writes
+    /// only its own record and applies it once. An absorb's note holding it is cleared, the absorb
+    /// staying; the line it replaces goes on the member too. The team outcomes lose their line.
+    #[test]
+    fn a_phrase_in_a_message_is_erased_here_and_on_the_peer() {
+        let here = store("text-message");
+        put(&crate::mesh::dir(&here).join("node.key"), &["k".into()]);
+        let said =
+            serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "all", "ms": 5, "text": format!("the {PHRASE} ships friday")}).to_string();
+        let other = serde_json::json!({"v": 1, "id": "m2", "kind": "tell", "by": "s2", "to": "all", "ms": 6, "text": KEEP}).to_string();
+        let absorb = serde_json::json!({"id": "Lkeep", "kind": "absorb", "ms": 7, "by": "ann@example.com", "note": "zebra project wiki"}).to_string();
+        let team = serde_json::json!({"kind": "graded", "node": "n1", "lessons": ["Lkeep"], "ms": 8, "why": "zebra project"}).to_string();
+        let lines = |home: &Path| {
+            put(&home.join(crate::msg::FILE), &[said.clone(), other.clone()]);
+            put(&home.join(crate::absorb::FILE), std::slice::from_ref(&absorb));
+            put(&home.join(crate::outcome::TEAM_FILE), std::slice::from_ref(&team));
+        };
+        lines(&here);
+        let phrase = Phrase::new("zebra project").unwrap();
+        let p = plan_text(&here, &phrase);
+        assert!(p.lessons.is_empty() && p.episodes.is_empty(), "no lesson or episode holds it: {p:?}");
+        let shown = p.describe("default").join("\n");
+        assert!(shown.contains("append two records") && shown.contains("those hashes alone"), "{shown}");
+        assert!(p.out_of_reach.join("\n").contains("the hashes of the 3 synced line(s) it removes travel"), "{:?}", p.out_of_reach);
+        let reach = p.out_of_reach.join("\n");
+        assert!(reach.contains("`mesh/presence.jsonl`") && reach.contains("the members' copies of this machine's drones' presence"), "{reach}");
+        assert!(reach.contains("the members' own stores") && reach.contains("never the phrase: its own copies stay"), "{reach}");
+        assert!(reach.contains("what can bring the phrase back here by sync"), "{reach}");
+        apply_text(&here, &phrase, "ann@example.com", 99).unwrap();
+        assert_eq!(holding_phrase(&here), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read_to_string(here.join(crate::msg::FILE)).unwrap(), format!("{other}\n"), "the other message stays");
+        assert_eq!(std::fs::read_to_string(here.join(crate::outcome::TEAM_FILE)).unwrap(), "");
+        let held = crate::absorb::latest(&crate::absorb::path(&here), None);
+        assert!(held.get("Lkeep").is_some_and(|r| r.absorbed() && r.note.is_none()), "absorbed still, its note gone: {held:?}");
+        let records = std::fs::read_to_string(here.join(FILE)).unwrap();
+        let carried: Vec<&str> = records.lines().filter(|l| travels(l, 99)).collect();
+        assert_eq!(carried.len(), 1, "{records}");
+        let r = parse(carried[0]).unwrap();
+        let hex = |l: &str| blake3::Hash::from_bytes(crate::mesh::line_hash(l)).to_hex().to_string();
+        let mut want = vec![hex(&said), hex(&absorb), hex(&team)];
+        want.sort();
+        assert_eq!((r.lessons.len(), r.hashes.iter().map(|h| h.to_string()).collect::<Vec<_>>()), (0, want));
+
+        // A member holding the same lines receives the team's record (the mesh stores it as it is).
+        let peer = temp("text-message-peer");
+        lines(&peer);
+        append(&peer.join(FILE), &[carried[0].to_string()]);
+        let e = Erased::read(&peer);
+        assert!(e.refuses(crate::msg::FILE, &said, &crate::mesh::line_hash(&said)), "the mesh refuses it from now on");
+        assert_eq!(e.unapplied().hashes.len(), 3);
+        assert!(e.any_unapplied());
+        let applied = apply_received(&peer, "bob@example.com", 120).unwrap().expect("applied");
+        assert!(applied.lessons.is_empty());
+        assert_eq!(holding_phrase(&peer), Vec::<PathBuf>::new(), "the member holds the phrase nowhere");
+        assert_eq!(std::fs::read_to_string(peer.join(crate::msg::FILE)).unwrap(), format!("{other}\n"));
+        let records = std::fs::read_to_string(peer.join(FILE)).unwrap();
+        assert_eq!(records.lines().filter(|l| travels(l, 120)).count(), 1, "the member's own record never travels: {records}");
+        assert!(Erased::read(&peer).unapplied().is_empty() && !Erased::read(&peer).any_unapplied());
+        assert!(apply_received(&peer, "bob@example.com", 121).unwrap().is_none(), "applied once");
+        // A hash the member never held is applied all the same, once.
+        let unheld = team_line(130, "ann@example.com", &[], &[[9; 32]]);
+        append(&peer.join(FILE), &[unheld]);
+        assert!(apply_received(&peer, "bob@example.com", 131).unwrap().is_some_and(|p| p.is_empty()));
+        assert!(Erased::read(&peer).unapplied().is_empty(), "never applied again");
+    }
+
+    /// A peer's erase applied here that stopped midway (its `erasing.json` names the lessons as this
+    /// machine's, so they no longer count as unapplied) is still work left: the store says so
+    /// (`any_unapplied`, through `open`) and the next `apply_received` finishes it, writing no team's
+    /// record (the peer's is the team's).
+    #[test]
+    fn a_received_erase_stopped_midway_is_finished_after_the_next_session() {
+        let home = store("received-stopped");
+        let old = lesson("Lsec", 1, SECRET, &["e1"]);
+        append(&home.join(FILE), &[team_line(50, "bob@x", &["Lsec"], &[crate::mesh::line_hash(&old)])]);
+        // The peer's apply as it stood when it stopped: its pending record written, nothing rewritten yet.
+        let pending = Plan { peer: true, team: BTreeSet::new(), ..plan(&home, &["Lsec"]) }.record(60, "ann@example.com");
+        assert!(pending.peer && !pending.mesh && pending.team.is_empty(), "{pending:?}");
+        write_pending(&home, &pending).unwrap();
+        let read = Erased::read(&home);
+        assert!(read.unapplied().is_empty(), "named by this machine's own record, pending");
+        assert!(read.open && read.any_unapplied(), "but not done");
+        assert!(read.refuses_offered(LESSONS, &lesson("Lsec", 7, "a version no hash names", &[]), &[0; 32]), "offered by id: refused");
+        assert!(read.by_id_on_offer(LESSONS) && !read.by_id_on_offer(crate::msg::FILE));
+        let p = apply_received(&home, "ann@example.com", 99).unwrap().expect("finished");
+        assert!(p.lessons.contains_key("Lsec") && p.team.is_empty());
+        assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
+        assert!(!home.join(PENDING).exists());
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert_eq!(text.lines().filter(|l| travels(l, 99)).count(), 1, "the peer's record alone travels: {text}");
+        let after = Erased::read(&home);
+        assert!(!after.open && !after.any_unapplied() && after.outstanding.is_empty(), "nothing left to do");
+        assert!(!after.refuses_offered(LESSONS, &lesson("Lsec", 7, "a version no hash names", &[]), &[0; 32]), "applied: the log holds none");
+        assert!(apply_received(&home, "ann@example.com", 100).unwrap().is_none());
+    }
+
+    /// An erase of this machine's engineer that stopped midway, then a peer's erase applied here: the
+    /// peer's apply finishes the engineer's erase too, and writes the team's record that erase would have
+    /// written (its team ids and hashes), never the peer's own hashes back.
+    #[test]
+    fn a_peers_erase_finishing_a_local_one_writes_the_local_ones_team_record() {
+        let home = store("received-finishes-local");
+        let p = plan(&home, &["Lsec"]);
+        assert!(p.team.contains("Lsec"), "{p:?}");
+        let local = Plan { hashes: [[7; 32]].into_iter().collect(), ..p }.record(50, "ann@example.com");
+        assert!(!local.peer && local.team.contains(&"Lsec".to_string()));
+        write_pending(&home, &local).unwrap();
+        let theirs = team_line(40, "bob@x", &["Lkeep"], &[[8; 32]]);
+        append(&home.join(FILE), &[theirs]);
+        let done = apply_received(&home, "mesh@example.com", 99).unwrap().expect("applied");
+        assert!(done.lessons.contains_key("Lsec") && done.lessons.contains_key("Lkeep"), "{done:?}");
+        assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
+        assert!(!home.join(PENDING).exists());
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        let carried: Vec<RecordRef> = text.lines().filter(|l| travels(l, 99)).filter_map(parse).collect();
+        assert_eq!(carried.len(), 2, "the peer's, and the engineer's erase's: {text}");
+        let mine = carried.iter().find(|r| r.by == "ann@example.com").expect("the local erase's team record");
+        assert_eq!(mine.ms, 50, "under the engineer's erase's time and engineer, as it would have written it");
+        let hex = |h: [u8; 32]| blake3::Hash::from_bytes(h).to_hex().to_string();
+        assert_eq!(mine.lessons.iter().map(|l| l.to_string()).collect::<Vec<_>>(), local.team, "its team ids alone, not the peer's Lkeep");
+        assert!(mine.hashes.iter().any(|h| **h == hex([7; 32])) && !mine.hashes.iter().any(|h| **h == hex([8; 32])), "its hashes, not the peer's");
+        assert!(!Erased::read(&home).any_unapplied());
+        assert!(plan(&home, &["Lsec"]).is_empty(), "nothing left for a run again");
+    }
+
+    /// A veto sent from another machine to a session here (veto.rs `apply`) made an episode of the
+    /// engineer's words, and a statistics event. The sender's erase by text takes the message's line,
+    /// and its team's record carries the line's hash: applied here, it erases the episode made from it,
+    /// so no file here holds the phrase.
+    #[test]
+    fn a_peers_erase_of_a_veto_message_takes_the_episode_it_made_here() {
+        let home = store("received-veto");
+        let from = crate::msg::Sender { by: "engineer:ann@example.com".into(), name: "ann@example.com".into(), harness: "terminal".into(), node: "nA".into() };
+        let m = crate::msg::Message::new(crate::msg::Kind::Veto, &from, "s3@nB", None, 4000, &format!("no: the {PHRASE} is not to ship"));
+        let line = serde_json::to_string(&m).unwrap();
+        put(&home.join(crate::msg::FILE), std::slice::from_ref(&line));
+        let v = crate::veto::apply(&home, &m, "nB").unwrap().expect("recorded here");
+        assert_eq!(v.episode, "no-s3-4000");
+        assert_eq!(crate::veto::episode_of(&home, &line).as_deref(), Some("no-s3-4000"));
+        assert!(!holding_phrase(&home).is_empty(), "the episode and its event hold it");
+        append(&home.join(FILE), &[team_line(50, "ann@example.com", &[], &[crate::mesh::line_hash(&line)])]);
+        let p = apply_received(&home, "bob@example.com", 99).unwrap().expect("applied");
+        assert!(p.episodes.contains_key("no-s3-4000"), "{p:?}");
+        assert_eq!(holding_phrase(&home), Vec::<PathBuf>::new(), "no file here holds the phrase");
+        assert!(learn::Known::read(&home).holds(&Episode { id: "no-s3-4000".into(), ..Episode::default() }), "never learned again");
+    }
+
+    /// A veto message a peer's erase removes takes the episode made of it here, alone: a team lesson learned
+    /// from that episode, and its other episodes, stay (the sender holds it too, and erases it by id when it
+    /// holds the phrase), so the members stay alike.
+    #[test]
+    fn a_peers_erase_of_a_veto_message_keeps_the_lessons_learned_from_it() {
+        let home = store("received-veto-lessons");
+        let from = crate::msg::Sender { by: "engineer:ann@example.com".into(), name: "ann@example.com".into(), harness: "terminal".into(), node: "nA".into() };
+        let m = crate::msg::Message::new(crate::msg::Kind::Veto, &from, "s3@nB", None, 4000, &format!("no: the {PHRASE} is not to ship"));
+        let line = serde_json::to_string(&m).unwrap();
+        put(&home.join(crate::msg::FILE), std::slice::from_ref(&line));
+        crate::veto::apply(&home, &m, "nB").unwrap().expect("recorded here");
+        append(&home.join("lessons.jsonl"), &[lesson("Lveto", 1, "ask before shipping a release", &["no-s3-4000", "e2"])]);
+        append(&home.join(FILE), &[team_line(50, "ann@example.com", &[], &[crate::mesh::line_hash(&line)])]);
+        let p = apply_received(&home, "bob@example.com", 99).unwrap().expect("applied");
+        assert!(p.episodes.contains_key("no-s3-4000") && !p.episodes.contains_key("e2"), "{p:?}");
+        assert!(p.lessons.is_empty(), "no lesson: {p:?}");
+        assert!(!holding(&home, "ask before shipping a release").is_empty() && !holding(&home, KEEP).is_empty(), "the lessons stay");
+        assert!(!Erased::read(&home).lessons.contains("Lveto"), "and are not refused");
+    }
+
+    /// An erase by text that stopped midway is finished by the same command alone: the mesh does not
+    /// wake for it, a peer's erase applied meanwhile and an erase by id erase what it had found and leave
+    /// it open (`erasing.json` as it was, `borg status` and `borg doctor` say so), and a line only the
+    /// phrase selects stays until the same command runs again.
+    #[test]
+    fn an_erase_by_text_stopped_midway_is_finished_only_by_the_same_command() {
+        let home = store("text-stopped");
+        let event = serde_json::json!({"kind": "correction", "session": "s2", "ms": 2500, "text": format!("ship the {PHRASE}"), "why": "pushback"});
+        append(&home.join("stats").join("events.jsonl"), &[event.to_string()]);
+        append(&home.join("lessons.jsonl"), &[lesson("L7", 1, &format!("the {PHRASE} codename"), &["e7"])]);
+        let phrase = Phrase::new(PHRASE).unwrap();
+        // As the stopped run left it: its pending record written, the lessons rewritten, nothing else.
+        let p = plan_text(&home, &phrase);
+        let pending = p.record(50, "ann@example.com");
+        assert!(pending.text && p.lessons.contains_key("L7"), "{pending:?}");
+        write_pending(&home, &pending).unwrap();
+        let sets = Sets { lessons: p.lessons.keys().cloned().collect(), ..Sets::default() };
+        pass(&home.join("lessons.jsonl"), true, |l| judge(Rule::Lessons, l, &sets, (true, true), &mut Found::default())).unwrap();
+        let read = Erased::read(&home);
+        assert!(read.open && read.open_text && !read.any_unapplied(), "open, but not the mesh's to finish");
+        assert!(stopped_line(&home, "c").is_some_and(|l| l.contains("--text")));
+        assert!(apply_received(&home, "mesh@example.com", 60).unwrap().is_none(), "nothing for the mesh");
+        // A peer's erase arrives: applied, and the erase by text stays open, its phrase-only line too.
+        append(&home.join(FILE), &[team_line(70, "bob@x", &["Lkeep"], &[])]);
+        assert!(Erased::read(&home).any_unapplied());
+        let done = apply_received(&home, "mesh@example.com", 80).unwrap().expect("applied");
+        assert!(done.lessons.contains_key("Lkeep") && done.lessons.contains_key("L7"), "{done:?}");
+        let after = Erased::read(&home);
+        assert!(after.open && after.open_text && !after.any_unapplied(), "still open, nothing for the mesh");
+        assert_eq!(pending_of(&home), Some((50, "ann@example.com".to_string())), "erasing.json as the stopped run left it");
+        assert!(!holding_phrase(&home).is_empty(), "the line only the phrase selects is still here");
+        // An erase by id: the same, and its dry run says so.
+        assert!(plan(&home, &["Lsec"]).describe("c").iter().any(|l| l.contains("it stays open")));
+        apply(&home, &["Lsec"], "ann@example.com", 90).unwrap();
+        assert!(Erased::read(&home).open_text && stopped_line(&home, "c").is_some());
+        // The same command again finishes it.
+        assert!(plan_text(&home, &phrase).describe("c").iter().any(|l| l.contains("given the same phrase")));
+        apply_text(&home, &phrase, "ann@example.com", 100).unwrap();
+        assert_eq!(holding_phrase(&home), Vec::<PathBuf>::new());
+        assert!(!home.join(PENDING).exists() && stopped_line(&home, "c").is_none() && !Erased::read(&home).open);
+    }
+
+    /// The phrase is part of the engineer's address (`by`): the records leave the engineer out, this
+    /// machine's and the team's, which still travels.
+    #[test]
+    fn an_engineer_holding_the_phrase_is_left_out_of_the_records() {
+        let home = store("text-by");
+        put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        append(&home.join("lessons.jsonl"), &[lesson("L7", 1, "the Acme rollout", &[])]);
+        let phrase = Phrase::new("acme").unwrap();
+        apply_text(&home, &phrase, "dev@ACME.example", 50).unwrap();
+        assert_eq!(holding(&home, "ACME"), Vec::<PathBuf>::new());
+        assert_eq!(holding(&home, "Acme"), Vec::<PathBuf>::new());
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert_eq!(text.lines().filter(|l| travels(l, 60)).count(), 1, "the team's record still travels: {text}");
+        // Another engineer's erase keeps its engineer.
+        apply(&home, &["Lsec"], "dev@ACME.example", 60).unwrap();
+        assert!(std::fs::read_to_string(home.join(FILE)).unwrap().contains("dev@ACME.example"));
+    }
+
+    /// An erase by text that left the engineer out stopped midway: an erase that finishes what it had
+    /// found without the phrase (a peer's, applied here) leaves the engineer out of its records too.
+    #[test]
+    fn finishing_an_open_erase_by_text_keeps_the_engineer_out() {
+        let home = store("text-by-open");
+        append(&home.join("lessons.jsonl"), &[lesson("L7", 1, "the Acme rollout", &[])]);
+        let p = plan_text(&home, &Phrase::new("acme").unwrap());
+        write_pending(&home, &p.record(50, "")).unwrap();
+        append(&home.join(FILE), &[team_line(70, "bob@x", &["Lkeep"], &[])]);
+        apply_received(&home, "dev@ACME.example", 80).unwrap().expect("applied");
+        let records = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert!(!records.contains("ACME") && Erased::read(&home).open_text, "{records}");
+    }
+
+    /// An `observe` member's erase of a team lesson writes this machine's record alone: no team's record
+    /// that a later promotion could release, and its dry run says the erase stays here.
+    #[test]
+    fn an_observers_erase_writes_no_team_record() {
+        let home = store("observer");
+        let key = "a".repeat(64);
+        put(&crate::msg::node_pub_path(&home), std::slice::from_ref(&key));
+        put(&crate::mesh::dir(&home).join("membership.json"), &[serde_json::json!({"members": [{"key": key, "role": OBSERVE}]}).to_string()]);
+        let dry = plan(&home, &["Lsec"]);
+        assert!(dry.team.contains("Lsec") && dry.describe("c").iter().any(|l| l.contains("also should it be made a writer")), "{:?}", dry.describe("c"));
+        apply(&home, &["Lsec"], "ann@example.com", 50).unwrap();
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert_eq!(text.lines().count(), 1, "this machine's record alone: {text}");
+        assert!(!text.lines().any(|l| travels(l, i64::MAX)));
+    }
+
+    /// An engineer's erase that finishes a peer's apply stopped midway writes no team's record of the
+    /// peer's hashes: a team's record names them already.
+    #[test]
+    fn an_engineers_erase_finishing_a_peers_does_not_publish_its_hashes_again() {
+        let home = store("here-finishes-peer");
+        append(&home.join(FILE), &[team_line(40, "bob@x", &[], &[[8; 32]])]);
+        let pending = Plan { peer: true, hashes: [[8; 32]].into_iter().collect(), ..Plan::default() }.record(45, "mesh@example.com");
+        write_pending(&home, &pending).unwrap();
+        let personal = lesson("Pmine", 1, "my private habit", &[]);
+        put(&home.join(crate::reach::PERSONAL_FILE), std::slice::from_ref(&personal));
+        put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        let p = plan(&home, &["Pmine"]);
+        assert!(p.describe("c").iter().any(|l| l.contains("append one record")), "{:?}", p.describe("c"));
+        apply(&home, &["Pmine"], "ann@example.com", 50).unwrap();
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert_eq!(text.lines().filter(|l| travels(l, 60)).count(), 1, "the peer's alone: {text}");
+    }
+
+    /// An engineer's erase that finishes a peer's apply stopped before its lessons pass names in the
+    /// team's record only the lessons the engineer's ids reach: the peer's lesson, whose lines are still
+    /// here, is the peer's record's, not published again under this engineer.
+    #[test]
+    fn an_engineers_erase_finishing_a_peers_does_not_publish_its_lessons_again() {
+        let home = store("here-finishes-peer-lessons");
+        put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        append(&home.join(FILE), &[team_line(40, "bob@x", &["Lsec"], &[])]);
+        let peers = Plan {
+            peer: true,
+            lessons: [("Lsec".to_string(), 2)].into_iter().collect(),
+            constraints: ["c1".to_string()].into_iter().collect(),
+            ..Plan::default()
+        }
+        .record(45, "mesh@example.com");
+        write_pending(&home, &peers).unwrap();
+        let p = plan(&home, &["Lkeep"]);
+        let own = |t: &BTreeSet<String>| t.contains("Lkeep") && !t.contains("Lsec") && !t.contains("c1");
+        assert!(p.lessons.contains_key("Lsec") && own(&p.team), "finishes the peer's, names its own alone: {:?}", p.team);
+        apply(&home, &["Lkeep"], "ann@example.com", 50).unwrap();
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        let ann: Vec<RecordRef> = text.lines().filter(|l| travels(l, 60)).filter_map(parse).filter(|r| r.by != "bob@x").collect();
+        assert_eq!(ann.len(), 1, "{text}");
+        assert!(ann[0].lessons.iter().all(|l| &**l != "Lsec" && &**l != "c1"), "{text}");
+        // Asked for by id, the engineer's own erase names it.
+        let again = store("here-finishes-peer-asked");
+        put(&crate::mesh::dir(&again).join("node.key"), &["k".into()]);
+        append(&again.join(FILE), &[team_line(40, "bob@x", &["Lsec"], &[])]);
+        write_pending(&again, &peers).unwrap();
+        assert!(plan(&again, &["Lsec", "Lkeep"]).team.contains("Lsec"));
+    }
+
+    /// An engineer's erase that finishes a peer's apply stopped midway takes of the peer's ids only what
+    /// the mesh's apply would: an episode of the peer's record leads to no team lesson the record did not
+    /// name, so that lesson is neither erased here nor named in the team's record this engineer signs.
+    #[test]
+    fn an_engineers_erase_finishing_a_peers_follows_its_episodes_by_the_peers_rule() {
+        let home = store("here-finishes-peer-episodes");
+        put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        let eb = episode("eB", "s5", 5000, "use the staging bucket");
+        append(&home.join("episodes.jsonl"), &[serde_json::to_string(&eb).unwrap()]);
+        append(&home.join("lessons.jsonl"), &[lesson("Lsec", 3, &format!("{SECRET}, again"), &["e1", "eB"]), lesson("L2", 1, "staging first", &["eB"])]);
+        put(&home.join(crate::reach::PERSONAL_FILE), &[lesson("Lmine", 1, "my staging habit", &["eB"])]);
+        append(&home.join(FILE), &[team_line(40, "bob@x", &["Lsec"], &[])]);
+        let gone = |id: &str| (id.to_string(), Gone { id: id.into(), ..Gone::default() });
+        let peers = Plan {
+            peer: true,
+            lessons: [("Lsec".to_string(), 3), ("Lmine".to_string(), 1)].into_iter().collect(),
+            episodes: [gone("e1"), gone("eB")].into_iter().collect(),
+            ..Plan::default()
+        }
+        .record(45, "mesh@example.com");
+        write_pending(&home, &peers).unwrap();
+        let p = plan(&home, &["Lkeep"]);
+        assert!(p.lessons.contains_key("Lsec") && p.lessons.contains_key("Lmine"), "finishes the peer's: {:?}", p.lessons);
+        assert!(!p.lessons.contains_key("L2") && !p.team.contains("L2"), "no team lesson the peer did not name: {:?} {:?}", p.lessons, p.team);
+        apply(&home, &["Lkeep"], "ann@example.com", 50).unwrap();
+        assert!(!holding(&home, "staging first").is_empty(), "the team lesson stays");
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        assert!(text.lines().filter(|l| travels(l, 60)).filter_map(parse).all(|r| r.lessons.iter().all(|l| &**l != "L2")), "{text}");
+        assert!(!Erased::read(&home).refuses(LESSONS, &lesson("L2", 2, "staging first", &[]), &[0; 32]));
+    }
+
+    /// A personal lesson withdrawn from the team (`borg reach` to personal) keeps a tombstone in the
+    /// synced lessons, beside its earlier team versions on the members: its erase names it in the team's
+    /// record, so the members erase those versions; one never on the team stays out.
+    #[test]
+    fn a_personal_lesson_withdrawn_from_the_team_travels() {
+        let home = store("withdrawn-travels");
+        put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        let team: learn::Lesson = serde_json::from_str(&lesson("Pw", 1, "my tone rule", &[])).unwrap();
+        append(&home.join("lessons.jsonl"), &[serde_json::to_string(&crate::reach::tombstone(&team)).unwrap()]);
+        put(
+            &home.join(crate::reach::PERSONAL_FILE),
+            &[
+                serde_json::to_string(&learn::Lesson { reach: crate::reach::PERSONAL.into(), ..team.clone() }).unwrap(),
+                lesson("Pnever", 1, "my commit style", &[]),
+            ],
+        );
+        let p = plan(&home, &["Pw", "Pnever"]);
+        assert!(p.team.contains("Pw") && !p.team.contains("Pnever"), "{:?}", p.team);
+        apply(&home, &["Pw", "Pnever"], "ann@example.com", 50).unwrap();
+        let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+        let named: Vec<String> =
+            text.lines().filter(|l| travels(l, 60)).filter_map(parse).flat_map(|r| r.lessons.iter().map(|l| l.to_string()).collect::<Vec<_>>()).collect();
+        assert_eq!(named, ["Pw"], "{text}");
+        assert!(holding(&home, "my tone rule").is_empty() && holding(&home, "my commit style").is_empty());
+    }
+
+    /// An `observe` member's erase stopped midway, finished once the node is made a writer (by the mesh's
+    /// apply, or an erase of other ids), writes no team's record of it: the dry run said it never travels.
+    #[test]
+    fn an_observers_erase_finished_after_it_is_made_a_writer_does_not_travel() {
+        for (name, by_mesh) in [("observer-promoted-mesh", true), ("observer-promoted-here", false)] {
+            let home = store(name);
+            let key = "a".repeat(64);
+            put(&crate::msg::node_pub_path(&home), std::slice::from_ref(&key));
+            let role = |r: &str| serde_json::json!({"members": [{"key": key, "role": r}]}).to_string();
+            put(&crate::mesh::dir(&home).join("membership.json"), &[role(OBSERVE)]);
+            let stopped = plan(&home, &["Lsec"]).record(45, "ann@example.com");
+            assert!(stopped.peer && stopped.team.is_empty(), "an observer's own record carries no team scope: {stopped:?}");
+            write_pending(&home, &stopped).unwrap();
+            put(&crate::mesh::dir(&home).join("membership.json"), &[role("member")]);
+            if by_mesh {
+                assert!(apply_received(&home, "ann@example.com", 60).unwrap().is_some(), "the mesh finishes it");
+            } else {
+                let p = plan(&home, &["Lkeep"]);
+                assert!(p.lessons.contains_key("Lsec") && p.team.contains("Lkeep") && !p.team.contains("Lsec") && !p.team.contains("c1"), "{:?}", p.team);
+                apply(&home, &["Lkeep"], "ann@example.com", 60).unwrap();
+            }
+            let text = std::fs::read_to_string(home.join(FILE)).unwrap();
+            let team: Vec<RecordRef> = text.lines().filter(|l| travels(l, 70)).filter_map(parse).collect();
+            assert!(team.iter().all(|r| r.lessons.iter().all(|l| &**l != "Lsec" && &**l != "c1")), "{name}: nothing of Lsec travels: {text}");
+            assert_eq!(team.len(), usize::from(!by_mesh), "{name}: {text}");
+            assert!(!stopped.hashes.is_empty(), "the observer's erase removed synced lines");
+            let theirs = |h: &str| stopped.hashes.iter().any(|s| s == h);
+            assert!(team.iter().all(|r| r.hashes.iter().all(|h| !theirs(h))), "{name}: no hash of the observer's erase: {text}");
+        }
+    }
+
+    /// A reasoning excerpt naming an erased episode is refused by the mesh (what it stores, replicates
+    /// or answers an ask with), though no record names its hash; one naming none, or naming the id only
+    /// in its text, is not.
+    #[test]
+    fn the_mesh_refuses_an_excerpt_of_an_erased_episode() {
+        let home = temp("excerpt-episode");
+        let rec = Record {
+            kind: KIND,
+            ms: 5,
+            by: "a".into(),
+            lessons: vec!["L1".into()],
+            episodes: vec![Gone { id: "E1".into(), session: "s1".into(), ms: 1, words: 3, from_call: false, prompt: false }],
+            ..Record::default()
+        };
+        put(&home.join(FILE), &[serde_json::to_string(&rec).unwrap()]);
+        let e = Erased::read(&home);
+        let note = |eps: &[&str], task: &str| serde_json::json!({"kind": "reasoning", "commit": "abc", "episodes": eps, "task": task}).to_string();
+        let h = [1; 32];
+        for (line, refused) in [
+            (note(&["E1"], "fix it"), true),
+            (note(&["E2", "E1"], "fix it"), true),
+            (note(&["E2"], "fix it"), false),
+            (note(&["E2"], "as E1 said"), false),
+            ("{\"episodes\": [\"E1\"".to_string(), true),
+        ] {
+            assert_eq!(e.refuses(REASONING, &line, &h), refused, "{line}");
+        }
+        assert!(!e.refuses(crate::msg::FILE, &note(&["E1"], "x"), &h), "another log is read by hash alone");
+    }
+
+    /// A message holding the phrase that a writer appends after the dry passes (a hook, or the mesh
+    /// storing a peer's line, under the log's lock and not the fence) is removed by the writing pass,
+    /// and `erasing.json` names its hash before that lock goes: a peer offering it again before the
+    /// records are appended is refused (borg-mesh `store_lines` and `store_messages` load the erases as
+    /// `Erased::read` does), and the record names it.
+    #[test]
+    fn a_message_appended_during_an_erase_by_text_is_refused_before_it_finishes() {
+        let home = store("text-message-late");
+        put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        let said = serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "all", "ms": 5, "text": "zebra project at noon"}).to_string();
+        let late = serde_json::json!({"v": 1, "id": "m3", "kind": "tell", "by": "s2", "to": "all", "ms": 9, "text": "the zebra project slips"}).to_string();
+        put(&home.join(crate::msg::FILE), std::slice::from_ref(&said));
+        let (at, appended) = (home.clone(), late.clone());
+        let refused = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (seen, h) = (std::rc::Rc::clone(&refused), crate::mesh::line_hash(&late));
+        let (at2, late2) = (home.clone(), late.clone());
+        STEPS.with(|s| {
+            let mut s = s.borrow_mut();
+            s.push((Step::Rewrite, Box::new(move || append(&at.join(crate::msg::FILE), &[appended]))));
+            s.push((
+                Step::Finish,
+                Box::new(move || {
+                    assert!(!std::fs::read_to_string(at2.join(crate::msg::FILE)).unwrap().contains("m3"), "the writing pass removed it");
+                    seen.set(Some(Erased::read(&at2).refuses(crate::msg::FILE, &late2, &h)));
+                }),
+            ));
+        });
+        apply_text(&home, &Phrase::new("zebra project").unwrap(), "ann@example.com", 99).unwrap();
+        assert!(STEPS.with(|s| s.borrow().is_empty()), "both steps ran");
+        assert_eq!(refused.get(), Some(true), "refused between the passes and the records");
+        let e = Erased::read(&home);
+        assert!(e.refuses(crate::msg::FILE, &late, &h) && e.applied_hashes.contains(&h), "the record names it");
+    }
+
+    /// A copy of a synced log beside it (a rewrite's leftover, a copy made by hand) loses the line a
+    /// peer's erase names by its hash, as the log does; the record names the log's hash alone.
+    #[test]
+    fn a_copy_of_a_synced_log_loses_a_line_a_peers_erase_names() {
+        let home = store("received-copy");
+        let msg = serde_json::json!({"kind": "tell", "text": "the vault code is 7319"}).to_string();
+        put(&home.join(crate::msg::FILE), std::slice::from_ref(&msg));
+        put(&home.join(format!("{}.copy", crate::msg::FILE)), std::slice::from_ref(&msg));
+        append(&home.join(FILE), &[team_line(50, "bob@x", &[], &[crate::mesh::line_hash(&msg)])]);
+        apply_received(&home, "ann@example.com", 99).unwrap().expect("applied");
+        assert!(holding(&home, "vault code").iter().all(|p| !p.to_string_lossy().contains("messages")), "{:?}", holding(&home, "vault code"));
+    }
+
+    /// A phrase that is part of an id the erase names: the dry run says the record holds it there, that
+    /// the team's record carries a team id to the members, and that this output names it.
+    #[test]
+    fn a_phrase_inside_an_id_is_said_to_travel_with_it() {
+        let home = store("text-in-id");
+        put(&crate::mesh::dir(&home).join("node.key"), &["k".into()]);
+        // The phrase is in the lesson's text, which erases it, and in its id, which an id alone never does.
+        append(&home.join("lessons.jsonl"), &[lesson("Lquokka", 1, "the quokka rollout", &[])]);
+        let p = plan_text(&home, &Phrase::new("quokka").unwrap());
+        assert!(p.phrase_in_ids && p.team.contains("Lquokka"), "{p:?}");
+        let said = p.out_of_reach.join("\n");
+        assert!(said.contains("the team's record carries the team's among them") && said.contains("this output names them too"), "{said}");
+        // An `observe` member writes no team's record: the id is named, and said to stay.
+        let key = "a".repeat(64);
+        put(&crate::msg::node_pub_path(&home), std::slice::from_ref(&key));
+        put(&crate::mesh::dir(&home).join("membership.json"), &[serde_json::json!({"members": [{"key": key, "role": OBSERVE}]}).to_string()]);
+        let p = plan_text(&home, &Phrase::new("quokka").unwrap());
+        let said = p.out_of_reach.join("\n");
+        assert!(p.phrase_in_ids && said.contains("this output names them too"), "{said}");
+        assert!(!said.contains("the team's record carries") && said.contains("`observe` member"), "{said}");
+    }
+
+    /// A team's record whose engineer is no email address borg could have written (too long, or with a
+    /// control character) does not travel: the views print it.
+    #[test]
+    fn a_team_records_engineer_is_bounded() {
+        let with = |by: &str| team_line(5, by, &["L1"], &[]);
+        assert!(travels(&with("ann@example.com"), 10) && travels(&with(""), 10));
+        assert!(!travels(&with(&"a".repeat(BY_BYTES + 1)), 10), "too long");
+        assert!(!travels(&with("ann\u{1b}[2J@x"), 10) && !travels(&with("ann\n@x"), 10), "a control character");
+        let peer = Record { kind: KIND, ms: 5, by: "ann@x".into(), lessons: vec!["L1".into()], mesh: true, peer: true, ..Record::default() };
+        let peer = serde_json::to_string(&peer).unwrap();
+        assert!(!travels(&peer, 10), "a peer's mark is this machine's own");
+    }
+
+    /// `Phrase::held` looks members and state kinds up by `binary_search`: every list is sorted.
+    #[test]
+    fn the_bookkeeping_lists_are_sorted() {
+        let rules = [Rule::Outcomes, Rule::Presence, Rule::Stats];
+        for list in [&BOOKKEEPING[..], &LEDGER_FILES[..]].into_iter().chain(rules.map(Rule::bookkeeping)) {
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
+        }
+    }
+
+    /// By text, the phrase is searched in the text a line holds, not in its bookkeeping: a customer's
+    /// name that is part of a repo's name and an engineer's address, and a number inside a timestamp,
+    /// take no lesson, episode, constraint, outcome or statistics event; found nowhere else, nothing
+    /// changes and the command exits 1. The same words in a lesson's question erase that lesson alone.
+    #[test]
+    fn the_phrase_in_bookkeeping_alone_takes_no_line() {
+        let home = store("text-bookkeeping");
+        let ep = Episode { engineer: "dev@acme.example".into(), ..episode("e5", "s5", 1_700_000_048_260, KEEP) };
+        let ep = Episode { repo: "acme-portal".into(), ..ep };
+        append(&home.join("episodes.jsonl"), &[serde_json::to_string(&ep).unwrap()]);
+        let tagged = |id: &str, question: &str| {
+            let mut l: serde_json::Value = serde_json::from_str(&lesson(id, 1, question, &["e5"])).unwrap();
+            l["repo"] = "acme-portal".into();
+            l["engineers"] = serde_json::json!(["dev@acme.example"]);
+            l["origin_ms"] = 1_700_000_048_260_i64.into();
+            l.to_string()
+        };
+        append(&home.join("lessons.jsonl"), &[tagged("L5", KEEP)]);
+        append(
+            &home.join("outcomes.jsonl"),
+            &[serde_json::json!({"kind": "graded", "session": "acme-s9", "lessons": ["L5"], "ms": 1_700_000_048_260_i64, "repo": "acme-portal",
+                "whys": [KEEP]})
+            .to_string()],
+        );
+        append(
+            &home.join("stats").join("events.jsonl"),
+            &[serde_json::json!({"kind": "correction", "session": "s5", "ms": 1_700_000_048_260_i64, "engineer": "dev@acme.example",
+                "repo": "acme-portal", "text": KEEP})
+            .to_string()],
+        );
+        // An outcome as the hooks write it: lesson ids `L<session8>-<ms>` in its id lists, a check id, the
+        // summary's key, the fit's key and the prompt's hash, each holding "4826", and its fixed words.
+        let id = "Labcd1234-1700000048260";
+        append(
+            &home.join("outcomes.jsonl"),
+            &[
+                serde_json::json!({"kind": "graded", "session": "acme-s9", "lessons": [id], "ms": 1_700_000_048_261_i64, "repo": "acme-portal",
+                    "chosen": [id], "pool": [id], "free": [id], "placebo": [id], "nofree": [id], "tail": [id], "check": "ab4826cd0e1f",
+                    "seen": "20685808-8e4826aa", "fit": "120-4826ab12", "prompt_hash": "4826ef01", "policy": "learned", "model": "acme-4826",
+                    "harness": "claude", "version": "0.4.826", "line": "a2", "run": "async", "source": "acme"})
+                .to_string(),
+                serde_json::json!({"kind": "delivery", "session": "acme-s9", "lessons": [id], "ms": 1_700_000_048_262_i64, "repo": "acme-portal",
+                    "channel": "stop", "check": "ab4826cd0e1f", "route": "asked", "reason": "session ended", "at": "end"})
+                .to_string(),
+            ],
+        );
+        // A session's state files of bookkeeping alone: its working marks, test runs and start, where it
+        // wrote, and its detached check's result.
+        let state = home.join("state");
+        put(&state.join("acme-s9.active"), &["prompt 1700000048260".into(), "stop 1700000048261".into()]);
+        put(&state.join("acme-s9.tests"), &["pass 1700000048260".into()]);
+        put(&state.join("acme-s9.wrote"), &["/w/acme-portal".into()]);
+        put(&state.join("acme-s9.head"), &[serde_json::json!({"repo": "/w/acme-portal", "head": "4826ab", "ms": 1_700_000_048_260_i64}).to_string()]);
+        put(
+            &state.join("acme-s9.checked"),
+            &[serde_json::json!({"check": "ab4826cd0e1f", "stop_ms": 1, "done_ms": 2, "asks": [id], "free": [id]}).to_string()],
+        );
+        for phrase in ["acme", "4826", "repo", "engineers", "session ended", "learned"] {
+            let before = snapshot(&home);
+            let p = plan_text(&home, &Phrase::new(phrase).unwrap());
+            let hits = p.hits.clone().unwrap();
+            assert!(hits.is_empty(), "{phrase}: {hits:?}");
+            assert!(!hits.iter().any(|h| h.path.ends_with("lessons.jsonl") || h.path.ends_with("episodes.jsonl")), "{phrase}: {hits:?}");
+            assert!(!hits.iter().any(|h| h.path.ends_with("outcomes.jsonl") || h.path.ends_with("events.jsonl")), "{phrase}: {hits:?}");
+            assert!(!p.lessons.contains_key("L5") && !p.episodes.contains_key("e5"), "{phrase}: {p:?}");
+            assert_eq!(snapshot(&home), before);
+        }
+        // "acme" and "4826" are in no text of the store: found nowhere, so nothing changes, exit 1.
+        for phrase in ["acme", "4826"] {
+            let done = apply_text(&home, &Phrase::new(phrase).unwrap(), "ann@example.com", 99).unwrap();
+            assert!(done.files.is_empty() && done.lessons.is_empty(), "{phrase}: {done:?}");
+            assert_eq!(report("default", Ok(done), true, None), 1, "{phrase}");
+        }
+        // A state file of bookkeeping is never searched, but a line naming an erased id goes, as in any
+        // state file; with the phrase alone it is not even read.
+        assert_eq!(state_rule(&state.join("acme-s9.checked")), Rule::Ledger);
+        assert_eq!(state_rule(&state.join("acme-s9.where")), Rule::State);
+        let checked = std::fs::read(state.join("acme-s9.checked")).unwrap();
+        let sets = Sets { lessons: [id.to_string()].into(), phrase: Some(Phrase::new("4826").unwrap()), ..Sets::default() };
+        assert!(matches!(judge(Rule::Ledger, checked.trim_ascii_end(), &sets, (false, false), &mut Found::default()), Edit::Drop));
+        let sets = Sets { phrase: Some(Phrase::new("4826").unwrap()), ..Sets::default() };
+        assert!(matches!(judge(Rule::Ledger, checked.trim_ascii_end(), &sets, (false, false), &mut Found::default()), Edit::Keep));
+        assert!(!Phrase::new("acme").unwrap().held(Rule::Ledger, b"/w/acme-portal") && Phrase::new("acme").unwrap().held(Rule::State, b"/w/acme-portal"));
+        // A word that is bookkeeping in an outcome is text elsewhere: an episode's refused tool call (with
+        // its input) is searched.
+        let tool = Episode { rejected_tool: Some("Edit {\"new_string\":\"route 4826\"}".into()), ..episode("e7", "s7", 7000, "not there") };
+        append(&home.join("episodes.jsonl"), &[serde_json::to_string(&tool).unwrap()]);
+        let p = plan_text(&home, &Phrase::new("route 4826").unwrap());
+        assert_eq!(p.episodes.keys().collect::<Vec<_>>(), ["e7"], "{p:?}");
+        // In a lesson's question, the same word takes that lesson (and its episode), not the other.
+        append(&home.join("lessons.jsonl"), &[tagged("L6", "is the acme rollout flagged?")]);
+        let p = plan_text(&home, &Phrase::new("ACME").unwrap());
+        assert_eq!(p.lessons.keys().collect::<Vec<_>>(), ["L5", "L6"], "L5 by the episode e5 they share: {p:?}");
+        let hits = p.hits.clone().unwrap();
+        let lessons = hits.iter().find(|h| h.path.ends_with("lessons.jsonl")).unwrap();
+        assert_eq!((lessons.lines, lessons.ids.iter().map(String::as_str).collect::<Vec<_>>()), (1, vec!["L6"]), "{hits:?}");
+    }
+
+    /// A start of the phrase counts in a cut text or a prompt's first line only from `START_CHARS`
+    /// characters on and at a word's start: an event cut after one letter of it, or a prompt ending in a
+    /// word whose last letters spell its first word, is no hit; found nowhere else, the phrase is not
+    /// found, exits 1 and changes nothing.
+    #[test]
+    fn a_short_or_glued_start_of_the_phrase_is_no_cut_hit() {
+        let a = Phrase::new("a secret").unwrap();
+        let ta = Phrase::new("ta secret").unwrap();
+        assert!(!a.first_line_of("fix the bug in the data") && !ta.first_line_of("fix the bug in the data"), "a suffix of another word");
+        assert!(!a.first_line_of("keep a") && !ta.first_line_of("we keep ta"), "a start shorter than START_CHARS");
+        let corp = Phrase::new("acme corp berlin").unwrap();
+        assert!(corp.first_line_of("see acme") && corp.first_line_of("see (acme corp") && !corp.first_line_of("see xacme corp"), "at a word's start");
+        let key = Phrase::new("nebula-key-77").unwrap();
+        assert!(!key.cut_through("please run n…") && !key.cut_through("please run neb…") && !key.cut_through("the xnebula…"));
+        assert!(key.cut_through("please run nebu…") && key.cut_through("token=nebula-k…") && key.cut_through("nebula-…"));
+        assert!(Phrase::new("ab").unwrap().cut_through("see ab…"), "a phrase shorter than START_CHARS counts whole");
+        assert!(Phrase::new("--key9").unwrap().cut_through("a--ke…"), "a phrase that starts with no letter or digit needs no word start");
+
+        let home = store("text-short-start");
+        let event = serde_json::json!({"kind": crate::stats::MSG_SENT, "session": "s7", "ms": 9, "why": "tell",
+            "text": crate::stats::excerpt(&format!("to collective: {} please run nightly", "x".repeat(132)), crate::stats::FEED_CHARS)})
+        .to_string();
+        assert!(event.contains(" n…\""), "{event}");
+        append(&home.join("stats").join("events.jsonl"), std::slice::from_ref(&event));
+        put(
+            &home.join("presence").join("s8.json"),
+            &[serde_json::json!({"session": "s8", "prompt": "fix the bug in the data", "event": "prompt", "ms": 9}).to_string()],
+        );
+        let without_locks = |m: BTreeMap<PathBuf, Vec<u8>>| m.into_iter().filter(|(p, _)| !is_lock(p)).collect::<BTreeMap<_, _>>();
+        for phrase in [Phrase::new("nebula-key-77").unwrap(), Phrase::new("ta secret").unwrap()] {
+            let before = without_locks(snapshot(&home));
+            let p = plan_text(&home, &phrase);
+            assert_eq!(p.hits, Some(Vec::new()), "{p:?}");
+            assert_eq!(outcome(&p, "default", false).1, 1);
+            let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+            assert_eq!(report("default", Ok(done), true, None), 1);
+            assert_eq!(without_locks(snapshot(&home)), before, "nothing changed, no record written");
+        }
     }
 }

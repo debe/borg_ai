@@ -121,13 +121,16 @@ pub struct Cue {
 }
 
 /// The cues in a model answer: flattened, clipped, unique, in `KINDS` order (stable within a kind), at
-/// most `MAX_CUES`. None when fewer than `MIN_CUES` remain.
+/// most `MAX_CUES`. None when fewer than `MIN_CUES` remain. A cue of a kind outside `KINDS` is kept last
+/// with an empty kind: the stored kind is always one borg chose, never the model's words (forget.rs
+/// `BOOKKEEPING` does not search it).
 #[must_use]
 pub fn parse(v: &Value) -> Option<Vec<Cue>> {
     let mut rows: Vec<(usize, Cue)> = Vec::new();
     for c in v["cues"].as_array()? {
-        let kind = c["kind"].as_str().unwrap_or_default();
-        let at = KINDS.iter().position(|k| *k == kind).unwrap_or(KINDS.len());
+        let said = c["kind"].as_str().unwrap_or_default();
+        let at = KINDS.iter().position(|k| *k == said).unwrap_or(KINDS.len());
+        let kind = KINDS.get(at).copied().unwrap_or_default();
         let text: String = c["text"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
         let text: String = text.chars().take(CUE_CHARS).collect();
         if !text.is_empty() && !rows.iter().any(|(_, x)| x.text.eq_ignore_ascii_case(&text)) {
@@ -368,6 +371,9 @@ mod tests {
         assert_eq!(c.len(), 10);
         assert_eq!((c[0].kind.as_str(), c[0].text.as_str()), ("prompt", "cue 4"));
         assert_eq!(c.last().unwrap().kind, "move");
+        let odd = json!({"cues": [{"kind": "the vault code", "text": "a"}, {"kind": "move", "text": "b"}, {"kind": "prompt", "text": "c"}]});
+        let kinds: Vec<String> = parse(&odd).unwrap().into_iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, ["prompt", "move", ""], "a kind outside KINDS is stored empty, last");
         assert_eq!(parse(&answer(14)).unwrap().len(), MAX_CUES);
         assert!(parse(&answer(2)).is_none());
         assert!(parse(&json!({"error": "rate limited"})).is_none());

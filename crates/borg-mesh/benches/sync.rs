@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use borg::msg::LineRef;
 use borg_mesh::cache::Cache;
 use borg_mesh::identity::{self, Identity};
-use borg_mesh::lines::{self, REASONING, SYNCED};
+use borg_mesh::lines::{self, Deny, REASONING, SYNCED};
 use borg_mesh::membership::Membership;
 use borg_mesh::origin::{self, Origin};
 use borg_mesh::sync::{self, Node, Place, Report};
@@ -234,11 +234,13 @@ fn parts(r: &mut Runner, home: &Path) {
 
     for f in held.iter().filter(|f| ![borg::msg::FILE, lines::ABSORBED].contains(f)) {
         let path = home.join(f);
-        r.bench("cache", &format!("admitted/{f}"), || cache.admitted(black_box(&path), &cache.log(&path), &cache.origins(home), &m).len());
+        r.bench("cache", &format!("admitted/{f}"), || cache.admitted(black_box(&path), &cache.log(&path), &cache.origins(home), &m, &Deny::default()).len());
     }
     for f in &held {
         let path = home.join(f);
-        r.bench("sync", &format!("offered/{f}"), || sync::offered(black_box(&path), cache.log(&path), &cache.origins(home), &m, now, false).len());
+        r.bench("sync", &format!("offered/{f}"), || {
+            sync::offered(black_box(&path), cache.log(&path), &cache.origins(home), &m, &Deny::default(), now, false).len()
+        });
     }
 
     let text = std::fs::read_to_string(home.join(borg::msg::FILE)).unwrap_or_default();

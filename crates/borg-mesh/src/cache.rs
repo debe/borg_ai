@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use borg::follow::{Follow, Read, follow, whole};
 
 use crate::identity::Identity;
-use crate::lines::{self, Hash, LinesError, Snapshot};
+use crate::lines::{self, Deny, Hash, LinesError, Snapshot};
 use crate::membership::Membership;
 use crate::origin::{self, Index, Origin, Stamped};
 use crate::recon::{self, Fp, Key};
@@ -83,14 +83,16 @@ struct Stamp {
 /// Lines of a log by hash, as ranges of its text.
 type Ranges = BTreeMap<Hash, Range<usize>>;
 
-/// The lines of one log whose origin a membership admits (`Cache::admitted`), with what they were decided
-/// from: the log's generation and where it was read up to, the index's generation, the membership.
+/// The lines of one log whose origin a membership admits and no erase took (`Cache::admitted`), with what
+/// they were decided from: the log's generation and where it was read up to, the index's generation, the
+/// membership, the erases.
 #[derive(Debug, Clone)]
 struct Admitted {
     log: u64,
     at: usize,
     index: u64,
     members: Membership,
+    deny: Deny,
     set: Arc<BTreeMap<Hash, Range<usize>>>,
     /// Lines without a record yet: looked at again each time, as a stamp or a peer may record them.
     pending: BTreeSet<Hash>,
@@ -101,23 +103,34 @@ struct Admitted {
 }
 
 impl Admitted {
-    /// Decides every line of `log`; its fingerprints are counted in `count`.
-    fn whole(log: &Snapshot, origins: &Index, m: &Membership, count: &Arc<Count>) -> Admitted {
+    /// Decides every line of `log`, the log `file`; its fingerprints are counted in `count`.
+    fn whole(file: &str, log: &Snapshot, origins: &Index, m: &Membership, deny: &Deny, count: &Arc<Count>) -> Admitted {
+        let by_id = deny.by_id(file);
         Admitted {
             log: log.generation(),
             at: log.parsed(),
             index: origins.generation(),
             members: m.clone(),
-            set: Arc::new(log.ranges().filter(|(h, _)| origins.admits(m, h)).map(|(h, r)| (*h, r.clone())).collect()),
-            pending: log.hashes().filter(|h| !origins.contains(h)).copied().collect(),
+            deny: deny.clone(),
+            set: Arc::new(
+                log.ranges()
+                    .filter(|(h, r)| !deny.hash(h) && (!by_id || !deny.offer(file, log.line(r), h)) && origins.admits(m, h))
+                    .map(|(h, r)| (*h, r.clone()))
+                    .collect(),
+            ),
+            pending: log.hashes().filter(|h| !deny.hash(h) && !origins.contains(h)).copied().collect(),
             open: None,
             fps: Arc::new(Fingerprints { held: Mutex::default(), count: count.clone() }),
         }
     }
 
-    /// Decides line `h` of `log`: admitted, pending a record, or neither. True if it was added to `set`.
-    fn decide(&mut self, h: Hash, log: &Snapshot, origins: &Index, m: &Membership) -> bool {
+    /// Decides line `h` of `log`, the log `file`: admitted, pending a record, or neither (an erase took
+    /// it, or its origin is not admitted). True if it was added to `set`.
+    fn decide(&mut self, file: &str, h: Hash, log: &Snapshot, origins: &Index, m: &Membership) -> bool {
         let Some(r) = log.range(&h) else { return false };
+        if self.deny.hash(&h) || (self.deny.by_id(file) && self.deny.offer(file, log.line(r), &h)) {
+            return false;
+        }
         match origins.signer(&h) {
             Some((key, ms)) if m.admits(key, ms) => Arc::make_mut(&mut self.set).insert(h, r.clone()).is_none(),
             Some(_) => false,
@@ -299,7 +312,8 @@ impl Cache {
     /// # Errors
     /// The store's write fence refused, or the log cannot be written.
     pub fn settle(&self, path: &Path) -> Result<(), CacheError> {
-        if lines::log_name(path) == lines::ABSORBED {
+        // Neither the absorbs nor the erases are versions of a record (lines.rs `settle`).
+        if [lines::ABSORBED, lines::ERASED].contains(&lines::log_name(path)) {
             return Ok(());
         }
         // Under the store's write fence (borg fence.rs): the winners re-appended come from a snapshot
@@ -320,7 +334,8 @@ impl Cache {
         wrote.map(|_| ()).map_err(CacheError::from)
     }
 
-    /// Stamps every line of `logs` in the store `home` that has no origin record yet as `me`'s, at `now`:
+    /// Stamps every line of `logs` in the store `home` that has no origin record yet, and that no erase took
+    /// (lines.rs `Deny`), as `me`'s, at `now`:
     /// the records written per log in hash order, each line once (origin.rs `stamp`). A log is looked at
     /// only past where it was last stamped, while neither it nor the index was read whole since.
     ///
@@ -330,10 +345,15 @@ impl Cache {
         // The store's write fence (borg fence.rs) from the logs' read to the records' append: no record
         // is written for a line an erase removed meanwhile.
         let _fence = borg::fence::shared(home)?;
+        // No line an erase took is stamped: the erases as they are under the fence.
+        let deny = Deny::load(home);
         let index = self.origins(home);
         let (mut new, mut grown, mut fresh, mut done) = (Vec::new(), Vec::new(), BTreeSet::new(), Vec::new());
         for log in logs {
             let snap = self.log(log);
+            // This machine's own erase records never travel: unstamped, no quarantine moves them, so
+            // the guards they hold stay whatever becomes of this node's key.
+            let own_only = lines::log_name(log) == lines::ERASED;
             let before = new.len();
             let since = lock(&self.stamped).get(log).filter(|s| s.log == snap.generation() && s.index == index.generation()).map(|s| s.at);
             self.decided_stamped.add(since.is_some());
@@ -342,7 +362,8 @@ impl Cache {
                 None => snap.hashes().copied().collect(),
             };
             for h in candidates {
-                if !index.contains(&h) && fresh.insert(h) {
+                let travels = || !own_only || snap.get(&h).is_some_and(|l| borg::forget::travels(l, i64::MAX));
+                if !index.contains(&h) && !deny.hash(&h) && travels() && fresh.insert(h) {
                     new.push(Origin::new(me, &h, now));
                 }
             }
@@ -365,17 +386,22 @@ impl Cache {
     /// A snapshot older than the one decided last (a session read it before another's read extended a
     /// copy, which keeps the generation) is decided whole and leaves the memo as it is: the memo's ranges
     /// may lie past its end.
-    pub fn admitted(&self, path: &Path, log: &Snapshot, origins: &Index, m: &Membership) -> Arc<BTreeMap<Hash, Range<usize>>> {
-        self.admits(path, log, origins, m).0
+    pub fn admitted(&self, path: &Path, log: &Snapshot, origins: &Index, m: &Membership, deny: &Deny) -> Arc<BTreeMap<Hash, Range<usize>>> {
+        self.admits(path, log, origins, m, deny).0
     }
 
     /// `admitted`, with the memo of its ranges' fingerprints (`Fingerprints`); none for an older snapshot.
-    pub(crate) fn admits(&self, path: &Path, log: &Snapshot, origins: &Index, m: &Membership) -> (Arc<Ranges>, Option<Arc<Fingerprints>>) {
+    /// The memo holds while the erases are the same load (`Deny::same`): a new erase decides the log whole
+    /// once. A line is refused by its hash, and, while an erase is not applied here, a line of the lessons
+    /// or the constraints by its id too (lines.rs `Deny::offer`, a parse per line decided, only then); the
+    /// fingerprints' cost is the same either way.
+    pub(crate) fn admits(&self, path: &Path, log: &Snapshot, origins: &Index, m: &Membership, deny: &Deny) -> (Arc<Ranges>, Option<Arc<Fingerprints>>) {
+        let file = lines::log_name(path);
         let mut memo = lock(&self.admitted);
-        let same = |a: &Admitted| a.log == log.generation() && a.index == origins.generation() && a.members == *m;
+        let same = |a: &Admitted| a.log == log.generation() && a.index == origins.generation() && a.members == *m && a.deny.same(deny);
         if memo.get(path).is_some_and(|a| same(a) && a.at > log.parsed()) {
             self.decided_admitted.add(false);
-            return (Admitted::whole(log, origins, m, &self.fingerprinted).set, None);
+            return (Admitted::whole(file, log, origins, m, deny, &self.fingerprinted).set, None);
         }
         let held = memo.remove(path).filter(same);
         self.decided_admitted.add(held.is_some());
@@ -389,12 +415,12 @@ impl Cache {
                 }
                 let mut added = Vec::new();
                 for h in std::mem::take(&mut a.pending) {
-                    if a.decide(h, log, origins, m) {
+                    if a.decide(file, h, log, origins, m) {
                         added.push(h);
                     }
                 }
                 for h in log.lines_from(a.at).map(lines::hash) {
-                    if !a.set.contains_key(&h) && !a.pending.contains(&h) && a.decide(h, log, origins, m) {
+                    if !a.set.contains_key(&h) && !a.pending.contains(&h) && a.decide(file, h, log, origins, m) {
                         added.push(h);
                     }
                 }
@@ -409,7 +435,7 @@ impl Cache {
                 a.at = log.parsed();
                 a
             }
-            None => Admitted::whole(log, origins, m, &self.fingerprinted),
+            None => Admitted::whole(file, log, origins, m, deny, &self.fingerprinted),
         };
         a.open = log.open().filter(|h| a.set.contains_key(h) || a.pending.contains(h));
         let held = (a.set.clone(), Some(a.fps.clone()));
@@ -423,7 +449,10 @@ impl Cache {
     /// # Errors
     /// The store's write fence refused, or the records cannot be written (origin.rs `append`).
     pub fn record<'o>(&self, home: &Path, records: impl IntoIterator<Item = &'o Origin>) -> Result<Arc<Index>, CacheError> {
-        origin::append(home, records)?;
+        // No origin record is kept for a line an erase took: the erases as they are now, under the
+        // fence the caller holds around the lines' write.
+        let deny = Deny::load(home);
+        origin::append(home, records.into_iter().filter(|o| crate::from_hex::<32>(&o.h).ok().is_none_or(|h| !deny.hash(&h))))?;
         Ok(self.origins(home))
     }
 }
@@ -588,14 +617,138 @@ mod tests {
         assert_eq!((older.generation(), older.len(), newer.len()), (newer.generation(), 1, 3), "a copy extended");
         let origins = c.origins(&d);
         let whole = |s: &Snapshot| s.ranges().filter(|(h, _)| origins.admits(&m, h)).map(|(h, r)| (*h, r.clone())).collect::<BTreeMap<_, _>>();
-        assert_eq!(*c.admitted(&p, &newer, &origins, &m), whole(&newer));
+        assert_eq!(*c.admitted(&p, &newer, &origins, &m, &Deny::default()), whole(&newer));
         let before = c.decisions().admitted;
-        let set = c.admitted(&p, &older, &origins, &m);
+        let set = c.admitted(&p, &older, &origins, &m, &Deny::default());
         assert_eq!(*set, whole(&older), "what the older snapshot holds");
         assert!(set.values().all(|r| r.end <= older.text().len()), "every range inside it");
         assert_eq!(c.decisions().admitted, Ways { part: before.part, whole: before.whole + 1 }, "decided whole");
-        assert_eq!(*c.admitted(&p, &newer, &origins, &m), whole(&newer));
+        assert_eq!(*c.admitted(&p, &newer, &origins, &m, &Deny::default()), whole(&newer));
         assert_eq!(c.decisions().admitted, Ways { part: before.part + 1, whole: before.whole + 1 }, "the memo kept for the newer one");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A line an erase took (its hash in a record of `erased.jsonl`, lines.rs `Deny`) is not admitted, so
+    /// never offered, though the log still holds it (received, not applied yet): decided again once the
+    /// erases change. Nor is a line an erase took stamped as this node's, nor its origin recorded.
+    #[test]
+    fn an_erased_line_is_neither_admitted_nor_stamped_nor_recorded() {
+        let d = std::env::temp_dir().join(format!("borg-mesh-cache-erased-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let me = Identity::load_or_create(&d).unwrap();
+        let m = Membership::found("work", &me);
+        let p = d.join("lessons.jsonl");
+        let line = |i: usize| format!(r#"{{"id":"L{i}","q":"question {i}"}}"#);
+        add(
+            &p,
+            &format!(
+                "{}
+{}
+",
+                line(0),
+                line(1)
+            ),
+        );
+        origin::append(&d, &[Origin::new(&me, &lines::hash(&line(0)), 1), Origin::new(&me, &lines::hash(&line(1)), 1)]).unwrap();
+        let c = Cache::default();
+        let admitted = |deny: &Deny| c.admitted(&p, &c.log(&p), &c.origins(&d), &m, deny).keys().copied().collect::<Vec<_>>();
+        let mut both = vec![lines::hash(&line(0)), lines::hash(&line(1))];
+        both.sort();
+        assert_eq!(admitted(&Deny::load(&d)), both);
+        let erase = |hashes: &[String]| {
+            let r = serde_json::json!({"kind": "erase", "ms": 1, "by": "ann@x", "lessons": ["L1"], "episodes": [], "hashes": hashes, "mesh": true});
+            add(
+                &d.join(lines::ERASED),
+                &format!(
+                    "{r}
+"
+                ),
+            );
+        };
+        erase(&[crate::to_hex(&lines::hash(&line(1)))]);
+        let deny = Deny::load(&d);
+        assert_eq!(admitted(&deny), [lines::hash(&line(0))], "the erased line, held still, is not offered");
+        assert!(deny.same(&Deny::load(&d)), "the same load while nothing changed");
+        // A line appended after the memo, decided alone (`Admitted::decide`), that an erase took already.
+        let late = line(4);
+        add(&p, &format!("{late}\n"));
+        origin::append(&d, &[Origin::new(&me, &lines::hash(&late), 1)]).unwrap();
+        erase(&[crate::to_hex(&lines::hash(&late))]);
+        let deny = Deny::load(&d);
+        assert_eq!(admitted(&deny), [lines::hash(&line(0))], "decided whole under the new erases");
+        let later = line(5);
+        let before = c.decisions().admitted;
+        add(&p, &format!("{later}\n"));
+        origin::append(&d, &[Origin::new(&me, &lines::hash(&later), 1)]).unwrap();
+        add(&p, &format!("{late}\n"));
+        let mut want = vec![lines::hash(&line(0)), lines::hash(&later)];
+        want.sort();
+        assert_eq!(admitted(&deny), want, "the erased line appended again is not admitted");
+        assert_eq!(c.decisions().admitted.part, before.part + 1, "decided in part");
+        // Stamp: a line no record names yet that an erase took (a peer's erase stored before its apply)
+        // is not stamped; another new line is.
+        add(
+            &p,
+            &format!(
+                "{}
+{}
+",
+                line(2),
+                line(3)
+            ),
+        );
+        erase(&[crate::to_hex(&lines::hash(&line(3)))]);
+        c.stamp(&d, &me, std::slice::from_ref(&p), 5).unwrap();
+        let index = c.origins(&d);
+        assert!(index.contains(&lines::hash(&line(2))) && !index.contains(&lines::hash(&line(3))), "never stamped");
+        // The erase records: the team's is stamped; this machine's own never is.
+        let erased = d.join(lines::ERASED);
+        let own = serde_json::json!({"kind": "erase", "ms": 1, "by": "ann@x", "lessons": ["L9"], "episodes": [], "hashes": []}).to_string();
+        add(&erased, &format!("{own}\n"));
+        c.stamp(&d, &me, std::slice::from_ref(&erased), 6).unwrap();
+        let index = c.origins(&d);
+        let text = std::fs::read_to_string(&erased).unwrap();
+        let team = text.lines().find(|l| l.contains("\"mesh\"")).unwrap();
+        assert!(index.contains(&lines::hash(team)) && !index.contains(&lines::hash(&own)), "the team's record signed, this machine's never");
+        // Record: an origin a peer handed over for an erased line is not kept.
+        let index = c.record(&d, &[Origin::new(&me, &lines::hash(&line(3)), 5)]).unwrap();
+        assert!(!index.contains(&lines::hash(&line(3))), "no origin record for an erased hash");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A peer's erase stored and not applied here yet names a lesson; a version of it this node holds,
+    /// whose hash the record does not name, is not offered either (by id, lines.rs `Deny::offer`), from
+    /// the cache or decided whole (sync.rs `offered`). Once this machine's own record says it applied the
+    /// erase, lines are decided by their hash alone again.
+    #[test]
+    fn a_version_no_hash_names_of_a_lesson_an_unapplied_erase_names_is_not_offered() {
+        let d = std::env::temp_dir().join(format!("borg-mesh-cache-by-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let me = Identity::load_or_create(&d).unwrap();
+        let m = Membership::found("work", &me);
+        let p = d.join("lessons.jsonl");
+        let (keep, v2) = (r#"{"id":"L0","q":"keep"}"#, r#"{"id":"L1","q":"a version the eraser never held"}"#);
+        add(&p, &format!("{keep}\n{v2}\n"));
+        origin::append(&d, &[Origin::new(&me, &lines::hash(keep), 1), Origin::new(&me, &lines::hash(v2), 1)]).unwrap();
+        let record = |mesh: bool| {
+            let r = serde_json::json!({"kind": "erase", "ms": 1, "by": "ann@x", "lessons": ["L1"], "episodes": [], "hashes": ["00".repeat(32)], "mesh": mesh});
+            add(&d.join(lines::ERASED), &format!("{r}\n"));
+        };
+        record(true);
+        let c = Cache::default();
+        let deny = Deny::load(&d);
+        assert!(deny.by_id("lessons.jsonl") && !deny.by_id(borg::msg::FILE));
+        let cached: Vec<Hash> = c.admitted(&p, &c.log(&p), &c.origins(&d), &m, &deny).keys().copied().collect();
+        assert_eq!(cached, [lines::hash(keep)], "not offered from the cache");
+        let whole = crate::sync::offered(&p, Arc::new(Snapshot::read(&p)), &c.origins(&d), &m, &deny, 5, false);
+        assert_eq!(whole.set().keys().copied().collect::<Vec<_>>(), [lines::hash(keep)], "nor decided whole");
+        // This machine's own record: applied here (the log would no longer hold the version).
+        record(false);
+        let deny = Deny::load(&d);
+        assert!(!deny.by_id("lessons.jsonl"), "by hash alone again");
+        let mut both = vec![lines::hash(keep), lines::hash(v2)];
+        both.sort();
+        assert_eq!(c.admitted(&p, &c.log(&p), &c.origins(&d), &m, &deny).keys().copied().collect::<Vec<_>>(), both);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -666,7 +819,7 @@ mod tests {
         for (what, change, hashed) in steps {
             change();
             let (log, origins) = (c.log(&p), c.origins(&d));
-            let (set, fps) = c.admits(&p, &log, &origins, &m);
+            let (set, fps) = c.admits(&p, &log, &origins, &m, &Deny::default());
             let fps = fps.expect("a memo for the current snapshot");
             let peer = peer_of(&set);
             let before = c.decisions().fingerprints;
@@ -683,10 +836,10 @@ mod tests {
         }
         // A session still reconciling the old set when a line is added: the change went to a copy of the
         // memo, so what that session hashes of the old set never reaches the new set's memo.
-        let held = c.admits(&p, &c.log(&p), &c.origins(&d), &m);
+        let held = c.admits(&p, &c.log(&p), &c.origins(&d), &m, &Deny::default());
         let (old_set, old_fps) = (held.0, held.1.expect("a memo"));
         write(700..701);
-        let (set, fps) = c.admits(&p, &c.log(&p), &c.origins(&d), &m);
+        let (set, fps) = c.admits(&p, &c.log(&p), &c.origins(&d), &m, &Deny::default());
         let fps = fps.expect("a memo for the current snapshot");
         assert!(!Arc::ptr_eq(&old_fps, &fps), "a held memo is copied on change");
         let old_peer = peer_of(&old_set);

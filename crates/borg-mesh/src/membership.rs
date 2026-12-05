@@ -32,7 +32,9 @@
 //! revocation. Data originating from it (sync.rs: every synced line carries a signed origin) is
 //! admitted only if stamped before that time. A revoked node could backdate its stamps; it can no
 //! longer connect to any node that holds the new version, so backdated data can only arrive through
-//! a member that has not learned of the revocation yet, which the history makes short-lived.
+//! a member that has not learned of the revocation yet, which the history makes short-lived. Such a
+//! backdated erase record (lines.rs `ERASED`, `may_sign`) is the one that does lasting harm: every
+//! member applies it, and nothing undoes an erase (`may_erase`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -377,6 +379,23 @@ impl Membership {
     pub fn admits(&self, key: &str, ms: i64) -> bool {
         let cut = self.also.iter().filter(|a| a.key == key).map(|a| a.at_ms).min();
         (self.listed(key).is_some() && cut.is_none_or(|at| ms < at)) || self.revoked.iter().any(|r| r.key == key && ms < r.at_ms)
+    }
+
+    /// Whether `key` may sign an erase stamped at `ms` (lines.rs `may_sign`): admitted then (`admits`),
+    /// and not of the role `observe` that may not. A listed key's role is the current one: an erase a
+    /// member signed before it was made `observe` is neither offered nor stored from then on (a node
+    /// that stored it keeps it), and travels again once that member is made a writer or revoked. A
+    /// revoked key's role is not kept: what it stamped before its revocation counts as a member's that
+    /// could erase, so that held-back erase travels again, and an observer's own erase, which no node
+    /// stored (it writes no team's record, borg forget.rs `Plan::carries`, and one it made up was
+    /// refused while it was listed), is none a node holds to offer. `ms` is the signer's own claim:
+    /// a revoked machine can sign an erase after its revocation and stamp it before. A member still on
+    /// the old member list stores it from that machine, and every member that has the new list then
+    /// takes it from that member, as admitted; the erase is permanent there. Only a prompt revocation
+    /// that reaches every member first bounds this (docs/team-sync.md, Revocation).
+    #[must_use]
+    pub fn may_erase(&self, key: &str, ms: i64) -> bool {
+        self.admits(key, ms) && self.listed(key).is_none_or(|r| r != crate::lines::OBSERVE)
     }
 
     /// Every version held so far, the current one included (as signed: `also` dropped).

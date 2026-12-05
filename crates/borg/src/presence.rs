@@ -28,7 +28,7 @@ pub const PRUNE_MS: i64 = crate::clock::DAY_MS;
 /// At most this many recently touched files per record. Display: what a drone's row names.
 pub const FILES: usize = 3;
 /// The prompt's first line, at most this many characters. Display: one row of `borg top`.
-const PROMPT_CHARS: usize = 100;
+pub(crate) const PROMPT_CHARS: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Presence {
@@ -430,7 +430,9 @@ pub fn retain_reads(home: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result
 /// protocol (`mismatches`, recorded by `borg mesh serve` or `sync`), in the stores of `routes`
 /// (install.rs `collectives`): a handshake that fails otherwise says nothing. Then each member it syncs
 /// with on an older protocol, with what that member misses, or on a newer borg (protocol.rs `check`,
-/// from `versions`).
+/// from `versions`). Then each erase the mesh carries that members on an older protocol have not carried
+/// (update.rs `erase_lines`), a warning: they keep its lines. Then an erase by text stopped midway in the
+/// store (forget.rs `stopped_line`), a warning: only that command run again finishes it.
 pub fn mesh_checks(routes: &[crate::collective::Route]) -> Vec<(crate::harness::Level, String)> {
     use crate::collective::Route;
     routes
@@ -448,7 +450,10 @@ pub fn mesh_checks(routes: &[crate::collective::Route]) -> Vec<(crate::harness::
                 .map(|(level, line)| (level, format!("mesh {name}: {line}")))
                 .collect();
             let lines = mismatched.into_iter().map(move |(k, m)| (crate::harness::Level::Warn, format!("mesh {name}: {}", m.line(&k))));
-            lines.chain(versions)
+            let erases =
+                crate::update::erase_lines(home, crate::learn::now_ms()).into_iter().map(move |l| (crate::harness::Level::Warn, format!("mesh {name}: {l}")));
+            let stopped = crate::forget::stopped_line(home, name).map(|l| (crate::harness::Level::Warn, format!("collective {name}: {l}")));
+            lines.chain(versions).chain(erases).chain(stopped)
         })
         .collect()
 }

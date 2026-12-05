@@ -23,6 +23,7 @@ use borg::follow::{self, Follow, Held, Mark};
 use borg::jsonl::Scalar;
 
 use crate::cache::{Cache, CacheError};
+use crate::membership::Membership;
 
 /// The logs a mesh syncs, relative to the collective's store.
 ///
@@ -51,12 +52,30 @@ use crate::cache::{Cache, CacheError};
 ///
 /// And the absorbs and releases (`ABSORBED`, borg `memory absorb` and `release`): plain lines saying a
 /// lesson is now held outside Borg, or is no longer. Each must be one borg could have written and
-/// folds (`travels`), because a line a peer gives never passes the write path. Last in the list: a
-/// 0.4.0 to 0.6.x peer (`borg/mesh/13`, `/14`) never reconciles this one.
+/// folds (`travels`), because a line a peer gives never passes the write path. A 0.4.0 to 0.6.x peer
+/// (`borg/mesh/13`, `/14`) never reconciles this one.
+///
+/// And the erases (`ERASED`, borg `memory forget --apply`, forget.rs): the team's record of each erase,
+/// the lessons it took and the hashes of the synced lines it removed, and its engineer (an email address,
+/// bounded), never other text. Each must be a team's
+/// record borg could have written (`travels`), signed by a member that may erase (`may_sign`: admitted at
+/// the line's stamp time, of any role now but `observe`; an `observe` member writes none, borg forget.rs
+/// `Plan::carries`). This machine's own records in that file (forget.rs: without the `mesh` mark;
+/// the episodes' keys, a personal lesson's id, the outcome log's length) never travel, nor are stamped. A received one is applied here
+/// after the session (sync.rs `erases`), and every node refuses what the erases took (`Deny`). Last in
+/// the list: a peer on `borg/mesh/15` or older never reconciles this one.
 ///
 /// The removed playbooks' log is not listed: a session still steps through it after the outcomes
 /// and keeps nothing (sync.rs `PLAYBOOKS`).
-pub const SYNCED: [&str; 6] = ["lessons.jsonl", "stats.jsonl", borg::outcome::TEAM_FILE, borg::veto::FILE, borg::msg::FILE, ABSORBED];
+pub const SYNCED: [&str; 7] = ["lessons.jsonl", "stats.jsonl", borg::outcome::TEAM_FILE, borg::veto::FILE, borg::msg::FILE, ABSORBED, ERASED];
+
+/// The erase records (`SYNCED`, borg forget.rs `FILE`): the team's, which travel (forget.rs `travels`),
+/// and this machine's own, which never do.
+pub const ERASED: &str = borg::forget::FILE;
+
+/// Protocol: the role a member that may not erase holds (invite.rs `ROLES`): it only reads the
+/// collective.
+pub(crate) const OBSERVE: &str = "observe";
 
 /// The absorbs and releases of the collective's lessons (`SYNCED`, borg absorb.rs `FILE`): one line per
 /// id and command, `{"id", "kind": "absorb" | "release", "ms", "by", "note"?, "version"?}`. The mesh
@@ -78,9 +97,12 @@ pub fn logs(home: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Whether `line` of the log `file` may be offered or stored under an origin of `key`, at `now`. Any
-/// line but an absorb's or a message's. An absorb or a release must be a line borg `memory absorb` and
-/// `release` could have written at `now` (borg absorb.rs `written`: the record borg folds, its note at
-/// most `NOTE_CHARS`, no other field, stamped no further ahead than `SKEW_MS`), whoever stamped it. A
+/// line but an absorb's, an erase's or a message's. An absorb or a release must be a line borg `memory
+/// absorb` and `release` could have written at `now` (borg absorb.rs `written`: the record borg folds,
+/// its note at most `NOTE_CHARS`, no other field, stamped no further ahead than `SKEW_MS`), whoever
+/// stamped it. An erase must be a team's record borg `memory forget --apply` could have written at `now`
+/// (borg forget.rs `travels`: the record's fields alone, ids and hashes, no text, no episode, not a
+/// machine's own, stamped no further ahead than `SKEW_MS`); who may sign it is `may_sign`'s. A
 /// message or a seen line must be one
 /// borg msg.rs could have written (`Line::parse`), name `key` as its node (the member key its sender or
 /// reader wrote, as `borg top` names a remote node), and be fresh (msg.rs `fresh_at`: neither past
@@ -93,10 +115,87 @@ pub fn travels(file: &str, line: &str, key: &str, now: i64) -> bool {
     if file == ABSORBED {
         return borg::absorb::written(line, now).is_some();
     }
+    if file == ERASED {
+        return borg::forget::travels(line, now);
+    }
     if file != borg::msg::FILE {
         return true;
     }
     borg::msg::LineRef::parse(line).is_some_and(|l| message_travels(&l, key, now))
+}
+
+/// Whether `key` may sign a line of the log `file` stamped at `ms` that travels under the membership `m`
+/// (`travels` says what the line may be): an erase only a member that may write may sign, any role but
+/// `observe` (the engineer's decision: any member may erase), decided at the line's stamp time as
+/// `Membership::admits` decides: a revoked key's erase stamped before its revocation still travels, so
+/// a member revoked after erasing does not stop the erase reaching the members it had not reached (the
+/// membership keeps no role of a revoked key: it was a member then). The stamp is the signer's own
+/// claim, not proof of when it signed: a revoked machine that reaches a member still on the old member
+/// list can get an erase it signed after its revocation, stamped earlier, to every member, and an
+/// erase is permanent (`Membership::may_erase`). The role is the current one: an
+/// erase a member signed before it was made `observe` travels no further while it is `observe` (a node
+/// that holds it keeps it), and again once it is made a writer or revoked. Any other line, any admitted key
+/// (`Membership::admits`, checked beside this).
+#[must_use]
+pub fn may_sign(file: &str, key: &str, ms: i64, m: &Membership) -> bool {
+    file != ERASED || m.may_erase(key, ms)
+}
+
+/// What a node refuses of the synced logs because an erase took it, here or on a peer (borg forget.rs
+/// `Erased`: this store's erase records, kept per process and read again only when `erased.jsonl` or
+/// `erasing.json` changed, so a session loads it once and an erase applied meanwhile is in the next
+/// load). Consulted by what a node offers (sync.rs `offered`, cache.rs `Cache::admits`: by hash, and by
+/// id while an erase is not applied here, `offer`; the reasoning it replicates or answers an ask with:
+/// by hash and by the episodes an excerpt names, `line`), what it stores of a peer's lines (sync.rs
+/// `Store::store_lines`: by hash and by id, `line`), and what it stamps and records (cache.rs `stamp`,
+/// `record`: by hash). O(1) per hash.
+#[derive(Debug, Clone, Default)]
+pub struct Deny(std::sync::Arc<borg::forget::Erased>);
+
+impl Deny {
+    /// The erases of the store `home` as they are now: two stats, and a read of the erase records only
+    /// when they changed since the last load in this process.
+    #[must_use]
+    pub fn load(home: &Path) -> Deny {
+        Deny(borg::forget::Erased::current(home))
+    }
+
+    /// Whether an erase removed the line of hash `h`.
+    #[must_use]
+    pub fn hash(&self, h: &Hash) -> bool {
+        self.0.hashes.contains(h)
+    }
+
+    /// Whether the line `line` of the log `file`, of hash `h`, is refused: an erase removed it, it is
+    /// any version of an erased lesson, or it is a reasoning excerpt naming an erased episode (forget.rs
+    /// `Erased::refuses`).
+    #[must_use]
+    pub fn line(&self, file: &str, line: &str, h: &Hash) -> bool {
+        self.0.refuses(file, line, h)
+    }
+
+    /// Whether the line `line` of the log `file`, of hash `h`, is refused on offer: an erase removed it,
+    /// or it is a version of a lesson or constraint an erase names that is not applied here yet (forget.rs
+    /// `Erased::refuses_offered`). Once applied, those lines are gone from the logs. Call it only where
+    /// `by_id(file)`; elsewhere `hash` decides alone.
+    #[must_use]
+    pub fn offer(&self, file: &str, line: &str, h: &Hash) -> bool {
+        self.0.refuses_offered(file, line, h)
+    }
+
+    /// Whether `offer` reads a line of `file` for its ids (forget.rs `Erased::by_id_on_offer`): an erase is
+    /// not applied here yet and `file` is the lessons' or the constraints' log. Usually false: then a line is
+    /// decided by its hash alone, and no line is parsed.
+    #[must_use]
+    pub fn by_id(&self, file: &str) -> bool {
+        self.0.by_id_on_offer(file)
+    }
+
+    /// Whether a decision by `hash` or `offer` made under one holds under the other: both are the one
+    /// load, or neither refuses anything.
+    pub(crate) fn same(&self, other: &Deny) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || (self.0.refuses_none() && other.0.refuses_none())
+    }
 }
 
 /// `travels` for a line of the message log already parsed.
@@ -801,6 +900,56 @@ mod tests {
         assert!(!travels(ABSORBED, "not json", &key, 1));
         assert!(!travels(ABSORBED, r#"{"id":"A","id":"B","kind":"absorb","ms":1,"by":"a@x"}"#, &key, 10), "a duplicate key");
         assert!(logs(Path::new("s")).contains(&Path::new("s").join(ABSORBED)), "stamped, signed and quarantined like every synced log");
+    }
+
+    /// An erase record travels only as a team's record borg writes (borg forget.rs `travels`: no text, no
+    /// episode, not a machine's own, not stamped past the skew), stamped, signed and quarantined like
+    /// every synced log, after the absorbs.
+    #[test]
+    fn an_erase_travels_only_as_the_teams_record() {
+        let key = "ab".repeat(32);
+        let team = serde_json::json!({"kind": "erase", "ms": 5, "by": "ann@x", "lessons": ["L1"], "episodes": [], "hashes": ["00".repeat(32)], "mesh": true});
+        assert!(travels(ERASED, &team.to_string(), &key, 10));
+        let with = |k: &str, v: Value| {
+            let mut a = team.clone();
+            a[k] = v;
+            a.to_string()
+        };
+        for (what, bad) in [
+            ("this machine's own record", with("mesh", Value::from(false))),
+            ("an episode", with("episodes", serde_json::json!([{"id": "e1", "session": "s1", "ms": 1, "words": 2}]))),
+            ("the outcome log's length", with("at", Value::from(3))),
+            ("text where an id goes", with("lessons", serde_json::json!(["the vault code is 7319"]))),
+            ("an unknown field", with("text", Value::from("secret"))),
+            ("stamped past the clock skew", with("ms", Value::from(10 + borg::msg::SKEW_MS + 1))),
+        ] {
+            assert!(!travels(ERASED, &bad, &key, 10), "{what} is refused");
+        }
+        assert_eq!(SYNCED.last(), Some(&ERASED), "the last synced log");
+        assert!(logs(Path::new("s")).contains(&Path::new("s").join(ERASED)), "stamped, signed and quarantined like every synced log");
+    }
+
+    /// Any admitted member may erase but an `observe` one; any member may sign the other logs' lines.
+    #[test]
+    fn an_observer_may_not_sign_an_erase() {
+        let d = tmp("may-sign");
+        let (admin, other) = (d.join("a"), d.join("o"));
+        let admin = crate::identity::Identity::load_or_create(&admin).unwrap();
+        let mut m = Membership::found("work", &admin);
+        let watcher = crate::identity::Identity::load_or_create(&other).unwrap().public();
+        let steer = "cd".repeat(32);
+        m.invite(&admin, &watcher, "observe").unwrap();
+        m.invite(&admin, &steer, "steer").unwrap();
+        assert!(may_sign(ERASED, &admin.public(), 1, &m) && may_sign(ERASED, &steer, 1, &m));
+        assert!(!may_sign(ERASED, &watcher, 1, &m), "an observer's erase is refused");
+        assert!(!may_sign(ERASED, &"ef".repeat(32), 1, &m), "nor one of no member");
+        assert!(may_sign("lessons.jsonl", &watcher, 1, &m), "the other logs as before");
+        // Revoked at 10: what it stamped before still travels, as `admits` decides; nothing after.
+        m.revoke(&admin, &steer, 10).unwrap();
+        assert!(may_sign(ERASED, &steer, 9, &m), "an erase signed before the revocation");
+        assert!(!may_sign(ERASED, &steer, 10, &m), "none from the revocation on");
+
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// The belief snapshot (borg facts.rs) is this node's cache of its own fold: never synced.

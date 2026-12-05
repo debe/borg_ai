@@ -267,7 +267,7 @@ lessons to a drone: early delivery, standing lessons, the queue of hand-overs, t
 the vector shortlist, `borg why`, and `borg debug recall`, `prefilter` and `vectors --query`. A lesson
 the absorbed one replaced does not come back in its place. An absorbed lesson that a live lesson
 supersedes stays hidden behind it, so the live lesson ranks as it did before. In a team collective the line syncs to the members
-(`borg/mesh/15`); in a private one it stays on the machine.
+(`borg/mesh/15` and later); in a private one it stays on the machine.
 
 **What it does not do.** The note is an opaque label: Borg redacts, stores, syncs and shows it, and
 never reads, resolves or matches it. A note longer than 1,000 characters is refused: name where the
@@ -289,12 +289,14 @@ lessons with their note and recurrence, and `/api/memory` serves the export.
 
 `borg memory forget` erases lessons and episodes from borg's store on this machine for good: the text
 goes from the store's lessons, episodes, logs and Borg's own backups, and borg keeps no copy of it.
-Messages to or from an erased episode's session stay until they expire. What can bring it back, and
-what it cannot reach, is [below](#what-it-cannot-reach).
+Messages to or from an erased episode's session stay until they expire, unless an erase by text finds
+its phrase in them ([By text](#by-text)). What can bring it back, and what it cannot reach, is
+[below](#what-it-cannot-reach).
 
 ```sh
 borg memory forget L42            # a dry run: what would go, and what Borg cannot reach
 borg memory forget L42 --apply    # erase it
+borg memory forget --text -       # everything holding a phrase, read from stdin
 ```
 
 **What is erased.** A lesson id erases the lesson, every version, team and personal, and the episodes
@@ -325,10 +327,12 @@ behind; a file with nothing to erase is not written at all.
 **What waits during an erase.** `--apply` holds the store's write fence (`<store>/.write.lock`, and the
 same file in `BORG_STATE` when that lies outside the store) for its whole rewrite. Every borg writer of
 a file the erase changes takes the fence around its write, so nothing borg writes meanwhile is lost or
-brings erased text back. Files no erase or quarantine needs fenced (messages, which the mesh's
-quarantine excludes by their own lock, the hand-off log) and removals take no fence, so an erase never
-holds them up. The mesh's synced logs that the erase leaves alone (the statistics rollups, the team
-outcomes, the absorbs) take it for the quarantine, so their writers wait for an erase too:
+brings erased text back. The messages take no fence: an erase, like the mesh's quarantine, rewrites
+`messages.jsonl` under the log's own lock, so a writer of messages (a hook's acknowledgement too) waits
+only for that one file's rewrite. The hand-off log and removals take no fence, so an erase never holds
+them up. The mesh's synced logs that the quarantine rewrites (the statistics rollups) and those an
+erase by hash or text rewrites (the team outcomes, the absorbs) take it, so their writers wait for an
+erase too:
 
 - A hook waits at most 1 s for all its writes together (a third of what the stop keeps for its
   records), then skips each write it could not make, as it does when any write fails, and answers the
@@ -376,26 +380,213 @@ episodes and no erased lesson among the similar ones it shows with an episode, a
 reads the session's state files again, as the erase left them. Writers of a borg version before the fence take none.
 
 **Never learned again.** `<store>/erased.jsonl` records each erase: the ids, the episodes' session,
-time and a hash of their words, and the hashes of the synced log lines removed. It holds no text.
+time and a hash of their words, and the hashes of the synced log lines removed. It holds no text. When
+the erase took a team lesson or constraint, or removed a line of a synced log, a second record beside it
+is the team's, which the mesh carries ([Across the mesh](#across-the-mesh)).
 Learning, the transcript sweep, `borg assimilate`, the regret links of git history, the review
 findings and delivery consult it: an erased episode read again from a transcript, a fix link or a
 workflow's log is not captured, and an erased lesson that arrives again is never delivered.
-An erase that stops midway leaves `erasing.json`; it guards the same way, and a run again finishes it.
+An erase that stops midway leaves `erasing.json`; it guards the same way, and a run again finishes it
+(an erase by text: only the same command again, [By text](#by-text)).
 
 **Replay.** The erase rewrites the outcome log, so the checks logged before it name bytes that are
 gone. `borg debug select` counts them as before an erase, like imported records, and does not fail
 them.
 
+### By text
+
+```sh
+borg memory forget --text -           # type the phrase, then Ctrl-D: a dry run
+borg memory forget --text - --apply   # erase it
+```
+
+`--text` searches for a phrase in every file an erase rewrites, and in the team outcomes, the messages
+and the absorbs, one pass per file. The match ignores case (Unicode case folding: `Vault` matches
+`vault`, `ÄRGER` matches `ärger`) and finds the phrase as written and as a JSON line stores it, with
+quotes and line ends escaped. Whitespace inside the phrase matches any whitespace: a line end, a tab or
+a run of spaces between two words matches any run of them, so a phrase spanning lines is found in a
+message or a statistics event, which keep a text on one line with single spaces, and in a session's
+task, which keeps the prompt's line ends (each line holding part of it goes). The phrase is searched
+in the text a line holds: a lesson's question, situations and consequence, an episode's correction,
+task and agent text, a message, a reason, a note, every text field. Borg's bookkeeping inside a line
+is not searched: ids and the ids a line lists (an outcome's too), an engineer's email address, a
+drone's label, a node, a collective, a repo's name, a session, a directory or path, hashes, check ids,
+commits, dates, and the kinds and other words borg picks from a fixed set (an outcome's route and its
+reason), nor any field name or number. So a customer's name that is also part of a repo's name, or a
+colleague's name in their email address, takes only the lines whose text holds it (the lesson stays,
+its repo's name with it), and a number is not found inside a timestamp, an id or a hash; such a name or
+number stays where it is bookkeeping. Text a tool call, a model or a reviewer wrote is searched: an
+episode's refused tool call (its input) and a statistics event's reason (a review finding's category).
+A line of plain text (most of a session's state) is searched whole, the paths, commands and repo names
+the session touched included, so such a line goes from the session's state too. A session's state files
+of bookkeeping alone are not searched: its working marks, test runs and start, the paths it wrote, the
+stores `borg correct` recorded into, and its detached checks' count and result. A lesson, episode or constraint whose own line holds the phrase in its text is erased
+whole, as if you had named its id, with everything that takes along (a lesson's episodes, an episode's
+lessons). Every other line holding it goes; where borg keeps a line for its ids and counts, the line
+loses only the text that holds it: an outcome's reasons and whys, a statistics event's text, a
+session's presence prompt, an absorb's note (the lesson stays absorbed). Such a line that still holds
+the phrase in another text field goes whole. Borg cuts a presence prompt at 100 characters and a statistics
+event's text (a message sent, say) at 160, and marks the cut with `…`; when the cut runs through the
+phrase, only its start is left, and such a text loses it too: every one that ends in `…` right after a
+start of the phrase of at least 4 characters (all of a shorter phrase) that begins a word (at the
+text's start, or after a space or punctuation), also when that start began other words. A presence
+prompt shows only a prompt's first line, so when a line end falls inside the phrase (a phrase spanning
+lines, or one typed across a line end), a presence prompt ending in its first words, as many as hold 4
+characters or more, at a word's start, loses its text too, also when those words ended a prompt about
+something else. A shorter start, or one that ends another word ("data" for "ta secret"), counts
+nowhere: that text keeps it. The search counts these cut texts
+apart, so an erase that finds the phrase nowhere else still clears them. Other texts borg cuts keep the part of the phrase on their side of the cut,
+which the search does not find, and the dry run lists them: cut without a mark, a session's task (the
+first 3,000 characters of its prompt, kept in its state and copied into its episodes and the reasoning
+excerpts of its commits), an episode's correction and a veto's reason (the first 1,500), a review
+finding's details (the first 800), the agent's proposal kept with an episode (its last 2,000: the
+end of the phrase stays), and a review finding's episode, which keeps the builder's prompt (its first
+1,600 characters) and its account of the work (its last 1,600); and a message longer than 16,384
+characters, cut with a `…`. The dry run groups the lines by file, with the ids of the
+lessons, episodes and constraints they belong to, and says what was not searched: borg's bookkeeping,
+the files of ids and counts alone, a session's state files of bookkeeping and those that hold names, email addresses and repo, clone and
+collective names (for example the statistics rollups in `stats.jsonl`, which name each engineer,
+`stats/ignores.jsonl`, `names.json`, `handoff/clones.json`, `experts.jsonl`, `assimilated.jsonl`,
+`placed.jsonl`, `queen/sessions.jsonl`, `messages/dropped.jsonl`, the mesh's member files, the engineer
+of every other erase record in `erased.jsonl`, and every other file of ids, counts, names and email
+addresses); the members' drones' presence
+(`mesh/presence.jsonl`: the first line of each one's latest prompt, which its member signs and sends
+again at every sync, kept a day), the hand-off log, a codex waiter's wake log, and everything outside
+borg. In a team collective it also names the members' copies of this machine's presence, kept a day,
+and the offers of hand-offs the members took or declined (the note and the head of the brief), which
+their hand-off log keeps.
+
+It also says what can bring the phrase back after `--apply`: a session still running, or not swept yet,
+whose transcript holds it. Borg reads that transcript again at the session's next turn end or when it
+ends, and a correction there holding the phrase that was not in the store when the erase ran comes in
+as a new episode, with its statistics event and any lesson learned from it. A model call that runs
+during the erase (a session's judge, a check) may write the phrase into a reason. Borg keeps no copy of
+the phrase, so nothing guards against it: end those sessions, let them be swept, then run the same
+`--text - --apply` again. In a team collective, a member's synced lines holding the phrase that have
+not reached this machine yet bring it back at that member's next sync: its new team lessons, a new
+version of a lesson the erase did not take, a constraint, a message, a team outcome or an absorb (a
+member on `borg/mesh/15` too), and a member's reasoning excerpt holding it, which your machine stores
+as one of the excerpt's two replicas or when `borg notes fetch` receives it. The erase names no hash or
+id of them, so nothing refuses them. Run the
+same command on each member first, or once each has synced here, then here again.
+
+The phrase is written nowhere: not in `erased.jsonl`, not in `erasing.json`, not in an error. When it
+is part of your git email, the records of this erase leave you out, and so do those of an erase that
+finishes it after it stopped midway; the records of every other erase, earlier or later, keep each
+engineer's email. Given on
+stdin (`--text -`) it also stays out of the shell's history and the process list; `--text "<phrase>"`
+works, but the shell keeps it. The dry run shows it back only when its output is a terminal, `--apply`
+never; when its output holds the phrase anyway (an id, a collective's or repo's name, a path), its
+phrase line says so. Run it in your own terminal rather than through an agent: the agent's command line lands in its
+session's transcript, and borg's notes of the session's turn may hold it again after the erase. The ids
+the record names stay, and the output names them: when the phrase is part of an id the dry run says so
+(and that the team's record carries a team id to the members), and its phrase line says the phrase is
+shown there, also when the output is not a terminal and with `--apply`. The erase writes one
+record, as an erase by id does. One that stopped midway finishes only when you run the same command
+again with the same phrase: borg keeps no copy of the phrase to finish it with, and cannot tell a
+different one. Until then it stays open, and what it had found stays guarded: `borg status` and `borg
+doctor` say so, the error says so, and an erase by id or a peer's erase applied meanwhile erases what it
+had found and leaves it open. A phrase found nowhere changes nothing and exits 1.
+
+In a team collective, each synced line the phrase took (a message, a team outcome, an absorb's old
+line, a reasoning excerpt) travels as its hash in the team's record, which names no lesson when the
+erase took none, and each member on `borg/mesh/16` removes the same line
+([Across the mesh](#across-the-mesh)). A veto you sent to a drone on another machine (`borg no
+--session`) made an episode of your words there, and its statistics event; the member that removes the
+veto's message erases that episode too, alone: a lesson learned from it is a team lesson, which your
+machine holds as well, so this erase takes it everywhere when its line holds the phrase, and leaves it
+everywhere otherwise. Once the message was dropped
+(7 days after it was sent) its hash is not here to carry: the dry run says the episode stays there, and
+an erase by text run on that machine takes it. The phrase itself never travels, so a member searches
+nothing for it: it keeps its own copies, the episodes, candidates, session state, outcome reasons,
+statistics and presence of its own sessions that hold the phrase (its engineer typed it, or answered a
+message holding it), and the reasoning it has not replicated. The dry run says so; run the same
+`borg memory forget --text - --apply` on each member. Redacting only the phrase and
+keeping a corrected lesson is not built.
+
+### Across the mesh
+
+In a team collective an erase reaches every member (`borg/mesh/16`). `--apply` writes up to two
+records in `erased.jsonl`, both without text:
+
+- **This machine's own**: everything above (the episodes' keys, the lessons' ids, personal ones too,
+  the outcome log's length). It never leaves the machine.
+- **The team's**: the time, who erased, the ids of the team's lessons and constraints it took, and the
+  hashes of the synced lines it removed. No episode, nothing else. A lesson is named only when a line
+  of it is in the team's `lessons.jsonl` on this machine, so a personal lesson that was never on the
+  team (only in `personal.jsonl`) and a lesson no line of which is left here stay out; an id longer than
+  128 characters, or with other characters than letters, digits and `-_#.`, stays out too. A personal
+  lesson withdrawn from the team (`borg reach` to personal, or learned into a team lesson that was yours
+  alone) keeps a tombstone in the synced `lessons.jsonl`, with its earlier team versions on the members:
+  it is named, and the members erase the team versions they still hold. An erase of personal lessons
+  never on the team names none of them; it writes a team's record only when it removed lines of the synced logs (a constraint
+  ratified from one, whose id travels since `constraints.jsonl` syncs, or a reasoning excerpt of their
+  episodes), and that record carries those lines' hashes. The dry run says which lessons travel and
+  which stay. On a collective that does not sync (yet), the team's record is written all the same, and
+  travels once it syncs; the dry run says so. Hashes a team's record names already stay out, and so does
+  what a peer's erase this one finishes named alone (its lessons and constraints, unless you named them
+  or your ids reach them); of that erase it takes only what the mesh's apply would. An `observe` member writes no team's record: its erase stays on this machine,
+  also should it be made a writer later (a run that finishes it then carries none of it), and the dry
+  run says so.
+
+The team's record syncs like any synced log, signed by the machine that erased. A member that receives
+it, from any member whose role is not `observe` (a member revoked since still counts for what it signed
+before; one made `observe` since does not), erases the same lessons and constraints from its own
+store after that sync session: every version, the episodes its versions list, the constraints ratified
+from them, and its personal lessons learned from those episodes. It follows no episode to another team
+lesson: a team lesson learned from such an episode that the record does not name (a version the
+erasing machine never held listed it) stays on every member; erase it by its id to take it everywhere.
+Nor does it follow one to a personal lesson a constraint was ratified from: the constraint is the
+team's, which the erasing machine did not take, so the lesson and its constraint stay, as on every
+member.
+The member also removes every line of its synced logs, and of copies beside them, whose hash the
+record names (a message an erase by text took, a reasoning excerpt; a veto message to one of its
+sessions takes the episode it made of it, alone), and writes only its own record, so nothing echoes back. From the moment it stores the
+record, it neither stores nor offers a line the erase removed (by its hash), stores no version of an
+erased lesson or constraint (by its id), whoever offers it, and offers none until it has applied the
+erase; once applied, its logs hold none. A store busy past the erase's 10 s wait leaves the erase for
+the next session (`borg mesh serve`'s log says so); so does an erase that stopped midway, a peer's or
+one you ran with `--apply`: the next session finishes it, and for yours writes the team's record it
+would have written. An erase by text is the exception: only the same command finishes it
+([By text](#by-text)). `borg mesh sync` prints how many lessons and constraints a session erased. The
+records never expire.
+
+A member whose last completed session ran on `borg/mesh/15` or older (borg 0.13 and earlier) gets no
+erase: it keeps the lines and offers them again, and the upgraded members refuse them. `borg status`
+and `borg doctor` name, per erase, the members that have not carried it, and the web page's update
+banner names, per member, the erases it has not carried, with the commands that upgrade their borg
+([Versions](team-sync.md#how-a-sync-works)).
+
 ### What it cannot reach
 
-**Peers.** Erases do not travel over the mesh yet. In a collective that syncs, every member keeps the
-erased lines of the synced logs (`lessons.jsonl` with every version and its question,
-`constraints.jsonl`, `reasoning.jsonl`), and the next sync brings them back to this machine's files.
-Borg never delivers a lesson it erased, but its text is on disk again. Stop the mesh on every member,
-run the same erase on each, then start the mesh again; running the erase again on one machine removes
-what came back. `messages.jsonl` is not erased either: a message to or from an erased episode's
-session (a veto sent from another machine carries the engineer's words) stays, here and on the peers,
-until it is dropped 7 days after it was sent. The dry run lists both.
+**Peers.** A member on `borg/mesh/15` or older keeps the erased lines of the synced logs
+(`lessons.jsonl` with every version and its question, `constraints.jsonl`, `reasoning.jsonl`, and the
+messages, team outcomes and absorbs' notes an erase by text removed) and offers them again until it is
+upgraded and syncs ([Across the mesh](#across-the-mesh)); the upgraded members never take them back.
+The id of a personal lesson that was never on the team does not travel, and needs not: its lines never
+left the machine (one withdrawn from the team travels, [Across the mesh](#across-the-mesh)). A reasoning
+excerpt of an erased episode the mesh handed to two other members goes there too (on `borg/mesh/16`),
+by its hash. An excerpt that session attaches later (on a member that has not applied the erase yet)
+has new bytes, so no record names it: a member that erased the episode, or held a line of its lesson
+when it applied the erase, refuses it by the episode it names, on replication and when a `borg notes fetch`
+asks for it. The team's record names no episode, so a member that held no line of the lesson when it
+applied the erase learns none: it can take such an excerpt from a member that has not applied the
+erase, and keeps it. An erase
+by id does not change `messages.jsonl`: a message to or from an erased episode's session (a veto sent
+from another machine carries the engineer's words) stays, here and on the peers, until it is dropped 7
+days after it was sent, unless an erase by text finds its phrase in it. A member that took or declined
+a hand-off keeps its offer (the note and the head of the brief) in its hand-off log, which no erase
+searches; an erase by text removes the message that carried it, by its hash. An erase by text
+carries no phrase: a member removes the team lessons and synced lines the record names, and keeps its
+own lines that hold the phrase (its sessions' episodes, candidates, state, outcome reasons, statistics
+and presence, and the reasoning it has not replicated) until the same erase by text runs there. Its
+synced lines that hold the phrase and have not reached your machine yet (a new team lesson, a new
+version of a lesson the erase did not take, a constraint, a message, a team outcome, an absorb), and
+its reasoning excerpts holding it (your machine stores one as one of its two replicas, or when `borg
+notes fetch` receives it), are named by no hash or id of the erase, so its next sync (or a fetch)
+brings the phrase back to your machine; run the
+erase by text there first. The dry run lists each. A team lesson a received erase reaches only
+through an episode of the member's own store stays on every member ([Across the mesh](#across-the-mesh)).
 
 **Elsewhere.** Copies outside borg's store: the coding harness's own transcript of an erased
 episode's session, which borg captured the episode from, and the transcripts of the sessions an erased

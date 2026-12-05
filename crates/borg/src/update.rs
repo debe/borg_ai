@@ -390,6 +390,23 @@ pub fn member_lines(store: &Path) -> Vec<String> {
     out
 }
 
+/// One line per erase the mesh carries that members of the collective at `store` have not carried, by
+/// the protocol of their last completed session (forget.rs `uncarried`), each member named as
+/// `member_lines` names it, at `now`. Empty without `mesh/`, or when every member is on a protocol that
+/// carries erases (protocol.rs `ERASES`).
+#[must_use]
+pub fn erase_lines(store: &Path, now: i64) -> Vec<String> {
+    if !store.join("mesh").is_dir() {
+        return Vec::new();
+    }
+    let uncarried = crate::forget::uncarried(store);
+    if uncarried.is_empty() {
+        return Vec::new();
+    }
+    let (aliases, versions) = (collective::aliases(), protocol::versions(store));
+    uncarried.iter().map(|u| u.line(now, |k| aliases.display(&protocol::member(k, versions.get(k))))).collect()
+}
+
 /// `borg doctor`'s line on the release: WARN when a newer one exists or the check has failed for longer
 /// than `FAILING_WARN_MS`, ok otherwise.
 pub fn doctor_check(now: i64) -> (crate::harness::Level, String) {

@@ -41,7 +41,7 @@ async fn the_update_view_names_the_release_and_the_members_by_version() {
     assert_eq!(
         v,
         json!({"collective": "corp", "borg": update::VERSION, "protocol": protocol::current(), "check": update::on(),
-            "latest": null, "checked_ms": null, "error": null, "update": false, "members": []})
+            "latest": null, "checked_ms": null, "error": null, "update": false, "members": [], "erases": []})
     );
 
     // A newer release, as the check records it (with the field only borg doctor reads).

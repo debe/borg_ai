@@ -50,10 +50,13 @@ use borg_mesh::origin::{self, OriginError};
 use borg_mesh::peers::{self, PeersError};
 use borg_mesh::sync::{Node, Place, Report, SyncError};
 
+/// A session's report as `sync` prints it: of the refused lines, the erases signed by a member that may
+/// not erase (an `observe` one, lines.rs `may_sign`), and the lessons and constraints a peer's erase took
+/// here after the session (sync.rs `erases`).
 fn show(r: &Report) -> String {
     format!(
-        "sent {}, received {}, refused {}, quarantined {}, replicas handed over {} ({} rounds, {} fingerprints, {} hashes)",
-        r.sent, r.received, r.rejected, r.quarantined, r.replicated, r.rounds, r.fps, r.hashes
+        "sent {}, received {}, refused {} ({} erases by an observer), quarantined {}, replicas handed over {}, erased {} ({} rounds, {} fingerprints, {} hashes)",
+        r.sent, r.received, r.rejected, r.refused_erases, r.quarantined, r.replicated, r.erased, r.rounds, r.fps, r.hashes
     )
 }
 

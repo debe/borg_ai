@@ -94,11 +94,41 @@ engineer never runs these commands; you do.
   run `borg memory forget <id>` with the lesson's or episode's id. It is a dry run: show the engineer
   what it would erase, every file it changes, and what is out of borg's reach. Run `borg memory forget
   <id> --apply` only on their word: the text is gone afterwards and the erase cannot be undone.
-  The command takes ids, not text. Find the id: the id borg named when it asked (an `L…` lesson, or a
+  Find the id: the id borg named when it asked (an `L…` lesson, or a
   `c…` constraint, which is erased alone); else `borg memory
   export --json`, which lists each lesson's id and question (it redacts secrets, so match the other
   words). Erasing a lesson erases the episodes it was learned from too. A correction no lesson holds yet
   is an episode: its `id` is on its line in the store's `episodes.jsonl`.
+  To erase by its words (a secret, a customer's name), the engineer runs `borg memory forget --text -`
+  in their own terminal, types the phrase on stdin (so it stays out of this session, the shell's
+  history and `ps`), reads the dry run, then runs it again with `--apply`. It finds the phrase in any
+  case, erases every lesson, episode and constraint whose line holds it in its text, whole, and removes
+  or clears every other line holding it (messages too). Ids, email addresses, repo names and numbers
+  inside borg's lines are not searched: a customer's name that is also a repo's name takes only the
+  lines whose text names it. Do not run `--text` with the phrase yourself: your
+  command line lands in this session's transcript, and may land in borg's notes of the turn again
+  after the erase. A session still running whose transcript holds the phrase brings it back as a new
+  correction at its next turn end: tell the engineer to end such sessions (this one too, if the
+  phrase is in it), then run the same `--apply` again. It does not search borg's bookkeeping files of
+  names (repo, clone and collective names, the statistics rollups' engineers); the dry run lists
+  them. If
+  the engineer already wrote the phrase here, say this session's transcript keeps it. In a collective that syncs,
+  tell the engineer what reaches the peers before they say apply: the dry run names the lessons whose
+  erase travels (each member erases them too, after its next sync, and refuses them from then on) and
+  those that stay on this machine (personal lessons never on the team; one withdrawn from the team has a
+  synced tombstone, so its id travels and the members erase its team versions); the synced lines an erase removes (a message, a
+  reasoning excerpt) go on the peers too, by hash, and a veto the engineer sent to a drone there in the
+  last 7 days takes the episode it made of their words. The peers get ids, line hashes and the engineer's email, never
+  other text: by text, a member keeps its own copies of the phrase (its sessions' episodes, state,
+  outcomes, statistics and presence), so the engineer runs the same `--text - --apply` on each member;
+  a member's synced line holding the phrase that has not reached this machine yet (a new team lesson
+  or version, a constraint, a message, a team outcome, an absorb, or a reasoning excerpt this machine
+  keeps as a replica or fetches) comes back here at its next sync, so
+  they run it on each member first, then here again. A member on an older borg keeps the lines until upgraded; `borg status` names it per
+  erase. On an `observe` member the erase stays on this machine, also once it is made a writer (the dry
+  run says so). When the phrase is part of an id, the dry run's output names that id: say so before
+  showing it. An erase by text that stopped midway is finished only by the same command with the same
+  phrase (`borg status` says one is open): ask the engineer to run it again.
 - **Absorbed lessons that recur:** `borg memory export --absorbed` lists them with `recurrence`: how
   many episodes merged into the lesson since the absorb. Show the engineer a recurring one: the outside
   copy may not hold. A constraint ratified from an absorbed lesson is still delivered.

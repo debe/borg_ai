@@ -626,7 +626,12 @@ async fn learning_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Resp
 /// names.rs) and `name` (the engineer, else its short key), `host` (its machine, else its short key), `borg` (null: older than 0.7, it sent none), the `protocol` its last
 /// session agreed on, `syncs` (false: nothing syncs with it, it speaks a protocol this node does not)
 /// and `note`: what it misses on an older protocol (protocol.rs `NOTES`), or why nothing syncs; null
-/// on this node's footing. Without `mesh/` there are no members.
+/// on this node's footing. A member that has not carried an erase (forget.rs `uncarried`: its last
+/// session ran on a protocol older than protocol.rs `ERASES`) has it in its `note` too, which the page's
+/// banner shows. `erases`: each erase the mesh carries that members have not carried, with its `ms`,
+/// `by`, `lessons`, `lines` (how many synced lines it removed), the `members` (keys) and its `line`
+/// (forget.rs `Uncarried::line`); empty when every
+/// member carries them. Without `mesh/` there are no members.
 pub fn update_view(name: &str, home: &Path) -> Value {
     let checked = update::checked_at(home);
     let latest = checked.as_ref().and_then(|c| c.latest.clone());
@@ -640,11 +645,24 @@ pub fn update_view(name: &str, home: &Path) -> Value {
     let named = |key: &str, e: &Option<String>| e.clone().unwrap_or_else(|| protocol::member(key, None));
     // A member nothing syncs with is told by its mismatch, the newer state: its version record is from
     // the last session that completed.
+    let now = learn::now_ms();
+    let uncarried = if home.join("mesh").is_dir() { borg::forget::uncarried(home) } else { Vec::new() };
+    // Per member, the erases it has not carried: said in its note, which the banner shows.
+    let not_carried = |key: &str| -> Option<String> {
+        let what: Vec<String> = uncarried.iter().filter(|u| u.members.iter().any(|k| k == key)).map(borg::forget::Uncarried::what).collect();
+        (!what.is_empty())
+            .then(|| format!("it has not carried the erase of {}: it keeps their lines; on its machine, {}", what.join(", "), protocol::update_commands()))
+    };
     let mut members: Vec<Value> = versions
         .iter()
         .filter(|(key, _)| !mismatches.contains_key(*key))
         .map(|(key, v)| {
             let missed = protocol::misses(v.protocol, ours);
+            let missed = match not_carried(key) {
+                Some(e) if missed.is_empty() => e,
+                Some(e) => format!("{missed}; {e}"),
+                None => missed,
+            };
             let e = engineer(Some(v));
             json!({"key": key, "engineer": e, "name": named(key, &e), "host": names.host(key), "borg": v.borg, "protocol": v.protocol, "ms": v.ms, "syncs": true,
                 "note": (!missed.is_empty()).then_some(missed)})
@@ -656,10 +674,17 @@ pub fn update_view(name: &str, home: &Path) -> Value {
         json!({"key": key, "engineer": e, "name": named(key, &e), "host": names.host(key), "borg": v.and_then(|v| v.borg.clone()), "protocol": protocol::number(&m.theirs),
             "ms": m.ms, "syncs": false, "note": m.line(key)})
     }));
+    let erases: Vec<Value> = uncarried
+        .iter()
+        .map(|u| {
+            let line = u.line(now, |k| named(k, &engineer(versions.get(k))));
+            json!({"ms": u.ms, "by": u.engineer(), "lessons": u.lessons, "lines": u.lines, "members": u.members, "line": line})
+        })
+        .collect();
     json!({
         "collective": name, "borg": update::VERSION, "protocol": ours, "check": on,
         "latest": latest, "checked_ms": checked.as_ref().map(|c| c.checked_ms), "error": checked.and_then(|c| c.error),
-        "update": newer, "members": members,
+        "update": newer, "members": members, "erases": erases,
     })
 }
 

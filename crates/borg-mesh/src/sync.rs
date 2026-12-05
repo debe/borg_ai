@@ -14,15 +14,21 @@
 //!    applied (quarantine) before any data moves, also when the held version did not change but
 //!    the logs were never checked against it (`origin::apply_if_new`).
 //! 3. `lessons.jsonl`, `stats.jsonl`, `outcomes-team.jsonl`, `playbooks.jsonl`, `constraints.jsonl`, `messages.jsonl`,
-//!    `absorbed.jsonl` (lines.rs `SYNCED` and the removed playbooks' step, `PLAYBOOKS`; a 0.4.0 to 0.6.x
-//!    peer's `borg/mesh/13` or `/14` session stops before the absorbs, a 0.3.0 peer's `borg/mesh/12`
-//!    session before the messages), each in turn:
+//!    `absorbed.jsonl`, `erased.jsonl` (lines.rs `SYNCED` and the removed playbooks' step, `PLAYBOOKS`; a
+//!    0.7.0 to 0.13.x peer's `borg/mesh/15` session stops before the erases, a 0.4.0 to 0.6.x peer's
+//!    `borg/mesh/13` or `/14` session before the absorbs, a 0.3.0 peer's `borg/mesh/12` session before
+//!    the messages), each in turn:
 //!    range-based set reconciliation (recon.rs), cost ∝ difference: one fingerprint when nothing
 //!    changed. Then `Lines`: what the other side lacks, each line with its
 //!    signed origin (origin.rs). A line is stored only if the peer announced it, its origin verifies,
 //!    the membership admits its origin key at its stamp time, and it may travel under that key
 //!    (lines.rs `travels`: a message or seen line names its origin key as its node, and is fresh; an
-//!    absorb or release has the shape borg's write path gives it).
+//!    absorb, release or erase has the shape borg's write path gives it; an erase's signer was admitted
+//!    when it stamped it, by the stamp it claims, and is no `observe` member now, lines.rs `may_sign`). No line an erase took is offered or
+//!    stored, by its hash; no version of an erased lesson or constraint is stored, by its id, nor
+//!    offered while the erase is not applied here (once applied, the logs hold none) (lines.rs `Deny`,
+//!    loaded once per session for what it offers, and again under the write fence for what it stores).
+//!    A peer's erase is applied once the session is over (`erases`).
 //!    Messages also travel only within their `window` (borg msg.rs `within_windows`: what any sender's
 //!    window, msg.rs `window_for`, can have let through to one recipient, decided by no earlier line, so
 //!    pruning never takes a held line out of it), on offer and on receipt, and the log stays bounded as
@@ -51,6 +57,12 @@
 //! 5. `Ask`: the commits whose reasoning a member wants (`borg notes fetch`); any node that holds
 //!    an admitted excerpt for one (or a link record with it on either side) answers with it, author
 //!    or replica, so the "why" can be read back while its author is offline.
+//!
+//!    In both, no excerpt an erase took is offered, wanted or stored, by its hash, and none that names
+//!    an episode an erase here names is sent or stored (lines.rs `Deny::line`, read only for the lines
+//!    a peer wants or an ask is about, as borg notes.rs `append_reasoning` refuses one): an excerpt a
+//!    session of an erased episode attached later has new bytes. A node learns the erased episodes from its own records alone (the team's record names
+//!    none), so a node that held no line of the erased lesson refuses such an excerpt by its hash only.
 //! 6. `Live`: ephemeral, never reconciled into a log: presence (live.rs: which drones run where,
 //!    latest per member and session, a day at most). A 0.3.0 peer's hive beats and signed steering
 //!    directives in it are ignored: steering travels as messages, admitted when stored (steer.rs).
@@ -88,7 +100,7 @@ use crate::addr::{self, AddrError, Hint, Relay, Target};
 use crate::cache::{Cache, CacheError, Fingerprints};
 use crate::identity::{Identity, IdentityError};
 use crate::invite::{self, Invite, InviteError, Ticket};
-use crate::lines::{self, Hash, REASONING, SYNCED, Snapshot, log_name, logs};
+use crate::lines::{self, Deny, Hash, REASONING, SYNCED, Snapshot, log_name, logs};
 use crate::live::LiveError;
 use crate::membership::{Membership, MembershipError};
 use crate::origin::{self, Index, Origin, OriginError, QuarantineError};
@@ -98,15 +110,23 @@ use crate::{HexError, from_hex, peers, to_hex};
 use crate::{live, steer};
 use borg::protocol::PeerVersion;
 
+pub mod erases;
 mod vectors;
 
-/// The session protocol. 15: `absorbed.jsonl` joined the synced logs, last (lines.rs `ABSORBED`). 14:
+/// The session protocol. 16: `erased.jsonl` joined the synced logs, last (lines.rs `ERASED`): the team's
+/// erase records, applied by each node that receives them (`erases`). 15: `absorbed.jsonl` joined the
+/// synced logs (lines.rs `ABSORBED`). 14:
 /// messages v2 (borg msg.rs: texts kept whole up to `WIRE_TEXT`, `seen` lines, the acknowledgement
 /// window instead of 0.5.0's rate). 13: `messages.jsonl` joined the synced logs (lines.rs `SYNCED`).
 /// The logs reconcile in a fixed list, so a peer on another list would reconcile another file at the
 /// same step; 11 added `constraints.jsonl` and refused 10 at the handshake for that reason.
-pub const ALPN: &[u8] = b"borg/mesh/15";
-/// 0.6.x's protocol, still spoken whole: the session of `ALPN` without the absorbs (`synced`). Such a
+pub const ALPN: &[u8] = b"borg/mesh/16";
+/// 0.7.0 to 0.13.x's protocol, still spoken whole: the session of `ALPN` without the erases (`synced`).
+/// Such a peer neither receives nor applies an erase, and keeps offering the lines one took, which this
+/// node refuses (lines.rs `Deny`); `borg status` counts such members per erase (borg forget.rs
+/// `uncarried`).
+pub const V15_ALPN: &[u8] = b"borg/mesh/15";
+/// 0.6.x's protocol, still spoken whole: the session of `V15_ALPN` without the absorbs (`synced`). Such a
 /// peer reads every message line this node writes.
 pub const V14_ALPN: &[u8] = b"borg/mesh/14";
 /// 0.4.0 and 0.5.x's protocol, still spoken whole: `V14_ALPN`'s steps, but such a peer reads only v1
@@ -137,10 +157,10 @@ struct Peer<'a> {
     alpn: &'a [u8],
 }
 
-/// Whether a session on `alpn` syncs with this node: `ALPN`, a 0.6.x peer's `V14_ALPN`, a 0.4.0 or 0.5.x
-/// peer's `V13_ALPN`, or a 0.3.0 peer's `LEGACY_ALPN`.
+/// Whether a session on `alpn` syncs with this node: `ALPN`, a 0.7.0 to 0.13.x peer's `V15_ALPN`, a
+/// 0.6.x peer's `V14_ALPN`, a 0.4.0 or 0.5.x peer's `V13_ALPN`, or a 0.3.0 peer's `LEGACY_ALPN`.
 fn spoken(alpn: &[u8]) -> bool {
-    alpn == ALPN || alpn == V14_ALPN || alpn == V13_ALPN || alpn == LEGACY_ALPN
+    alpn == ALPN || alpn == V15_ALPN || alpn == V14_ALPN || alpn == V13_ALPN || alpn == LEGACY_ALPN
 }
 
 /// The removed playbooks' log. Its step (after the outcomes) stays in the session, so `ALPN` and
@@ -149,14 +169,14 @@ fn spoken(alpn: &[u8]) -> bool {
 const PLAYBOOKS: &str = "playbooks.jsonl";
 
 /// The logs a session on `ALPN` steps through, in order: `SYNCED` with the `PLAYBOOKS` step.
-const STEPS: [&str; 7] = [SYNCED[0], SYNCED[1], SYNCED[2], PLAYBOOKS, SYNCED[3], SYNCED[4], SYNCED[5]];
+const STEPS: [&str; 8] = [SYNCED[0], SYNCED[1], SYNCED[2], PLAYBOOKS, SYNCED[3], SYNCED[4], SYNCED[5], SYNCED[6]];
 
-/// The logs a session on `alpn` steps through, in order: all of `STEPS` on `ALPN`; without the absorbs
-/// the six a 0.4.0 to 0.6.x peer knows (`V13_ALPN`, `V14_ALPN`); without the messages too on
-/// `LEGACY_ALPN` the five a 0.3.0 peer knows.
+/// The logs a session on `alpn` steps through, in order: all of `STEPS` on `ALPN`; without the erases the
+/// seven a 0.7.0 to 0.13.x peer knows (`V15_ALPN`); without the absorbs too the six a 0.4.0 to 0.6.x peer
+/// knows (`V13_ALPN`, `V14_ALPN`); without the messages too on `LEGACY_ALPN` the five a 0.3.0 peer knows.
 fn synced(alpn: &[u8]) -> impl Iterator<Item = &'static str> {
-    let (absorbs, messages) = (alpn == ALPN, alpn != LEGACY_ALPN);
-    STEPS.into_iter().filter(move |f| (absorbs || *f != lines::ABSORBED) && (messages || *f != borg::msg::FILE))
+    let (erases, absorbs, messages) = (alpn == ALPN, alpn == ALPN || alpn == V15_ALPN, alpn != LEGACY_ALPN);
+    STEPS.into_iter().filter(move |f| (erases || *f != lines::ERASED) && (absorbs || *f != lines::ABSORBED) && (messages || *f != borg::msg::FILE))
 }
 
 /// The number of a session protocol (`borg/mesh/<n>`).
@@ -164,10 +184,10 @@ fn version(alpn: &[u8]) -> Option<u32> {
     std::str::from_utf8(alpn).ok()?.strip_prefix("borg/mesh/")?.parse().ok()
 }
 /// Protocol: the newest message line format (borg msg.rs `Message::v`) a peer whose session ran on
-/// `alpn` reads: 2 on `ALPN` and `V14_ALPN`; 1 on `V13_ALPN`, whose 0.5.0 drops a v2 line; 0 on
-/// `LEGACY_ALPN`, which syncs no messages (`synced`).
+/// `alpn` reads: 2 on `ALPN`, `V15_ALPN` and `V14_ALPN`; 1 on `V13_ALPN`, whose 0.5.0 drops a v2 line; 0
+/// on `LEGACY_ALPN`, which syncs no messages (`synced`).
 fn reads(alpn: &[u8]) -> u8 {
-    if alpn == ALPN || alpn == V14_ALPN {
+    if alpn == ALPN || alpn == V15_ALPN || alpn == V14_ALPN {
         2
     } else if alpn == V13_ALPN {
         1
@@ -323,6 +343,12 @@ pub struct Report {
     pub dropped: usize,
     /// Members this node admitted with an invite (`admit`).
     pub joined: usize,
+    /// Of `rejected`, erase records signed by a member that may not erase (an `observe` one, lines.rs
+    /// `may_sign`).
+    pub refused_erases: usize,
+    /// Lessons and constraints a peer's erase took that this node held and erased after the session
+    /// (`erases`): one of which no line was here is not counted.
+    pub erased: usize,
 }
 
 /// A line and where it came from.
@@ -511,7 +537,7 @@ async fn endpoint(relay: &Relay, me: &Identity, addr: Option<SocketAddr>, tweak:
     };
     let mut builder = builder
         .secret_key(me.iroh_secret())
-        .alpns([vec![ALPN.to_vec(), JOIN_ALPN.to_vec(), V14_ALPN.to_vec(), V13_ALPN.to_vec(), LEGACY_ALPN.to_vec()], older()].concat())
+        .alpns([vec![ALPN.to_vec(), JOIN_ALPN.to_vec(), V15_ALPN.to_vec(), V14_ALPN.to_vec(), V13_ALPN.to_vec(), LEGACY_ALPN.to_vec()], older()].concat())
         .clear_ip_transports()
         .ca_tls_config(ca_trust());
     if let Some(a) = addr {
@@ -840,7 +866,7 @@ impl Node {
     /// The gate refuses, `target` is no member, the connection or the session fails, or the store
     /// cannot be written.
     pub async fn fetch(&self, target: &str, commits: &[String]) -> Result<Report, SyncError> {
-        self.dial(target, commits, ALPN, [vec![V14_ALPN.to_vec(), V13_ALPN.to_vec(), LEGACY_ALPN.to_vec()], older()].concat()).await
+        self.dial(target, commits, ALPN, [vec![V15_ALPN.to_vec(), V14_ALPN.to_vec(), V13_ALPN.to_vec(), LEGACY_ALPN.to_vec()], older()].concat()).await
     }
 
     /// `fetch` on the protocol `alpn`, with `also` offered beside it (a test speaks an older one alone).
@@ -880,6 +906,7 @@ impl Node {
         .await;
         let result = result.map_err(|e| self.refused(&conn, &t.key).unwrap_or(e));
         conn.close(0u32.into(), if result.is_ok() { b"done" } else { b"error" });
+        let result = erases::applied(&self.home, &self.place.dir, result).await;
         vectors::reindexed(&self.home, result).await
     }
 
@@ -1035,6 +1062,7 @@ impl Node {
         if let Err(e) = &result {
             conn.close(1u32.into(), e.to_string().as_bytes());
         }
+        let result = erases::applied(&self.home, &self.place.dir, result).await;
         vectors::reindexed(&self.home, result).await
     }
 
@@ -1069,13 +1097,15 @@ impl Node {
             return Err(SyncError::NoLongerMember { remote: remote.into(), collective: mine.collective.as_str().into() });
         }
         self.local().stamp()?;
+        // What the erases took, loaded once for what this session offers (lines.rs `Deny`).
+        let deny = Deny::load(home);
 
         // Lessons, and the other synced logs: reconcile with everyone. The playbooks: followed, nothing kept.
         for file in synced(alpn) {
             if file == PLAYBOOKS {
                 self.skip(dialler, tx, rx, (remote.to_string(), file.to_string(), 0)).await?;
             } else {
-                self.reconcile(dialler, tx, rx, &home.join(file), &mine, alpn == V13_ALPN, &mut report).await?;
+                self.reconcile(dialler, tx, rx, &home.join(file), (&mine, &deny), alpn == V13_ALPN, &mut report).await?;
             }
         }
 
@@ -1097,7 +1127,8 @@ impl Node {
             let held = self.cache.log(&path);
             let (set, offer) = {
                 let origins = self.cache.origins(home);
-                let set = origin::admitted(&held, &origins, &mine);
+                let mut set = origin::admitted(&held, &origins, &mine);
+                set.retain(|h, _| !deny.hash(h));
                 let offer: BTreeSet<Hash> =
                     set.keys().filter(|h| origins.signer(h).is_some_and(|(k, _)| k == me) && replicas(h, &mine, &me).any(|k| k == remote)).copied().collect();
                 (set, offer)
@@ -1107,12 +1138,22 @@ impl Node {
                 return Err(SyncError::Expected("offer"));
             };
             let offered: BTreeSet<Hash> = hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<_, _>>()?;
-            let want: BTreeSet<Hash> = offered.into_iter().filter(|h| !held.contains(h)).collect();
+            // A line an erase took is not asked for: an author that has not applied the erase offers it
+            // again each session (`store_lines` would refuse it, after it came).
+            let want: BTreeSet<Hash> = offered.into_iter().filter(|h| !held.contains(h) && !deny.hash(h)).collect();
             let Msg::Want { hashes } = swap(dialler, tx, rx, Msg::Want { hashes: want.iter().map(|h| to_hex(h)).collect() }).await? else {
                 return Err(SyncError::Expected("want"));
             };
-            let wanted: Vec<Hash> =
-                hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|h| offer.contains(h)).collect();
+            // An excerpt of an erased episode never leaves (lines.rs `Deny::line`): read only for the lines
+            // the peer wants, not for the whole offer. The erase removed such excerpts here, and notes.rs and
+            // `store_lines` refuse new ones, so this is a defence for an excerpt that came in before.
+            let wanted: Vec<Hash> = hashes
+                .iter()
+                .map(|h| from_hex::<32>(h))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|h| offer.contains(h) && set.get(h).is_some_and(|l| !deny.line(REASONING, l, h)))
+                .collect();
             let give: Vec<SignedRef> = signed(|h| set.get(h).copied(), &self.cache.origins(home), wanted.iter()).collect();
             report.replicated += give.len();
             self.gate()?; // again just before lines leave
@@ -1132,8 +1173,9 @@ impl Node {
             let held = self.cache.log(&path);
             let give: Vec<SignedRef> = {
                 let origins = self.cache.origins(home);
-                let set = origin::admitted(&held, &origins, &mine);
-                let answer = set.iter().filter(|(_, l)| about(&theirs, l)).map(|(h, _)| h).take(MAX_ASK);
+                let mut set = origin::admitted(&held, &origins, &mine);
+                set.retain(|h, _| !deny.hash(h));
+                let answer = set.iter().filter(|(h, l)| about(&theirs, l) && !deny.line(REASONING, l, h)).map(|(h, _)| h).take(MAX_ASK);
                 signed(|h| set.get(h).copied(), &origins, answer).collect()
             };
             report.answered += give.len();
@@ -1141,7 +1183,8 @@ impl Node {
             let Msg::Lines { lines: got } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else {
                 return Err(SyncError::Expected("lines"));
             };
-            let want: BTreeSet<Hash> = got.iter().filter(|s| about(&ask, &s.line)).map(|s| lines::hash(&s.line)).filter(|h| !held.contains(h)).collect();
+            let want: BTreeSet<Hash> =
+                got.iter().filter(|s| about(&ask, &s.line)).map(|s| lines::hash(&s.line)).filter(|h| !held.contains(h) && !deny.hash(h)).collect();
             (got, want)
         };
         self.store_lines(&path, got, &want, &mine, None, &mut report)?;
@@ -1162,8 +1205,9 @@ impl Node {
         Ok(report)
     }
 
-    /// One log reconciled with the peer (step 3): the admitted set, recon rounds, then the lines each
-    /// side lacks, signed, stored when their origin verifies and is admitted. `v1`: the peer speaks
+    /// One log reconciled with the peer (step 3): the admitted set (`members`: the membership, and what
+    /// the erases took, which is never offered), recon rounds, then the lines each side lacks, signed,
+    /// stored when their origin verifies and is admitted and no erase took them. `v1`: the peer speaks
     /// `V13_ALPN` (`offered`). The log and the records come from the node's cache, and are let go before
     /// what the peer gave is stored, so the cache extends them in place; the records are held only while
     /// a frame is written, never across an await, as a store of another session's copies what is held.
@@ -1174,12 +1218,13 @@ impl Node {
         tx: &mut SendStream,
         rx: &mut RecvStream,
         path: &Path,
-        mine: &Membership,
+        members: (&Membership, &Deny),
         v1: bool,
         report: &mut Report,
     ) -> Result<(), SyncError> {
+        let (mine, deny) = members;
         let (got, want) = {
-            let set = offered_from(&self.cache, &self.home, path, mine, borg::learn::now_ms(), v1);
+            let set = offered_from(&self.cache, &self.home, path, mine, deny, borg::learn::now_ms(), v1);
             self.gate()?; // read first, then gate: a line written after a switch to local is never sent
             let mut r = set.recon();
             loop {
@@ -1305,8 +1350,13 @@ impl Store<'_> {
     }
 
     /// Stores the lines that were asked for, whose origin verifies and is admitted (and, for
-    /// replicas, is the peer itself), and that may travel under it (lines.rs `travels`): origin
-    /// records first, so a line is never re-stamped as ours.
+    /// replicas, is the peer itself), that may travel under it (lines.rs `travels`, and `may_sign`: an
+    /// erase signed by an `observe` member is refused and counted, `Report::refused_erases`), and that
+    /// no erase took (lines.rs `Deny`: an erased line by its hash, any version of an erased lesson or
+    /// constraint by its id, a reasoning excerpt by the erased episodes it names, decided under the store's write fence with the erases as they are then, and
+    /// for the messages again under the log's lock, which an erase rewrites that log under, so an erase
+    /// that finished or began during the session is honoured): origin records first, so a line is never
+    /// re-stamped as ours. A new line of `erased.jsonl` is applied after the session (`erases`).
     ///
     /// # Errors
     /// The store's write fence refused, or the records, the log or the admissions cannot be written.
@@ -1328,10 +1378,13 @@ impl Store<'_> {
                 && m.admits(&s.origin.key, s.origin.ms)
                 && author.is_none_or(|a| a == s.origin.key)
                 && lines::travels(file, &s.line, &s.origin.key, now);
-            if ok {
-                keep.insert(h, s);
-            } else {
+            if !ok {
                 report.rejected += 1;
+            } else if !lines::may_sign(file, &s.origin.key, s.origin.ms, m) {
+                report.rejected += 1;
+                report.refused_erases += 1;
+            } else {
+                keep.insert(h, s);
             }
         }
         if file != borg::msg::FILE && keep.is_empty() {
@@ -1339,6 +1392,16 @@ impl Store<'_> {
         }
         let _w = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if file != borg::msg::FILE {
+            // The store's write fence from the erases' look to the lines' write (the merge and the records
+            // take it again, for free): no erase finishes in between.
+            let _fence = borg::fence::around(path).map_err(CacheError::from)?;
+            let deny = Deny::load(self.home);
+            let before = keep.len();
+            keep.retain(|h, s| !deny.line(file, &s.line, h));
+            report.rejected += before - keep.len();
+            if keep.is_empty() {
+                return Ok(());
+            }
             let known = self.cache.origins(self.home);
             let records: Vec<&Origin> = keep.iter().filter(|(h, _)| !known.contains(h)).map(|(_, s)| &s.origin).collect();
             drop(known);
@@ -1351,7 +1414,12 @@ impl Store<'_> {
             return Ok(());
         }
         // Messages: decided over the log as read now (`stored`), before its lock, so a hook's `ack` or a
-        // `send` never waits on the window's arithmetic.
+        // `send` never waits on the window's arithmetic. A line an erase took never comes back: refused
+        // here, and again under the log's lock (`store_messages`), which an erase rewrites the log under.
+        let deny = Deny::load(self.home);
+        let before = keep.len();
+        keep.retain(|h, s| !deny.line(file, &s.line, h));
+        report.rejected += before - keep.len();
         let held = self.cache.log(path);
         let decided = stored(held.text(), &keep, now);
         let a = self.store_messages(path, keep, (held, decided), m, now, report)?;
@@ -1394,10 +1462,18 @@ impl Store<'_> {
         // A peer's hand-off line fences an original here at once (borg handoff `merged`), after the write.
         let handoff = keep.values().any(|s| matches!(LineRef::parse(&s.line), Some(LineRef::Handoff(_))));
         let admitted = borg::live::locked(path, move || {
+            // The erases again, under the log's lock an erase rewrites it under: one that let the lock go
+            // since `store_lines` looked named its hashes before (`erasing.json`, then `erased.jsonl`), and one
+            // that takes it later finds the appended line in its rewrite. Two stats when nothing changed.
+            let deny = Deny::load(self.home);
+            let before = keep.len();
+            keep.retain(|h, s| !deny.line(borg::msg::FILE, &s.line, h));
+            let denied = before - keep.len();
+            report.rejected += denied;
             let held = self.cache.log(path);
             // The cache hands back the very snapshot read when the log is unchanged: one held is never
-            // extended in place.
-            let mut d = if Arc::ptr_eq(&held, &read) { first } else { stored(held.text(), &keep, now) };
+            // extended in place. A line an erase took since is decided away again.
+            let mut d = if denied == 0 && Arc::ptr_eq(&held, &read) { first } else { stored(held.text(), &keep, now) };
             drop(read);
             let whole;
             let mut text = held.text();
@@ -1532,15 +1608,24 @@ impl Offered {
 }
 
 /// The lines of the log at `path`, held as `log`, this node offers at `now`: those admitted that may
-/// travel under their origin (lines.rs `travels`), and for the messages those within their `window`; to
-/// a `V13_ALPN` peer (`v1`) only what 0.5.0's window takes of them (`v1_window`). Public for simulation
-/// and tests: it is the set a session reconciles (step 3). Each message line is parsed once.
-pub fn offered(path: &Path, log: Arc<Snapshot>, origins: &Index, m: &Membership, now: i64, v1: bool) -> Offered {
+/// travel under their origin (lines.rs `travels`, `may_sign`) and that no erase took (`deny`: by hash,
+/// O(1) per line, and, while an erase is not applied here, a version of a lesson or constraint it names
+/// by id, lines.rs `Deny::offer`), and for the messages those within their `window`; to a `V13_ALPN`
+/// peer (`v1`) only what 0.5.0's window takes of them (`v1_window`). Public for simulation and tests: it
+/// is the set a session reconciles (step 3). Each message line is parsed once.
+#[must_use]
+pub fn offered(path: &Path, log: Arc<Snapshot>, origins: &Index, m: &Membership, deny: &Deny, now: i64, v1: bool) -> Offered {
     let file = log_name(path);
-    // The key a line travels under, if its origin is admitted.
-    let key = |h: &Hash| origins.signer(h).filter(|(k, ms)| m.admits(k, *ms)).map(|(k, _)| k);
+    // The key a line travels under, if its origin is admitted, it may sign that log and no erase took it.
+    let key =
+        |h: &Hash| (!deny.hash(h)).then(|| origins.signer(h)).flatten().filter(|(k, ms)| m.admits(k, *ms) && lines::may_sign(file, k, *ms, m)).map(|(k, _)| k);
     if file != borg::msg::FILE {
-        let set = log.ranges().filter(|(h, r)| key(h).is_some_and(|k| lines::travels(file, log.line(r), k, now))).map(|(h, r)| (*h, r.clone())).collect();
+        let by_id = deny.by_id(file);
+        let set = log
+            .ranges()
+            .filter(|(h, r)| key(h).is_some_and(|k| lines::travels(file, log.line(r), k, now)) && !(by_id && deny.offer(file, log.line(r), h)))
+            .map(|(h, r)| (*h, r.clone()))
+            .collect();
         return Offered { log, set: Arc::new(set), fps: None };
     }
     let (held, all): (Vec<(&Hash, &Range<usize>)>, Vec<LineRef>) = log.ranges().filter_map(|(h, r)| LineRef::parse(log.line(r)).map(|x| ((h, r), x))).unzip();
@@ -1560,15 +1645,18 @@ pub fn offered(path: &Path, log: Arc<Snapshot>, origins: &Index, m: &Membership,
 }
 
 /// `offered` as a node's session takes it, from its cache: a log whose lines travel whatever the time
-/// (lines.rs `travels`: all but the messages and the absorbs) offers what the membership admits, which the
-/// cache decides only for what changed since (cache.rs `Cache::admitted`) and keeps the fingerprints of;
-/// the messages and the absorbs, bounded and few, are decided whole.
-fn offered_from(cache: &Cache, home: &Path, path: &Path, m: &Membership, now: i64, v1: bool) -> Offered {
+/// (lines.rs `travels`: all but the messages, the absorbs and the erases) offers what the membership
+/// admits and no erase took, which the cache decides only for what changed since (cache.rs
+/// `Cache::admitted`) and keeps the fingerprints of; the messages, the absorbs and the erases are decided
+/// whole. The messages are bounded (msg.rs `bound`); the absorbs and the erases never expire, so their
+/// cost grows with every absorb and erase ever made: few, one per command an engineer runs. An erase's
+/// decision also hangs on its signer's role now (lines.rs `may_sign`), which a cached decision would miss.
+fn offered_from(cache: &Cache, home: &Path, path: &Path, m: &Membership, deny: &Deny, now: i64, v1: bool) -> Offered {
     let (log, origins) = (cache.log(path), cache.origins(home));
-    if [borg::msg::FILE, lines::ABSORBED].contains(&log_name(path)) {
-        return offered(path, log, &origins, m, now, v1);
+    if [borg::msg::FILE, lines::ABSORBED, lines::ERASED].contains(&log_name(path)) {
+        return offered(path, log, &origins, m, deny, now, v1);
     }
-    let (set, fps) = cache.admits(path, &log, &origins, m);
+    let (set, fps) = cache.admits(path, &log, &origins, m, deny);
     Offered { log, set, fps }
 }
 
@@ -2047,7 +2135,7 @@ mod tests {
             .unwrap();
 
         let (snap, index) = (Arc::new(Snapshot::read(&log)), Index::read(&home));
-        let set = offered(&log, snap.clone(), &index, &m, borg::learn::now_ms(), false);
+        let set = offered(&log, snap.clone(), &index, &m, &Deny::default(), borg::learn::now_ms(), false);
         assert_eq!(set.iter().map(|(h, l)| (*h, l.to_string())).collect::<BTreeMap<_, _>>(), old_set, "the same lines offered");
         let owned = serde_json::to_vec(&Msg::Lines { lines: frame(&set, &index, hashes.iter()) }).unwrap();
         let borrowed = serde_json::to_vec(&MsgRef::Lines { lines: &frame_ref(&set, &index, hashes.iter()) }).unwrap();
@@ -2420,9 +2508,201 @@ mod tests {
         assert_eq!((dialled.unwrap().received, served.unwrap().sent), (2, 2));
         assert!(!holds(&o1, lines::ABSORBED, &absorb("L3", "absorb", 6, Some("a team's skills repo"))));
         let (served, dialled) = tokio::join!(alice.accept(), old1.dial(&ticket, &[], V14_ALPN, Vec::new()));
-        let quiet = Report { rounds: SYNCED.len() - 1, fps: SYNCED.len() - 1, ..Report::default() };
+        let quiet = Report { rounds: SYNCED.len() - 2, fps: SYNCED.len() - 2, ..Report::default() }; // no absorbs, no erases
         assert_eq!((dialled.unwrap(), served.unwrap()), (quiet, quiet));
         for n in [alice, old1, old2] {
+            n.close().await;
+        }
+    }
+
+    /// Every file under `dir` whose bytes hold `needle`.
+    fn holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else if std::fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())) {
+                    found.push(p);
+                }
+            }
+        }
+        found
+    }
+
+    /// What a node offers leaves out every line an erase took though the log still holds it (received,
+    /// not applied yet), and an erase record whose signer may not erase (an `observe` member's, held from
+    /// before its role changed): the whole decision (`offered`) and the cache's (`offered_from`) alike.
+    #[test]
+    fn an_erased_line_and_an_observers_erase_are_never_offered() {
+        let p = crew("offered-erased", &["alice", "bob"]);
+        let a = home(&p[0]);
+        let alice = Identity::load_or_create(&a).unwrap();
+        let watcher = Identity::load_or_create(&a.join("watcher")).unwrap();
+        let mut m = members(&a).unwrap();
+        m.invite(&alice, &watcher.public(), "observe").unwrap();
+        let (gone, kept) = (lesson("L1", 1, "the vault code?"), lesson("L2", 1, "small commits?"));
+        write(&a, "lessons.jsonl", &[gone.clone(), kept.clone()]);
+        let now = borg::learn::now_ms();
+        // An observer's record held here (no session stores one: `store_lines` refuses it), naming a lesson
+        // this node does not hold: while it is not applied, a held version of it would not be offered.
+        let theirs = json!({"kind": "erase", "ms": 1, "by": "watcher@x", "lessons": ["L9"], "episodes": [], "hashes": [], "mesh": true}).to_string();
+        let team =
+            json!({"kind": "erase", "ms": 1, "by": "ann@x", "lessons": ["L1"], "episodes": [], "hashes": [crate::to_hex(&lines::hash(&gone))], "mesh": true})
+                .to_string();
+        write(&a, lines::ERASED, &[theirs.clone(), team.clone()]);
+        let rec = |who: &Identity, l: &str| Origin::new(who, &lines::hash(l), 1);
+        origin::append(&a, &[rec(&alice, &gone), rec(&alice, &kept), rec(&watcher, &theirs), rec(&alice, &team)]).unwrap();
+        let deny = Deny::load(&a);
+        let cache = Cache::default();
+        for (file, want) in [("lessons.jsonl", vec![kept.clone()]), (lines::ERASED, vec![team.clone()])] {
+            let log = a.join(file);
+            let whole = offered(&log, Arc::new(Snapshot::read(&log)), &Index::read(&a), &m, &deny, now, false);
+            let from_cache = offered_from(&cache, &a, &log, &m, &deny, now, false);
+            for (how, o) in [("whole", whole), ("from the cache", from_cache)] {
+                assert_eq!(o.iter().map(|(_, l)| l.to_string()).collect::<Vec<_>>(), want, "{file}, {how}");
+            }
+        }
+    }
+
+    /// An erase on one member reaches the others over the mesh, on `borg/mesh/16`, whichever side dials,
+    /// and each applies it after the session: none of its text is left in any file, and the lesson is
+    /// never received again. A member on `borg/mesh/15` gets no erase and keeps the lines; what it offers
+    /// of them again is refused, and `borg status` counts it. The team's record alone travels: this
+    /// machine's own record (episodes, the outcome log's length) stays. Each member counts the lesson and
+    /// the constraint ratified from it (`Report::erased`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erase_reaches_every_member_on_mesh_16_and_none_on_15() {
+        const SECRET: &str = "the vault code is 7319";
+        let p = crew("erase", &["alice", "bob", "carol", "old"]);
+        let (a, b, c, o) = (home(&p[0]), home(&p[1]), home(&p[2]), home(&p[3]));
+        let (secret, kept) = (lesson("L1", 1, SECRET), lesson("L2", 1, "prefer small commits"));
+        write(&a, "lessons.jsonl", &[secret.clone(), kept.clone()]);
+        let rule = json!({"id": "c1", "text": format!("never say {SECRET}"), "lesson": "L1", "by": "lead@x", "ms": 5, "source": "veto"}).to_string();
+        write(&a, borg::veto::FILE, std::slice::from_ref(&rule));
+        let mut alice = Node::bind(&p[0], LOCAL.parse().unwrap()).await.unwrap();
+        alice.speaks.tell = false;
+        let (bob, carol) = (Node::bind(&p[1], LOCAL.parse().unwrap()).await.unwrap(), Node::bind(&p[2], LOCAL.parse().unwrap()).await.unwrap());
+        let old = Node::open(&p[3], Some(LOCAL.parse().unwrap()), true, |x| x.alpns(vec![V15_ALPN.to_vec()])).await.unwrap();
+        let ticket = alice.ticket();
+        for n in [&bob, &carol] {
+            let (served, dialled) = tokio::join!(alice.accept(), n.sync(&ticket));
+            served.unwrap();
+            dialled.unwrap();
+        }
+        let (served, dialled) = tokio::join!(alice.accept(), old.dial(&ticket, &[], V15_ALPN, Vec::new()));
+        served.unwrap();
+        dialled.unwrap();
+        assert!([&b, &c, &o].iter().all(|h| holds(h, "lessons.jsonl", &secret) && holds(h, borg::veto::FILE, &rule)), "the lesson reached everyone");
+
+        borg::forget::apply(&a, &["L1"], "ann@example.com", borg::learn::now_ms()).unwrap();
+        assert!(holding(&a, SECRET).is_empty(), "{:?}", holding(&a, SECRET));
+        // Bob dials, Alice dials Carol: either way the erase moves and is applied after the session.
+        let (served, dialled) = tokio::join!(alice.accept(), bob.sync(&ticket));
+        served.unwrap();
+        assert_eq!(dialled.unwrap().erased, 2, "Bob erased L1 and its constraint c1");
+        let carol_ticket = carol.ticket();
+        let (served, dialled) = tokio::join!(carol.accept(), alice.sync(&carol_ticket));
+        assert_eq!(served.unwrap().erased, 2, "Carol erased L1 and its constraint c1");
+        dialled.unwrap();
+        for h in [&b, &c] {
+            assert_eq!(holding(h, SECRET), Vec::<PathBuf>::new(), "no file of {} holds it", h.display());
+            assert!(holds(h, "lessons.jsonl", &kept), "the rest stays");
+            assert!(borg::forget::Erased::read(h).unapplied().is_empty(), "applied");
+            assert!(!origin::load(h).contains_key(&lines::hash(&secret)), "no origin record kept for its line");
+            let text = std::fs::read_to_string(h.join(lines::ERASED)).unwrap();
+            assert_eq!(text.lines().filter(|l| borg::forget::travels(l, i64::MAX)).count(), 1, "the team's record, and this machine's own: {text}");
+        }
+        let own = std::fs::read_to_string(a.join(lines::ERASED)).unwrap();
+        let theirs = std::fs::read_to_string(b.join(lines::ERASED)).unwrap();
+        let alices_own = own.lines().find(|l| !borg::forget::travels(l, i64::MAX)).unwrap();
+        assert!(!theirs.contains(alices_own), "Alice's own record stays on her machine");
+
+        // Old, on borg/mesh/15, gets no erase and keeps the lesson; Alice refuses it when it offers it again.
+        let (served, dialled) = tokio::join!(alice.accept(), old.dial(&ticket, &[], V15_ALPN, Vec::new()));
+        let (served, _) = (served.unwrap(), dialled.unwrap());
+        assert!(holds(&o, "lessons.jsonl", &secret) && !o.join(lines::ERASED).exists(), "no erase reaches a /15 member");
+        assert!(served.rejected >= 1 && !holds(&a, "lessons.jsonl", &secret) && holding(&a, SECRET).is_empty(), "refused: {served:?}");
+        let uncarried = borg::forget::uncarried(&a);
+        let old_key = Identity::load_or_create(&o).unwrap().public();
+        assert_eq!(uncarried.iter().map(|u| u.members.clone()).collect::<Vec<_>>(), [vec![old_key]], "status names the /15 member");
+        for n in [alice, bob, carol, old] {
+            n.close().await;
+        }
+    }
+
+    /// Bob erases a lesson and reaches Alice, then leaves the team: Alice revokes him. Carol, not reached
+    /// yet, still gets the erase from Alice: it was stamped while Bob was a member (lines.rs `may_sign`, at
+    /// the stamp time), so Alice offers it and Carol stores and applies it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erase_still_travels_once_its_signer_is_revoked() {
+        const SECRET: &str = "the vault code is 7319";
+        let p = crew("erase-revoked", &["alice", "bob", "carol"]);
+        let (a, b, c) = (home(&p[0]), home(&p[1]), home(&p[2]));
+        let secret = lesson("L1", 1, SECRET);
+        for h in [&a, &b, &c] {
+            write(h, "lessons.jsonl", std::slice::from_ref(&secret));
+        }
+        let (alice, bob, carol) = (
+            Node::bind(&p[0], LOCAL.parse().unwrap()).await.unwrap(),
+            Node::bind(&p[1], LOCAL.parse().unwrap()).await.unwrap(),
+            Node::bind(&p[2], LOCAL.parse().unwrap()).await.unwrap(),
+        );
+        let ticket = alice.ticket();
+        borg::forget::apply(&b, &["L1"], "bob@example.com", borg::learn::now_ms()).unwrap();
+        let (served, dialled) = tokio::join!(alice.accept(), bob.sync(&ticket));
+        assert_eq!(served.unwrap().erased, 1, "Alice erased L1");
+        dialled.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let mut m = Membership::load(&a).unwrap().unwrap();
+        m.revoke(&Identity::load_or_create(&a).unwrap(), &Identity::load_or_create(&b).unwrap().public(), borg::learn::now_ms()).unwrap();
+        m.save(&a).unwrap();
+        let (served, dialled) = tokio::join!(alice.accept(), carol.sync(&ticket));
+        served.unwrap();
+        let r = dialled.unwrap();
+        assert_eq!((r.erased, r.refused_erases), (1, 0), "Carol got the erase and applied it: {r:?}");
+        assert_eq!(holding(&c, SECRET), Vec::<PathBuf>::new(), "no file of Carol's holds it");
+        for n in [alice, bob, carol] {
+            n.close().await;
+        }
+    }
+
+    /// Bob erases a lesson while an `observe` member, then Alice makes him a member: no erase reaches
+    /// her, since an observer writes no team's record (borg forget.rs `Plan::carries`), so a promotion
+    /// releases nothing, as Bob's dry run said.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_observers_erase_never_travels_once_it_is_promoted() {
+        const SECRET: &str = "the vault code is 7319";
+        let p = crew("erase-observer", &["alice", "bob"]);
+        let (a, b) = (home(&p[0]), home(&p[1]));
+        let secret = lesson("L1", 1, SECRET);
+        for h in [&a, &b] {
+            write(h, "lessons.jsonl", std::slice::from_ref(&secret));
+        }
+        let (alice_id, bob_key) = (Identity::load_or_create(&a).unwrap(), Identity::load_or_create(&b).unwrap().public());
+        let role = |r: &str| {
+            let mut m = Membership::load(&a).unwrap().unwrap();
+            m.invite(&alice_id, &bob_key, r).unwrap();
+            for h in [&a, &b] {
+                m.save(h).unwrap();
+            }
+        };
+        role("observe");
+        let dry = borg::forget::plan(&b, &["L1"]);
+        assert!(dry.out_of_reach.first().is_some_and(|l| l.contains("`observe` member")), "{:?}", dry.out_of_reach);
+        borg::forget::apply(&b, &["L1"], "bob@example.com", borg::learn::now_ms()).unwrap();
+        role("member");
+        let (alice, bob) = (Node::bind(&p[0], LOCAL.parse().unwrap()).await.unwrap(), Node::bind(&p[1], LOCAL.parse().unwrap()).await.unwrap());
+        let ticket = alice.ticket();
+        let (served, dialled) = tokio::join!(alice.accept(), bob.sync(&ticket));
+        let served = served.unwrap();
+        dialled.unwrap();
+        assert_eq!((served.erased, served.refused_erases), (0, 0), "nothing offered, nothing refused: {served:?}");
+        assert!(holds(&a, "lessons.jsonl", &secret), "Alice keeps the lesson");
+        assert!(!a.join(lines::ERASED).exists(), "and holds no erase of Bob's");
+        for n in [alice, bob] {
             n.close().await;
         }
     }
@@ -2607,6 +2887,39 @@ mod tests {
         assert!(holds(&b, borg::msg::FILE, &new));
         let after = node.cache.log(&path);
         assert!(Arc::as_ptr(&after) == at && after.contains(&lines::hash(&new)), "extended in place, not copied");
+        node.close().await;
+    }
+
+    /// An erase that removes a message after a session decided to take it, and before the session holds
+    /// the log's lock (a `borg memory forget --text --apply` here, or a peer's erase applied after another
+    /// session): the session decides under the lock again, so the line never comes back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_erased_between_the_decision_and_the_lock_is_not_stored() {
+        let (_, pb) = team("erased-race");
+        let b = home(&pb);
+        let alice = Identity::load_or_create(&b.join("alice")).unwrap();
+        let bob = Identity::load_or_create(&b).unwrap().public();
+        let now = borg::learn::now_ms();
+        let path = b.join(borg::msg::FILE);
+        let (gone, kept) = (
+            line_of(&alice.public(), "s1", &format!("r1@{bob}"), now - 2000, "the vault code is 7319").1,
+            line_of(&alice.public(), "s1", &format!("r1@{bob}"), now - 1000, "small commits").1,
+        );
+        let keep: BTreeMap<Hash, Signed> =
+            [&gone, &kept].into_iter().map(|l| (lines::hash(l), Signed { origin: Origin::new(&alice, &lines::hash(l), now), line: l.clone() })).collect();
+        let node = Node::bind(&pb, LOCAL.parse().unwrap()).await.unwrap();
+        let read = node.cache.log(&path);
+        let decided = stored(read.text(), &keep, now);
+        assert_eq!(decided.taken.len(), 2, "both decided as taken");
+        // The erase in between: its record names the line's hash (here as this machine's own, applied).
+        let record = json!({"kind": "erase", "ms": now, "by": "ann@x", "lessons": [], "episodes": [], "hashes": [crate::to_hex(&lines::hash(&gone))]});
+        append_lines(&b, lines::ERASED, &[record.to_string()]);
+        let mut report = Report::default();
+        node.store_messages(&path, keep, (read, decided), &members(&b).unwrap(), now, &mut report).unwrap();
+        assert!(!holds(&b, borg::msg::FILE, &gone), "the erased line is not appended back");
+        assert!(holds(&b, borg::msg::FILE, &kept), "the other is");
+        assert_eq!((report.received, report.rejected), (1, 1));
+        assert!(!origin::load(&b).contains_key(&lines::hash(&gone)), "no origin record for it");
         node.close().await;
     }
 
@@ -3075,18 +3388,23 @@ mod tests {
     fn older_protocols_are_every_version_below_the_spoken_ones() {
         let n = version(LEGACY_ALPN).expect("borg/mesh/<n>");
         assert_eq!(
-            (version(V13_ALPN), version(V14_ALPN), version(ALPN)),
-            (Some(n + 1), Some(n + 2), Some(n + 3)),
-            "this protocol, 0.6's, 0.4.0's and 0.3.0's are the four spoken"
+            (version(V13_ALPN), version(V14_ALPN), version(V15_ALPN), version(ALPN)),
+            (Some(n + 1), Some(n + 2), Some(n + 3), Some(n + 4)),
+            "this protocol, 0.7's to 0.13's, 0.6's, 0.4.0's and 0.3.0's are the five spoken"
         );
-        assert!(spoken(ALPN) && spoken(V14_ALPN) && spoken(V13_ALPN) && spoken(LEGACY_ALPN));
-        assert_eq!((reads(ALPN), reads(V14_ALPN), reads(V13_ALPN), reads(LEGACY_ALPN)), (2, 2, 1, 0));
+        assert!(spoken(ALPN) && spoken(V15_ALPN) && spoken(V14_ALPN) && spoken(V13_ALPN) && spoken(LEGACY_ALPN));
+        assert_eq!((reads(ALPN), reads(V15_ALPN), reads(V14_ALPN), reads(V13_ALPN), reads(LEGACY_ALPN)), (2, 2, 2, 1, 0));
         let o = older();
         let below = format!("borg/mesh/{}", n - 1);
         assert_eq!((o.len(), o[0].as_slice(), o[o.len() - 1].as_slice()), (n as usize - 1, below.as_bytes(), b"borg/mesh/1".as_slice()));
         assert!(o.iter().all(|a| !spoken(a)));
         assert_eq!(synced(ALPN).filter(|f| *f != PLAYBOOKS).collect::<Vec<_>>(), SYNCED, "every synced log, in order");
-        assert_eq!(synced(ALPN).collect::<Vec<_>>(), [&OLD_SYNCED[..], &[borg::msg::FILE, lines::ABSORBED]].concat(), "0.6's list, then the absorbs");
+        assert_eq!(
+            synced(ALPN).collect::<Vec<_>>(),
+            [&OLD_SYNCED[..], &[borg::msg::FILE, lines::ABSORBED, lines::ERASED]].concat(),
+            "0.6's list, then the absorbs, then the erases"
+        );
+        assert_eq!(synced(V15_ALPN).collect::<Vec<_>>(), [&OLD_SYNCED[..], &[borg::msg::FILE, lines::ABSORBED]].concat(), "0.7's list, in its order");
         assert_eq!(synced(V14_ALPN).collect::<Vec<_>>(), [&OLD_SYNCED[..], &[borg::msg::FILE]].concat(), "0.6's list, in its order");
         assert_eq!(synced(V13_ALPN).collect::<Vec<_>>(), synced(V14_ALPN).collect::<Vec<_>>(), "0.4.0's list is 0.6's");
         assert_eq!(synced(LEGACY_ALPN).collect::<Vec<_>>(), OLD_SYNCED, "0.3.0's list, in its order");
@@ -3424,7 +3742,7 @@ mod tests {
     /// `offered` of the log at `path` as read now, under the records of its store, owned.
     fn offered_now(path: &Path, m: &Membership, now: i64, v1: bool) -> BTreeMap<Hash, String> {
         let home = path.parent().unwrap();
-        offered(path, Arc::new(Snapshot::read(path)), &Index::read(home), m, now, v1).iter().map(|(h, l)| (*h, l.to_string())).collect()
+        offered(path, Arc::new(Snapshot::read(path)), &Index::read(home), m, &Deny::default(), now, v1).iter().map(|(h, l)| (*h, l.to_string())).collect()
     }
 
     /// Oracle: `offered`, reading the log once, offers what it offered before: a message log with a
@@ -3515,8 +3833,8 @@ mod tests {
         let (cache, log) = (Cache::default(), a.join("lessons.jsonl"));
         let mut m = members(&a).unwrap();
         let check = |what: &str, m: &Membership| {
-            let from_cache = offered_from(&cache, &a, &log, m, now, false);
-            let whole = offered(&log, Arc::new(Snapshot::read(&log)), &Index::read(&a), m, now, false);
+            let from_cache = offered_from(&cache, &a, &log, m, &Deny::default(), now, false);
+            let whole = offered(&log, Arc::new(Snapshot::read(&log)), &Index::read(&a), m, &Deny::default(), now, false);
             let owned = |o: &Offered| o.iter().map(|(h, l)| (*h, l.to_string())).collect::<BTreeMap<_, _>>();
             assert_eq!(owned(&from_cache), owned(&whole), "{what}");
         };
@@ -3898,7 +4216,7 @@ mod tests {
         n.stamp()?;
         let mut report = Report::default();
         for file in OLD_SYNCED {
-            n.reconcile(dialler, tx, rx, &home.join(file), &mine, false, &mut report).await?;
+            n.reconcile(dialler, tx, rx, &home.join(file), (&mine, &Deny::default()), false, &mut report).await?;
         }
         let ids = ["g1", "g1", "Bad Id"].map(String::from).to_vec();
         let Msg::Goals { ids: theirs } = swap(dialler, tx, rx, Msg::Goals { ids }).await? else { return Err(SyncError::Expected("goals")) };
@@ -4201,6 +4519,59 @@ mod tests {
         want.sort();
         assert_eq!(holders, want, "exactly the two replicas hold it");
         alice.close().await;
+    }
+
+    /// An excerpt that names an episode an erase here names (a session of that episode attached it
+    /// later, on a member that has not applied the erase: new bytes, so no record names its hash) is
+    /// stored neither from an author's replica offer nor from an ask's answer, as borg notes.rs
+    /// `append_reasoning` writes none; and a node that holds one offers and answers none of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_excerpt_of_an_erased_episode_is_neither_replicated_nor_answered() {
+        let p = crew("erased-excerpt", &["alice", "bob", "carol"]);
+        let (a, b, c) = (home(&p[0]), home(&p[1]), home(&p[2]));
+        // This machine's own record of the erase (it names the episodes; the team's does not).
+        let erased = |by: &str| {
+            json!({"kind": "erase", "ms": 1, "by": by, "lessons": ["L1"], "episodes": [{"id": "E1", "session": "s-9", "ms": 1, "words": 7}], "hashes": []})
+                .to_string()
+        };
+        let excerpt = |commit: &str, episode: &str| {
+            json!({"kind": "reasoning", "commit": commit, "repo": "work", "session": "s-9", "task": "fix the race", "proposal": "take the lock first",
+                "episodes": [episode], "ms": 2})
+            .to_string()
+        };
+        // Alice has not applied the erase; Bob and Carol have, and Bob still holds an excerpt of it.
+        write(&b, lines::ERASED, &[erased("bob@x")]);
+        write(&c, lines::ERASED, &[erased("carol@x")]);
+        let (late, kept, his) = (excerpt("aaaaaaaaaa", "E1"), excerpt("bbbbbbbbbb", "E2"), excerpt("cccccccccc", "E1"));
+        write(&a, REASONING, &[late.clone(), kept.clone()]);
+        write(&b, REASONING, std::slice::from_ref(&his));
+        let (alice, bob, carol) = (
+            Node::bind(&p[0], LOCAL.parse().unwrap()).await.unwrap(),
+            Node::bind(&p[1], LOCAL.parse().unwrap()).await.unwrap(),
+            Node::bind(&p[2], LOCAL.parse().unwrap()).await.unwrap(),
+        );
+        // Three members: each excerpt's two replicas are the other two.
+        let ta = alice.ticket();
+        let (served, synced) = tokio::join!(alice.accept(), bob.sync(&ta));
+        served.unwrap();
+        assert_eq!(synced.unwrap().rejected, 1, "the erased episode's excerpt, refused");
+        assert!(holds(&b, REASONING, &kept) && !holds(&b, REASONING, &late), "Bob replicates the other excerpt alone");
+        assert!(!holds(&a, REASONING, &his), "Bob gives his to no replica that wants it");
+        // Carol asks Alice for it by commit: a replica's offer and the answer, both refused.
+        let ask = ["aaaaaaaaaa".to_string()];
+        let (served, fetched) = tokio::join!(alice.accept(), carol.fetch(&ta, &ask));
+        assert_eq!(served.unwrap().answered, 1, "Alice, who has not applied the erase, answers");
+        assert_eq!(fetched.unwrap().rejected, 2);
+        assert!(!holds(&c, REASONING, &late) && holds(&c, REASONING, &kept));
+        // Alice asks Bob for his: he answers none of it.
+        let tb = bob.ticket();
+        let ask = ["cccccccccc".to_string()];
+        let (served, fetched) = tokio::join!(bob.accept(), alice.fetch(&tb, &ask));
+        assert_eq!((served.unwrap().answered, fetched.unwrap().received), (0, 0));
+        assert!(!holds(&a, REASONING, &his));
+        for n in [alice, bob, carol] {
+            n.close().await;
+        }
     }
 
     /// With the default bind (0.0.0.0) no ticket says 0.0.0.0, and the listener remembers the

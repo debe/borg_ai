@@ -159,7 +159,7 @@ process loaded at its first such session and loads again only when the model's f
 session that quarantined lines: a revoked member's lessons leave the index with it. A session that
 brought neither (usage, outcomes, messages) leaves the index alone.
 
-**What travels.** Six logs, each line signed by the machine that wrote it and quarantined when that
+**What travels.** Seven logs, each line signed by the machine that wrote it and quarantined when that
 machine is revoked:
 
 - **Lessons.** Raw episodes stay where they were captured, so each is learned exactly once.
@@ -190,22 +190,38 @@ machine is revoked:
   another kind, a duplicate field, or a time more than a minute ahead of the receiver's clock is
   refused. A private collective (`share: local`) never syncs, so its absorbs stay
   on the machine.
+- **Erases** (`borg memory forget --apply`, `erased.jsonl`): the team's record of each erase, which
+  lessons and constraints it took and the hashes of the synced lines it removed, never their text. Each
+  member that receives one erases the same lessons and constraints from its own store after the session, and removes the
+  synced lines of those hashes ([Privacy on the mesh](#privacy-on-the-mesh)). A record received from a
+  peer must be one Borg writes for the team: the record's fields and no other, at least one id or one
+  hash (an erase by text may take a message and no lesson), each id at most 128 characters of
+  letters, digits and `-_#.`, no episode, nothing of the erasing machine's own, a time at most a minute
+  ahead of the receiver's clock, signed by a member whose role is not `observe` now (or one revoked
+  since, stamped before its revocation: the stamp is the signer's own claim, see
+  Revocation under [How a sync works](#how-a-sync-works)); any other is
+  refused, and one from an `observe` member is counted too (`borg mesh sync` prints "refused N (M erases
+  by an observer)"). An `observe` member writes no team's record, so none of its erases travels, also
+  once it is made a writer.
 
 Beside the logs, each session tells the other machines which sessions run where (shown by `borg top`,
 kept a day at most), and reasoning excerpts go to two members chosen by hash, so the "why" survives
 its author going offline.
 
-**Versions.** This release speaks `borg/mesh/15`: `borg/mesh/14`'s session with the absorbs as its
-last log. It still syncs with a 0.6 peer (`borg/mesh/14`), which syncs everything it synced before;
-absorbs do not reach it, and its machines deliver an absorbed lesson until they upgrade. Since
+**Versions.** This release speaks `borg/mesh/16`: `borg/mesh/15`'s session with the erases as its
+last log. It still syncs with a 0.7 to 0.13 peer (`borg/mesh/15`), which syncs everything it synced
+before; erases do not reach it, so it keeps the erased lessons and offers them again, which this node
+refuses ([Privacy on the mesh](#privacy-on-the-mesh)). It still syncs with a 0.6 peer
+(`borg/mesh/14`), which gets neither absorbs nor erases; its machines deliver an absorbed lesson until
+they upgrade. Since
 `borg/mesh/14`, messages keep their whole text and carry `seen` lines. It still syncs with a 0.4 or
 0.5 peer (`borg/mesh/13`), which gets only what it can read: the messages of at most 1,000
 characters, no `seen` line, and at most one tell or ask per sender and recipient every 10 minutes, as
-0.5.0 paced them. Longer messages do not reach it: upgrade it. It also still syncs with a 0.3 peer
-(`borg/mesh/12`), but messages and absorbs do not reach that peer. Peers on `borg/mesh/11` and
+0.5.0 paced them. Longer messages do not reach it, nor do absorbs or erases: upgrade it. It also still
+syncs with a 0.3 peer (`borg/mesh/12`), but messages, absorbs and erases do not reach that peer. Peers on `borg/mesh/11` and
 earlier do not sync at all. Such a session ends at the handshake with a line in
 `borg mesh serve`'s log, and `borg doctor` warns
-("peer <key> speaks borg/mesh/5, this node borg/mesh/15: nothing syncs with it; upgrade it") until a
+("peer <key> speaks borg/mesh/5, this node borg/mesh/16: nothing syncs with it; upgrade it") until a
 session with it completes or it leaves the member list. The old node's log gets the same line from its
 side ("… upgrade this node"). The other way round, a newer member that no longer speaks this node's
 protocol agrees on it at the handshake and closes the session with that line; this node reads the line
@@ -222,7 +238,15 @@ member that leaves the member list leaves the file too. `borg doctor` reads it: 
 protocol is a warning with what it misses ("mesh team: bob@x runs older than 0.7 on borg/mesh/14:
 /15: absorbs (absorbed.jsonl) don't sync with members on /14 or older; …"), and a member on a newer
 borg is listed ("… runs borg 0.8.0 (borg/mesh/15), this node 0.7.0": the protocol is the one the
-session agreed on).
+session agreed on). Each erase the members on `borg/mesh/15` or older have not carried is a warning
+of its own in `borg doctor` and a line in `borg status`, and the web page's update banner adds it to
+each such member ("mesh team: erase of
+L1 by ann@x (3d ago): not carried by 1 member(s) on borg/mesh/15 or older (bob@x); they keep its lines
+and offer them again, which this node refuses: on their machine, update with `borg update` (borg 0.7 or
+newer), else …"). A member counts by the protocol of its last completed session with this node; this
+machine's own records (the episodes' keys, the ids of personal lessons never on the team) are never counted, nor, on an `observe` member, a
+team's record it wrote while it was a writer (every member refuses those now), and a tombstone is no
+erase.
 
 **The announcement.** When a session agrees on an older protocol than the node's own, the newer node
 tells the collective once: a tell to `all` from its engineer, starting with
@@ -243,7 +267,13 @@ announcement, `borg doctor` and `borg status` quote it. Every protocol bump adds
 fails without it.
 
 **Revocation.** `borg mesh revoke <key>` re-signs the member list. Every peer that has it refuses the key
-and drops lines it stamped after the revocation; earlier contributions stay. A revoked machine's
+and drops lines it stamped after the revocation; earlier contributions stay. A line's stamp is the
+time its signer wrote on it, not proof of when it was signed: a revoked machine can still sign a line
+stamped before its revocation. Every member that has the new list takes such a line from a member that
+has not received it yet, which takes it from the revoked machine. For an erase record that is permanent:
+every member erases what it names, and nothing undoes an erase. So revoke a machine as soon as it is
+lost or leaves, and let the new member list reach every member (a `borg mesh sync` with each) before
+any of them syncs with that machine again. A revoked machine's
 pause, resume or veto stops counting at the next sync, and so does one from a machine that lost its
 steering role.
 
@@ -275,10 +305,39 @@ use the same setting; `join` copies the admin's.
 the collective they were learned in, is local: the mesh never offers, signs or accepts it, so a
 teammate's machine never holds it. Only a tombstone in `lessons.jsonl` syncs, when one of your own team
 lessons became personal: it hides the lesson from delivery, but the lesson's older versions keep its text
-on every peer. [`borg memory forget`](learning.md#forgetting) removes the text from one machine's store; its record
-stays on that machine for now, and carrying an erase to the members (`borg/mesh/16`) is still to come
-([roadmap](roadmap.md)). Until then the peers keep the erased lines, and the next sync brings them
-back: stop the mesh on every member and erase on each ([What it cannot reach](learning.md#what-it-cannot-reach)). Nothing moves between
+on every peer.
+
+**Erases travel.** [`borg memory forget --apply`](learning.md#forgetting) removes the text from this
+machine's store and writes two records without text: this machine's own, and, for the team's lessons and
+constraints and the synced lines it removed, the team's, which syncs (`erased.jsonl`, `borg/mesh/16`).
+Each member that receives it erases the same lessons, every version, with their episodes and
+constraints (and its personal lessons learned from those episodes, never a team lesson the record does
+not name, nor a personal lesson a constraint was ratified from, whose constraint the members keep), after the session in which it arrived, removes the synced lines whose hashes it names (a
+message `--text` took, say, and with a veto sent to one of its drones the episode it made of it, alone,
+while the message is held), and
+from then on neither stores nor offers a line by those hashes, stores no version of those lessons by
+their ids, whoever offers it, and offers none until it applied the erase (once applied, it holds none).
+Nor does it store, replicate or answer a `borg notes fetch` with a reasoning excerpt that names an episode
+its own record of the erase names (one that session attached later has new bytes); a member that held
+no line of the lesson learns no episode from the team's record, and refuses such an excerpt by its hash
+alone ([What it cannot reach](learning.md#what-it-cannot-reach)).
+An erase that stops midway, received or your own, is finished after the next session; one by text
+only by the same command again ([By text](learning.md#by-text)). A lesson is named in the team's
+record only when a line of it is in the team's `lessons.jsonl` there: a personal lesson that was never on
+the team keeps its id on this machine, while one withdrawn from the team (`borg reach` to personal, or
+learned into a team lesson that was yours alone) has a tombstone there, so its id travels and the members
+erase the team versions they still hold; the dry run names it among the lessons that travel. The
+episodes' keys, the ids of personal lessons never on the team and the outcome log's length stay in this
+machine's own record. A member on `borg/mesh/15` or older gets no erase and keeps the lines: upgrade it
+([Versions](#how-a-sync-works)); until then it offers them again and every upgraded member refuses
+them. An erase from a member with the `observe` role is refused (one it signed before it was made
+`observe` too, until it is made a writer again or revoked: then the members that hold it offer it
+again), and an `observe` member writes none; one stamped before its signer was revoked still
+travels. That stamp is the signer's own claim, so a revoked machine that reaches a member that has
+not yet received the revocation can get an erase it stamped with an earlier time to every member, and
+the erase is permanent (Revocation under [How a sync works](#how-a-sync-works)). The records never expire. What an
+erase reaches on other machines stops there: the transcripts of the sessions the lesson was delivered
+to, and anything outside borg ([What it cannot reach](learning.md#what-it-cannot-reach)). Nothing moves between
 collectives over the mesh either; `borg move` crosses on your word, on this machine
 ([Who hears a lesson](configuration.md#who-hears-a-lesson)).
 
