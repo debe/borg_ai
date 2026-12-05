@@ -23,6 +23,7 @@ What changed in each release and what you need to do about it. The details live 
 
 ### Fixed
 
+- The dashboard no longer shows `OFFLINE` in Firefox while waiting for the first live update.
 - The mesh's records of peers' versions, protocols and sync times get a temporary name per write, so
   concurrent sessions no longer write through one temporary file.
 

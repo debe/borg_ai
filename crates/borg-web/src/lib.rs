@@ -28,7 +28,7 @@ use axum::routing::{get, post};
 use borg::collective::{self, Route, Share};
 use borg::names::Book;
 use borg::{absorb, conscience, install, learn, memory, memory_export, msg, outcome, presence, protocol, stats, top, update};
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 
 pub mod learning;
 mod mesh;
@@ -798,11 +798,14 @@ async fn events(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response 
             last = now;
         }
     });
+    // Firefox waits for body bytes before opening EventSource. A comment connects it even when the
+    // store is quiet, without asking the client to refresh any views.
+    let stream = futures_util::stream::once(async { Ok(Event::default().comment("connected")) }).chain(stream);
     let mut stop = app.stop.clone();
     let stream = stream.take_until(async move {
         let _ = stop.wait_for(|s| *s).await;
     });
-    Sse::new(Box::pin(stream) as std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
 }
 
 /// The built Leptos client (dist/, built from ui/, see ui/README.md).
@@ -886,6 +889,31 @@ pub async fn publish(minds: Vec<Mind>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn event_stream_connects_immediately_on_a_quiet_store() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use futures_util::FutureExt;
+        use tower::ServiceExt;
+
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let app = Arc::new(App {
+            minds: vec![Mind { name: "quiet".into(), home: std::env::temp_dir().join(format!("borg-web-events-{}", std::process::id())), share: Share::Local }],
+            first: "quiet".into(),
+            cwd: String::new(),
+            stop: stopping,
+        });
+        let request = Request::builder().uri("/api/events?c=quiet").header(header::HOST, "127.0.0.1").body(Body::empty()).unwrap();
+        let response = router(app).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let mut body = response.into_body().into_data_stream();
+        let initial = body.next().now_or_never().expect("EventSource needs bytes before the first update").unwrap().unwrap();
+        assert!(initial.starts_with(b":") && initial.ends_with(b"\n\n"), "{initial:?}");
+        stop.send(true).unwrap();
+        assert!(matches!(body.next().now_or_never(), Some(None)));
+    }
 
     /// `/api/lessons` as it was built before [`LessonRow`]: a `json!` object per lesson, sorted as values.
     /// The reference the borrowed rows must match byte for byte.
