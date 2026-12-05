@@ -333,8 +333,8 @@ pub mod engine {
 
     use seekstorm::commit::Commit;
     use seekstorm::index::{
-        AccessType, Close, Clustering, Document, DocumentCompression, FrequentwordType, IndexDocuments, IndexMetaObject, LexicalSimilarity, NgramSet,
-        SchemaField, StemmerType, StopwordType, TokenizerType, create_index, open_index,
+        AccessType, Close, Clustering, Document, DocumentCompression, FieldType, FrequentwordType, IndexDocuments, IndexMetaObject, LexicalSimilarity,
+        NgramSet, SchemaField, StemmerType, StopwordType, TokenizerType, create_index, open_index,
     };
     use seekstorm::search::{QueryRewriting, QueryType, ResultType, Search, SearchMode};
     use seekstorm::vector::{Embedding, Inference, Precision, Quantization};
@@ -383,25 +383,32 @@ pub mod engine {
     }
 
     impl Embedder {
-        pub fn load(dir: &Path) -> Result<Embedder, String> {
-            let json = std::fs::read_to_string(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer: {e}"))?;
+        /// The embedder of the model in `dir`.
+        ///
+        /// # Errors
+        ///
+        /// `TokenizerFile`/`Tokenizer` when `tokenizer.json` cannot be read or parsed, `ModelFile` and
+        /// `Safetensors` when `model.safetensors` cannot be opened, mapped or read, `NoEmbeddings` or
+        /// `UnsupportedEmbeddings` when it holds no usable embedding matrix.
+        pub fn load(dir: &Path) -> Result<Embedder, VectorsError> {
+            let json = std::fs::read_to_string(dir.join("tokenizer.json")).map_err(VectorsError::TokenizerFile)?;
             let tokenizer = match super::unigram::Unigram::parse(&json) {
                 Some(u) => Tok::Fast(u),
-                None => Tok::Full(json.parse().map_err(|e| format!("tokenizer: {e}"))?),
+                None => Tok::Full(json.parse().map_err(VectorsError::Tokenizer)?),
             };
-            let file = File::open(dir.join("model.safetensors")).map_err(|e| format!("model: {e}"))?;
+            let file = File::open(dir.join("model.safetensors")).map_err(VectorsError::ModelFile)?;
             // SAFETY: `Mmap::map` is unsafe because the mapping aliases the file: a write to it through
             // another handle would change bytes behind `&[u8]`, and a truncation would make reads SIGBUS.
             // Borg never writes `model.safetensors` in place: `fetch` downloads into `.part` and renames it
             // over the old file, so a mapping keeps the old inode intact. Only an outside in-place rewrite
             // or truncation of the model breaks this, which borg does not guard against. Every read goes
             // through `self.map.get(range)` (`value`), so a corrupt header cannot read past the mapping.
-            let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("model: {e}"))?;
-            let (header, meta) = safetensors::SafeTensors::read_metadata(&map).map_err(|e| format!("model: {e}"))?;
+            let map = unsafe { memmap2::Mmap::map(&file) }.map_err(VectorsError::ModelFile)?;
+            let (header, meta) = safetensors::SafeTensors::read_metadata(&map).map_err(VectorsError::Safetensors)?;
             let tensor = |name: &str| meta.info(name).map(|i| Tensor { dtype: i.dtype, shape: i.shape.clone(), start: 8 + header + i.data_offsets.0 });
-            let embeddings = tensor("embeddings").or_else(|| tensor("0")).or_else(|| tensor("embedding.weight")).ok_or("model: no embeddings tensor")?;
+            let embeddings = tensor("embeddings").or_else(|| tensor("0")).or_else(|| tensor("embedding.weight")).ok_or(VectorsError::NoEmbeddings)?;
             if embeddings.shape.len() != 2 || size(embeddings.dtype).is_none() {
-                return Err("model: unsupported embeddings tensor".into());
+                return Err(VectorsError::UnsupportedEmbeddings);
             }
             let config: Value = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
             let unk = match &tokenizer {
@@ -551,8 +558,8 @@ pub mod engine {
         }
     }
 
-    fn runtime() -> Result<tokio::runtime::Runtime, String> {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())
+    fn runtime() -> Result<tokio::runtime::Runtime, VectorsError> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(VectorsError::Runtime)
     }
 
     /// An advisory lock beside the index (`vectors.lock`): exclusive while writing, shared while reading.
@@ -589,6 +596,35 @@ pub mod engine {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(test)]
+    #[test]
+    fn the_schema_is_the_one_the_index_was_always_built_with() {
+        let old: Vec<SchemaField> = serde_json::from_str(
+            r#"[{"field":"vector","field_type":"Json","store":false,"index_lexical":false,"index_vector":true},
+                {"field":"id","field_type":"Text","store":true,"index_lexical":false,"index_vector":false}]"#,
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(schema()).unwrap(), serde_json::to_value(old).unwrap());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn errors_keep_the_text_borg_vectors_printed() {
+        let dir = std::env::temp_dir().join(format!("borg-vectors-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = Embedder::load(&dir).err().unwrap();
+        assert!(matches!(load, VectorsError::TokenizerFile(_)) && load.to_string().starts_with("tokenizer: "), "{load}");
+        let lessons = dir.join("lessons.jsonl");
+        let status = status(&lessons, &dir).unwrap_err();
+        assert_eq!(status.to_string(), format!("none at {} (`borg vectors --rebuild`)", super::index_dir(&lessons).display()));
+        let parity = parity(&dir, &[]).unwrap_err();
+        assert!(matches!(&parity, VectorsError::Io { path, .. } if path.ends_with("tokenizer.json")), "{parity:?}");
+        let download = VectorsError::Download { name: "model.safetensors", got: "".into(), want: "abc" };
+        assert_eq!(download.to_string(), "model.safetensors: download failed or sha256 mismatch (got , want abc)");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn read_manifest(index: &Path) -> Option<Manifest> {
         serde_json::from_str(&std::fs::read_to_string(index.join(MANIFEST)).ok()?).ok()
     }
@@ -597,7 +633,11 @@ pub mod engine {
     /// best first. It loads the embedder for this one call and leaks it (`mem::forget`: a hook process
     /// ends right after, and freeing the vocabulary would only cost time): never call it in a loop, or
     /// twice in a process; `query_scored` with `Embedder::shared` loads it once.
-    pub fn query(index: &Path, model: &Path, text: &str, n: usize) -> Result<Vec<String>, String> {
+    ///
+    /// # Errors
+    ///
+    /// As `Embedder::load` and `query_scored`.
+    pub fn query(index: &Path, model: &Path, text: &str, n: usize) -> Result<Vec<String>, VectorsError> {
         let t = std::time::Instant::now();
         let embedder = Embedder::load(model)?;
         let loaded = t.elapsed();
@@ -628,7 +668,11 @@ pub mod engine {
         /// daemon's sessions, `update`), share one load. A changed model (`fetch` renames new files in) is
         /// loaded again and replaces the old one, which is freed when its last user lets go of it. The stats
         /// are taken before the load, so a file replaced during it is loaded again at the next call.
-        pub fn shared(dir: &Path) -> Result<Arc<Embedder>, String> {
+        ///
+        /// # Errors
+        ///
+        /// As `Embedder::load`, when the model is not loaded yet or changed.
+        pub fn shared(dir: &Path) -> Result<Arc<Embedder>, VectorsError> {
             let marks = marks(dir);
             let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, _, e)) = loaded.iter().find(|(d, m, _)| d == dir && *m == marks) {
@@ -649,7 +693,12 @@ pub mod engine {
 
     /// `query` with a loaded `embedder` (`Embedder::shared`): the hits with their scores, the dot
     /// product of normalised vectors (the cosine), best first, at most `n`; ids once each.
-    pub fn query_scored(embedder: &Embedder, index: &Path, model: &Path, text: &str, n: usize) -> Result<Vec<(String, f32)>, String> {
+    ///
+    /// # Errors
+    ///
+    /// `IndexBusy` while an update holds the index longer than the wait, `NoManifest` and `OtherModel`
+    /// when the index is missing or another model's, `Runtime` and `Index` when the search cannot run.
+    pub fn query_scored(embedder: &Embedder, index: &Path, model: &Path, text: &str, n: usize) -> Result<Vec<(String, f32)>, VectorsError> {
         // A write (after `borg learn`) takes well under a second: wait briefly rather than give up.
         let _lock = (0..15)
             .find_map(|i| {
@@ -658,17 +707,17 @@ pub mod engine {
                 }
                 lock(index, false, false)
             })
-            .ok_or("index is being written")?;
-        let manifest = read_manifest(index).ok_or("no manifest")?;
+            .ok_or(VectorsError::IndexBusy)?;
+        let manifest = read_manifest(index).ok_or(VectorsError::NoManifest)?;
         if manifest.model != identity(model) {
-            return Err("index was built with another model".into());
+            return Err(VectorsError::OtherModel);
         }
         let t = std::time::Instant::now();
         let v = embedder.embed(text);
         let embedded = t.elapsed();
         let _quiet = Quiet::new();
         runtime()?.block_on(async {
-            let idx = open_index(index).await?;
+            let idx = open_index(index).await.map_err(at_index(index))?;
             let r = idx
                 .search(
                     String::new(),
@@ -709,9 +758,14 @@ pub mod engine {
     /// change or `rebuild` rebuilds it (into a fresh directory, swapped in under the lock). The number of
     /// lessons embedded. The model is the process's (`Embedder::shared`), loaded only when there is
     /// something to embed.
-    pub fn update(lessons: &Path, model: &Path, rebuild: bool) -> Result<usize, String> {
+    ///
+    /// # Errors
+    ///
+    /// `Lock` when the index cannot be locked, `Embedder::load`'s errors, `Io` when the index directory or
+    /// its manifest cannot be written, `Index` when SeekStorm cannot create or open the index.
+    pub fn update(lessons: &Path, model: &Path, rebuild: bool) -> Result<usize, VectorsError> {
         let index = super::index_dir(lessons);
-        let _lock = lock(&index, true, true).ok_or("cannot lock the index")?;
+        let _lock = lock(&index, true, true).ok_or(VectorsError::Lock)?;
         let current: Vec<conscience::Challenge> = conscience::load_unweighted(lessons, None);
         let wanted: BTreeMap<String, String> = current.iter().map(|c| (c.id.clone(), hash(&lesson_text(c)))).collect();
         let old = read_manifest(&index).filter(|_| !rebuild && super::model::built_with(lessons, model) == Some(true));
@@ -737,33 +791,36 @@ pub mod engine {
         runtime()?.block_on(async {
             let idx = if fresh {
                 let _ = std::fs::remove_dir_all(&target);
-                std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-                create_index(&target, meta(manifest.dims), &schema(), &Vec::new(), crate::vectors::SEGMENT_BITS, true, Some(1)).await?
+                std::fs::create_dir_all(&target).map_err(at(&target))?;
+                create_index(&target, meta(manifest.dims), &schema(), &Vec::new(), crate::vectors::SEGMENT_BITS, true, Some(1))
+                    .await
+                    .map_err(at_index(&target))?
             } else {
-                open_index(&target).await?
+                open_index(&target).await.map_err(at_index(&target))?
             };
             idx.index_documents(docs).await;
             idx.commit().await;
             idx.close().await;
-            Ok::<(), String>(())
+            Ok::<(), VectorsError>(())
         })?;
         for c in &add {
             manifest.lessons.insert(c.id.clone(), wanted[&c.id].clone());
         }
-        std::fs::write(target.join(MANIFEST), serde_json::to_string(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let manifest_path = target.join(MANIFEST);
+        std::fs::write(&manifest_path, serde_json::to_string(&manifest)?).map_err(at(&manifest_path))?;
         if fresh {
             let _ = std::fs::remove_dir_all(&index);
-            std::fs::rename(&target, &index).map_err(|e| e.to_string())?;
+            std::fs::rename(&target, &index).map_err(at(&index))?;
         }
         Ok(add.len())
     }
 
+    /// The vector field (indexed, not stored) and the lesson id (stored, not indexed).
     fn schema() -> Vec<SchemaField> {
-        serde_json::from_str(
-            r#"[{"field":"vector","field_type":"Json","store":false,"index_lexical":false,"index_vector":true},
-                {"field":"id","field_type":"Text","store":true,"index_lexical":false,"index_vector":false}]"#,
-        )
-        .expect("schema")
+        let field = |name: &str, store, index_vector, field_type| {
+            SchemaField::new(name.into(), store, false, index_vector, field_type, false, false, 1.0, false, false)
+        };
+        vec![field("vector", false, true, FieldType::Json), field("id", true, false, FieldType::Text)]
     }
 
     fn meta(dims: usize) -> IndexMetaObject {
@@ -787,9 +844,13 @@ pub mod engine {
     }
 
     /// One line per fact: the index's size and how many lessons lack a current vector.
-    pub fn status(lessons: &Path, model: &Path) -> Result<String, String> {
+    ///
+    /// # Errors
+    ///
+    /// `NoIndex` when the store has no index (no manifest).
+    pub fn status(lessons: &Path, model: &Path) -> Result<String, VectorsError> {
         let index = super::index_dir(lessons);
-        let m = read_manifest(&index).ok_or(format!("none at {} (`borg vectors --rebuild`)", index.display()))?;
+        let Some(m) = read_manifest(&index) else { return Err(VectorsError::NoIndex(index)) };
         let current = conscience::load_unweighted(lessons, None);
         let stale = current.iter().filter(|c| m.lessons.get(&c.id) != Some(&hash(&lesson_text(c)))).count();
         let other = if super::model::built_with(lessons, model) == Some(false) { " (built with another model: `borg vectors --rebuild`)" } else { "" };
@@ -798,13 +859,19 @@ pub mod engine {
 
     /// The offline check of the fast Unigram path (unigram.rs): the token ids of each text against
     /// `tokenizers` itself. (texts with identical ids, texts compared, the first text that differs)
-    pub fn parity(model: &Path, texts: &[String]) -> Result<(usize, usize, Option<String>), String> {
-        let json = std::fs::read_to_string(model.join("tokenizer.json")).map_err(|e| e.to_string())?;
-        let fast = super::unigram::Unigram::parse(&json).ok_or("not a Unigram tokenizer")?;
-        let full: tokenizers::Tokenizer = json.parse().map_err(|e| format!("{e}"))?;
+    ///
+    /// # Errors
+    ///
+    /// `Io` when `tokenizer.json` cannot be read, `NotUnigram` when it is no Unigram model, `Tokens` when
+    /// `tokenizers` cannot parse it or encode a text.
+    pub fn parity(model: &Path, texts: &[String]) -> Result<(usize, usize, Option<String>), VectorsError> {
+        let path = model.join("tokenizer.json");
+        let json = std::fs::read_to_string(&path).map_err(at(&path))?;
+        let fast = super::unigram::Unigram::parse(&json).ok_or(VectorsError::NotUnigram)?;
+        let full: tokenizers::Tokenizer = json.parse().map_err(VectorsError::Tokens)?;
         let (mut same, mut first) = (0, None);
         for t in texts {
-            let want = full.encode_fast(t.as_str(), false).map_err(|e| e.to_string())?.get_ids().to_vec();
+            let want = full.encode_fast(t.as_str(), false).map_err(VectorsError::Tokens)?.get_ids().to_vec();
             if fast.ids(t).as_deref() == Some(want.as_slice()) {
                 same += 1;
             } else if first.is_none() {
@@ -817,8 +884,13 @@ pub mod engine {
     /// Download the model's files at the pinned revision into `dir`, each checked against its sha256
     /// before it replaces anything (curl; never called by a hook).
     /// `base` is a mirror serving the same files (`BORG_VECTOR_URL`); None: Hugging Face.
-    pub fn fetch(dir: &Path, base: Option<&str>) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    ///
+    /// # Errors
+    ///
+    /// `Io` when `dir` or a file in it cannot be written, `Curl` when curl cannot run, `Download` when a
+    /// file did not arrive or its sha256 differs.
+    pub fn fetch(dir: &Path, base: Option<&str>) -> Result<(), VectorsError> {
+        std::fs::create_dir_all(dir).map_err(at(dir))?;
         let base = base.map_or_else(|| format!("https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REVISION}"), str::to_string);
         for (name, sha) in MODEL_FILES {
             let path = dir.join(name);
@@ -832,17 +904,85 @@ pub mod engine {
                 .arg(&part)
                 .arg(format!("{base}/{name}"))
                 .status()
-                .map_err(|e| format!("curl: {e}"))?
+                .map_err(VectorsError::Curl)?
                 .success();
             let got = crate::update::sha256_file(&part);
             if !ok || got.as_deref() != Some(sha) {
                 let _ = std::fs::remove_file(&part);
-                return Err(format!("{name}: download failed or sha256 mismatch (got {}, want {sha})", got.unwrap_or_default()));
+                return Err(VectorsError::Download { name, got: got.unwrap_or_default().into(), want: sha });
             }
-            std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+            std::fs::rename(&part, &path).map_err(at(&path))?;
         }
-        std::fs::write(dir.join("REVISION"), MODEL_REVISION).map_err(|e| e.to_string())?;
+        let revision = dir.join("REVISION");
+        std::fs::write(&revision, MODEL_REVISION).map_err(at(&revision))?;
         Ok(())
+    }
+
+    /// Why the embedder, the index or the model download failed. The text is the one these steps printed
+    /// before they had a type: `borg vectors` prints it after its own prefix.
+    #[derive(Debug, thiserror::Error)]
+    pub enum VectorsError {
+        /// `tokenizer.json` cannot be read.
+        #[error("tokenizer: {0}")]
+        TokenizerFile(#[source] std::io::Error),
+        /// `tokenizer.json` is no tokenizer `tokenizers` reads.
+        #[error("tokenizer: {0}")]
+        Tokenizer(#[source] tokenizers::Error),
+        /// `model.safetensors` cannot be opened or mapped.
+        #[error("model: {0}")]
+        ModelFile(#[source] std::io::Error),
+        /// `model.safetensors` has no readable header.
+        #[error("model: {0}")]
+        Safetensors(#[source] safetensors::SafeTensorError),
+        #[error("model: no embeddings tensor")]
+        NoEmbeddings,
+        #[error("model: unsupported embeddings tensor")]
+        UnsupportedEmbeddings,
+        /// The async runtime SeekStorm runs on cannot start.
+        #[error("{0}")]
+        Runtime(#[source] std::io::Error),
+        /// An update holds the index's lock longer than a query waits.
+        #[error("index is being written")]
+        IndexBusy,
+        #[error("cannot lock the index")]
+        Lock,
+        #[error("no manifest")]
+        NoManifest,
+        #[error("index was built with another model")]
+        OtherModel,
+        /// The store has no index yet.
+        #[error("none at {} (`borg vectors --rebuild`)", .0.display())]
+        NoIndex(PathBuf),
+        /// SeekStorm cannot create or open the index in `dir`; `message` is its own text.
+        #[error("{message}")]
+        Index { dir: Box<Path>, message: String },
+        /// A file or directory of the index or the model cannot be read or written.
+        #[error("{source}")]
+        Io { path: Box<Path>, source: std::io::Error },
+        /// The manifest cannot be serialised.
+        #[error("{0}")]
+        Manifest(#[from] serde_json::Error),
+        #[error("not a Unigram tokenizer")]
+        NotUnigram,
+        /// `tokenizers` cannot parse the tokenizer or encode a text (the offline parity check).
+        #[error("{0}")]
+        Tokens(#[source] tokenizers::Error),
+        /// curl cannot run.
+        #[error("curl: {0}")]
+        Curl(#[source] std::io::Error),
+        /// A model file did not download, or its sha256 is not the pinned one.
+        #[error("{name}: download failed or sha256 mismatch (got {got}, want {want})")]
+        Download { name: &'static str, got: Box<str>, want: &'static str },
+    }
+
+    /// `Io` for `path`.
+    fn at(path: &Path) -> impl FnOnce(std::io::Error) -> VectorsError + '_ {
+        move |source| VectorsError::Io { path: path.into(), source }
+    }
+
+    /// `Index` for SeekStorm's error text about the index in `dir`.
+    fn at_index(dir: &Path) -> impl FnOnce(String) -> VectorsError + '_ {
+        move |message| VectorsError::Index { dir: dir.into(), message }
     }
 }
 

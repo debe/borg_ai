@@ -2,6 +2,9 @@
 //! a constraint's own id, routing through `--dir`, a directory of no collective, and the flags the
 //! command refuses (forget.rs `main`, `memory_export.rs` `main`). Each process runs to its end.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

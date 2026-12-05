@@ -2,6 +2,9 @@
 //! gets that scope's top lessons as `additionalContext` once, unscoped lessons never come early, and the
 //! Stop checkpoint does not ask a delivered lesson again. No test makes a model call (BORG_MATCH=bm25).
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

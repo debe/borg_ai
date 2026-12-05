@@ -136,7 +136,7 @@ pub(crate) fn quote(s: &str) -> std::borrow::Cow<'_, str> {
 
 /// A sha for a label: its first 12 characters.
 pub(crate) fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
+    sha.get(..12).unwrap_or(sha)
 }
 
 /// The writer of a line as a label names them: the engineer as `names` names them (names.rs), the
@@ -169,13 +169,13 @@ struct Args<'a> {
     resume: bool,
 }
 
-fn parse<'a>(args: &[&'a str]) -> Result<Args<'a>, String> {
+fn parse<'a>(args: &[&'a str]) -> Result<Args<'a>, HandoffError> {
     let mut a = Args::default();
     let mut it = args.iter().copied();
     while let Some(w) = it.next() {
         match w {
             "--from" | "--dir" | "--brief" | "--to" | "--why" => {
-                let v = it.next().ok_or_else(|| format!("{w} needs a value"))?;
+                let v = it.next().ok_or_else(|| HandoffError::NeedsValue { flag: w.to_string() })?;
                 *match w {
                     "--from" => &mut a.from,
                     "--dir" => &mut a.dir,
@@ -186,7 +186,7 @@ fn parse<'a>(args: &[&'a str]) -> Result<Args<'a>, String> {
             }
             "--resume" => a.resume = true,
             "--" => a.words.extend(it.by_ref()),
-            w if w.starts_with("--") => return Err(format!("unknown flag {w}")),
+            w if w.starts_with("--") => return Err(HandoffError::UnknownFlag { flag: w.to_string() }),
             w => a.words.push(w),
         }
     }
@@ -356,7 +356,7 @@ fn switch(home: &Path, cwd: &Path, off: bool) -> i32 {
     }
 }
 
-fn usage(why: &str) -> i32 {
+fn usage(why: impl std::fmt::Display) -> i32 {
     eprintln!("borg handoff: {why}\n{USAGE}");
     2
 }
@@ -452,16 +452,16 @@ fn brief_states(root: &Path, id: &str, brief: &str) -> Option<Vec<(String, Strin
 
 /// Reads the brief from `from` (a file, or `-`: stdin): never from the command line, which `ps` shows
 /// and the kernel bounds.
-fn read_brief(from: &str) -> Result<String, String> {
+fn read_brief(from: &str) -> Result<String, HandoffError> {
     let text = if from == "-" {
         let mut s = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| format!("cannot read the brief from stdin: {e}"))?;
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(HandoffError::BriefStdin)?;
         s
     } else {
-        std::fs::read_to_string(from).map_err(|e| format!("cannot read the brief {from}: {e}"))?
+        std::fs::read_to_string(from).map_err(|source| HandoffError::BriefFile { path: from.into(), source })?
     };
     if text.trim().is_empty() {
-        return Err("the brief is empty: write it first (Goal, Where we are, Plan, Next step, Decisions, Open questions, How to verify, Context)".into());
+        return Err(HandoffError::BriefEmpty);
     }
     Ok(text)
 }
@@ -489,9 +489,9 @@ fn head_of(brief: &str) -> String {
 
 /// The note of an offer: the one line given, else the brief's first line (a heading's text), capped as
 /// presence.rs caps a prompt for one row of `borg top`; redacted.
-fn note_of(note: Option<&str>, brief: &str) -> Result<String, String> {
+fn note_of(note: Option<&str>, brief: &str) -> Result<String, HandoffError> {
     let line = match note.map(str::trim) {
-        Some(n) if n.contains('\n') => return Err("the note is one line for the listing: put the rest in the brief".into()),
+        Some(n) if n.contains('\n') => return Err(HandoffError::NoteLines),
         Some(n) => n.to_string(),
         None => brief.lines().map(|l| l.trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or_default().to_string(),
     };
@@ -578,7 +578,7 @@ fn offer(ctx: &Ctx, note: Option<&str>, brief_from: &str, to: Option<&str>) -> i
     let note = match note_of(note, &brief) {
         Ok(n) if !n.is_empty() => n,
         Ok(_) => return usage("the note is empty"),
-        Err(e) => return usage(&e),
+        Err(e) => return usage(e),
     };
     if let Some(off) = close::switched_off(&ctx.home) {
         eprintln!("borg handoff: no offer: {off}");
@@ -782,7 +782,7 @@ fn offer_steps(ctx: &Ctx, id: &str, op: &Op, intent: Step, brief: &str) -> Resul
         match unpush_offer(id, &steps_of(&text, op.id())) {
             Ok(left) if left.is_empty() => end(op, format!("{why}; nothing is left on it")),
             Ok(left) => end(op, format!("{why}; {}", left.join("; "))),
-            Err(e) => Err(Halt::Failed(format!("{why}; {e}: `borg handoff` deletes what it may hold once the remote answers"))),
+            Err(e) => Err(HandoffError::UndoLater { why, source: Box::new(e) }.into()),
         }
     };
     let of = |p: &Plan| if plans.len() > 1 { format!(" of {}", p.name) } else { String::new() };
@@ -877,8 +877,9 @@ impl Refs {
     }
 }
 
-/// Ends `op` without effect, for `why`; the error the caller reports.
-fn end<T>(op: &Op, why: String) -> Result<T, Halt> {
+/// Ends `op` without effect, for `why` (logged as its text); the error the caller reports.
+fn end<T>(op: &Op, why: impl std::fmt::Display) -> Result<T, Halt> {
+    let why = why.to_string();
     op.log(Step::Ended { why: why.clone().into() })?;
     Err(Halt::Failed(why))
 }
@@ -887,7 +888,7 @@ fn end<T>(op: &Op, why: String) -> Result<T, Halt> {
 /// it could not be asked (`borg handoff` tries again).
 enum Left {
     Refused(String),
-    Unreachable(String),
+    Unreachable(git::GitError),
 }
 
 /// Deletes the probe, state and brief refs an offer pushed to `url`, each only while it holds what the
@@ -909,7 +910,7 @@ fn unpush(root: &Path, url: &str, remote: &str, refs: &Refs, head: &str, state: 
 
 /// Deletes what the offer of hand-off `id` logged in `steps` pushed, in every repo it began pushing to:
 /// the remotes' refusals with the commands to delete by hand, or the remote that could not be asked.
-fn unpush_offer(id: &str, steps: &[Step]) -> Result<Vec<String>, String> {
+fn unpush_offer(id: &str, steps: &[Step]) -> Result<Vec<String>, HandoffError> {
     let Some(Step::Offer { repos, .. }) = steps.first() else { return Ok(Vec::new()) };
     let brief = steps.iter().find_map(|s| if let Step::Brief { sha } = s { Some(sha.to_string()) } else { None }).unwrap_or_default();
     let refs = Refs::of(id);
@@ -925,7 +926,7 @@ fn unpush_offer(id: &str, steps: &[Step]) -> Result<Vec<String>, String> {
             match unpush(Path::new(p.root.as_ref()), &p.url, &p.remote, &refs, &p.head, &state, brief) {
                 Ok(()) => {}
                 Err(Left::Refused(how)) => left.push(how),
-                Err(Left::Unreachable(e)) => return Err(format!("cannot ask {} yet ({e})", p.remote)),
+                Err(Left::Unreachable(source)) => return Err(HandoffError::Unreachable { remote: p.remote.to_string(), source }),
             }
         }
     }
@@ -1465,7 +1466,7 @@ pub(crate) enum Look {
 ///   `discover_once`) and both are tried again.
 ///
 /// The error names the clones asked.
-fn reach(ctx: &Ctx, id: &str, repo: &log::Repo, first: Option<&Path>, holds: Holds, look: Look) -> Result<Reach, String> {
+fn reach(ctx: &Ctx, id: &str, repo: &log::Repo, first: Option<&Path>, holds: Holds, look: Look) -> Result<Reach, HandoffError> {
     let urls = repo.urls();
     let keys = clones::keys_of(urls.iter().copied());
     let here: Vec<PathBuf> = first.map(Path::to_path_buf).into_iter().chain(git::toplevel(&ctx.cwd)).collect();
@@ -1497,16 +1498,7 @@ fn reach(ctx: &Ctx, id: &str, repo: &log::Repo, first: Option<&Path>, holds: Hol
         Look::Proven => named().or_else(|| proven(&mut asked)).or_else(|| discover_once(&ctx.home).then(|| named().or_else(|| proven(&mut asked))).flatten()),
     };
     found.ok_or_else(|| {
-        let url = notes::redact(repo.clone_url());
-        match asked.as_slice() {
-            [] => format!("no clone of {} ({url}) here: clone it into the collective's paths, or run it in your clone of it", repo.name),
-            tried => format!(
-                "no clone of {} ({url}) here: {} {} asked, and no remote of theirs holds {id}: run it in your clone of {url}",
-                repo.name,
-                tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
-                if tried.len() == 1 { "was" } else { "were" }
-            ),
-        }
+        HandoffError::NoClone(Box::new(NoClone { repo: repo.name.to_string(), url: notes::redact(repo.clone_url()), asked, id: id.to_string() }))
     })
 }
 
@@ -1521,7 +1513,7 @@ fn discover_once(home: &Path) -> bool {
 /// `state`), in place when the clone is clean and on the offer's branch, else a new work tree beside
 /// it, `<clone>-<branch leaf>`; refused when that work tree would belong to another collective than the
 /// clone (no hooks, no lessons and no fence there).
-fn place(root: &Path, id: &str, state: &str, offered_branch: &str) -> Result<(String, bool, bool, PathBuf), String> {
+fn place(root: &Path, id: &str, state: &str, offered_branch: &str) -> Result<(String, bool, bool, PathBuf), HandoffError> {
     let (branch, exists) = git::branch_for(root, &git::branch_of(id), state);
     let here = git::clean(root) && git::current_branch(root).as_deref() == Some(offered_branch);
     let leaf = branch.rsplit('/').next().unwrap_or(id);
@@ -1531,12 +1523,11 @@ fn place(root: &Path, id: &str, state: &str, offered_branch: &str) -> Result<(St
         let cfg = collective::load().ok().flatten();
         let route = |p: &Path| collective::route(cfg.as_ref(), &p.to_string_lossy(), &learn::home());
         if route(&path) != route(root) {
-            return Err(format!(
-                "the work tree would be {}, which belongs to another collective than {} (or none): make the clone clean and on {offered_branch} so it is checked out in place, or add {} to the collective's paths",
-                path.display(),
-                root.display(),
-                path.display()
-            ));
+            return Err(HandoffError::OtherCollective(Box::new(OtherCollective {
+                work_tree: path,
+                clone: root.to_path_buf(),
+                branch: offered_branch.to_string(),
+            })));
         }
     }
     Ok((branch, exists, here, path))
@@ -1545,20 +1536,19 @@ fn place(root: &Path, id: &str, state: &str, offered_branch: &str) -> Result<(St
 fn take_steps(ctx: &Ctx, h: &log::HandOff, resume: bool) -> Result<Took, Halt> {
     let id = h.id();
     let arb = &h.offer.repos[0];
-    let Reach { root, remote, url } = reach(ctx, id, arb, None, Holds::Arbiter, Look::Proven).map_err(Halt::Failed)?;
+    let Reach { root, remote, url } = reach(ctx, id, arb, None, Holds::Arbiter, Look::Proven)?;
     let me = &ctx.me;
     let owner = (!me.engineer.is_empty() && h.offer.engineer.eq_ignore_ascii_case(&me.engineer)) || (h.offer.node == me.node && h.offer.session == me.session);
     let verb = if owner { Verb::Back } else { Verb::Take };
     let in_place = verb == Verb::Back && h.offer.node == me.node && offered_from(&ctx.home, h).as_deref() == Some(root.to_string_lossy().as_ref());
     if !in_place && earlier_checkout(&ctx.home, me, id, 0).is_none() {
-        place(&root, id, &arb.state, &arb.branch).map_err(Halt::Failed)?;
+        place(&root, id, &arb.state, &arb.branch)?;
     }
     let op = Op::begin(&ctx.home, id).map_err(Halt::Io)?;
     let target = Target { root, remote, url, verb, in_place };
     let taken = git::remote_ref(id, "taken");
     // Read under the lock: a run of this session that claimed meanwhile is seen here.
-    let held = git::ls_remote(&target.root, &target.url, &taken)
-        .map_err(|e| Halt::Failed(format!("cannot reach {} ({e}): nothing claimed; the offer stays open", target.remote)))?;
+    let held = git::ls_remote(&target.root, &target.url, &taken).map_err(|source| RemoteFailed::TakeUnreachable { remote: target.remote.clone(), source })?;
     let claim = match held {
         Some(v) => adopt(ctx, h, &op, &target, &v, resume)?,
         None => {
@@ -1708,7 +1698,10 @@ fn claim(ctx: &Ctx, h: &log::HandOff, op: &Op, t: &Target) -> Result<String, Hal
             fence::refresh(&ctx.home);
             end(op, why)
         }
-        Decided::Missing => end(op, format!("{remote} refused the claim ({}): the offer stays open", pushed.err().unwrap_or_default())),
+        Decided::Missing => match pushed {
+            Err(e) => end(op, format!("{remote} refused the claim ({e}): the offer stays open")),
+            Ok(()) => end(op, format!("{remote} refused the claim (): the offer stays open")),
+        },
     }
 }
 
@@ -1717,8 +1710,7 @@ fn claim(ctx: &Ctx, h: &log::HandOff, op: &Op, t: &Target) -> Result<String, Hal
 /// it, and the claim landed on a register `done` emptied: the claim is deleted again (only while it is
 /// this one), the take ends, and why. Unreadable: an error, the operation stays open.
 fn still_offered(op: &Op, t: &Target, id: &str, v: &str) -> Result<Option<String>, Halt> {
-    let held = git::ls_remote_all(&t.root, &t.url, id)
-        .map_err(|e| Halt::Failed(format!("the claim holds, but {} could not say whether the offer still stands ({e}): run `borg handoff` again", t.remote)))?;
+    let held = git::ls_remote_all(&t.root, &t.url, id).map_err(|source| RemoteFailed::StillOffered { remote: t.remote.clone(), source })?;
     if held.iter().any(|(leaf, _)| leaf == "state") {
         return Ok(None);
     }
@@ -1907,7 +1899,7 @@ struct At<'r> {
 /// branch exists (reused as it is now, work since included), else a fresh one (`place`) of its state,
 /// fetched when the clone lacks it (by its ref, else by its id: a state the ref moved past), whose
 /// tree must be the one the claim names.
-fn check_out(home: &Path, by: &Who, id: &str, at: &At) -> Result<(String, PathBuf), String> {
+fn check_out(home: &Path, by: &Who, id: &str, at: &At) -> Result<(String, PathBuf), HandoffError> {
     let At { repo, root, url, state, tree, branch } = *at;
     if let Some((b, p)) = earlier_checkout(home, by, id, repo).filter(|(b, _)| git::rev_parse(root, &format!("refs/heads/{b}")).is_some()) {
         let at = git::worktree_of(root, &b).unwrap_or(p);
@@ -1916,14 +1908,15 @@ fn check_out(home: &Path, by: &Who, id: &str, at: &At) -> Result<(String, PathBu
     if !git::has_commit(root, state) {
         let fetched = git::fetch(root, url, &[&git::remote_ref(id, "state")]);
         if !git::has_commit(root, state) {
-            git::fetch_sha(root, url, state).map_err(|e| format!("cannot fetch its state {} ({}; {e})", short(state), fetched.err().unwrap_or_default()))?;
+            git::fetch_sha(root, url, state)
+                .map_err(|source| HandoffError::FetchState(Box::new(FetchState { state: state.to_string(), by_ref: fetched.err(), source })))?;
         }
     }
     let (b, exists, here, path) = place(root, id, state, branch)?;
     let at = git::check_out(root, &b, exists, state, here, &path)?;
     let got = git::rev_parse(&at, "HEAD^{tree}").unwrap_or_default();
     if !tree.is_empty() && got != tree {
-        return Err(format!("checked out {b} in {}, but its tree is {} and the offer's {}", at.display(), short(&got), short(tree)));
+        return Err(HandoffError::TreeMismatch(Box::new(TreeMismatch { branch: b, at, got, want: tree.to_string() })));
     }
     Ok((b, at))
 }
@@ -2327,7 +2320,7 @@ fn recover_offer(ctx: &Ctx, id: &str, op: &Op, steps: &[Step]) -> Result<String,
         publish(ctx, id, op)?;
         return Ok("published the offer (its state and brief were on the remote)".into());
     }
-    let left = unpush_offer(id, steps).map_err(|e| Halt::Failed(format!("{e}: rolled back once it answers")))?;
+    let left = unpush_offer(id, steps).map_err(|e| HandoffError::RollBackLater(Box::new(e)))?;
     if left.is_empty() {
         op.log(Step::Ended { why: "interrupted before its state was on the remote: rolled back".into() })?;
         return Ok("rolled back the offer: it never reached the remote, nothing is left there".into());
@@ -2666,7 +2659,7 @@ fn hosts<'r>(home: &Path, now: i64, remote: &'r [presence::Remote]) -> Vec<Host<
 /// alias, else a git user.name), else a node by its key or a prefix only it has. A git user.name is the
 /// engineer's own and need not be unique: a name more than one engineer goes by (emails `aliases` does
 /// not join) names none of them, and the error lists their emails to give instead.
-fn whom<'h, 'r>(seen: &'h [Host<'r>], names: &Book, aliases: &collective::Aliases, raw: &str) -> Result<(String, Vec<&'h Host<'r>>), String> {
+fn whom<'h, 'r>(seen: &'h [Host<'r>], names: &Book, aliases: &collective::Aliases, raw: &str) -> Result<(String, Vec<&'h Host<'r>>), HandoffError> {
     if raw.contains('@') {
         return Ok((raw.to_string(), seen.iter().filter(|h| h.engineers.iter().any(|e| e.eq_ignore_ascii_case(raw))).collect()));
     }
@@ -2681,7 +2674,7 @@ fn whom<'h, 'r>(seen: &'h [Host<'r>], names: &Book, aliases: &collective::Aliase
             let mut emails: Vec<String> = named.iter().map(|e| e.to_lowercase()).collect();
             emails.sort_unstable();
             emails.dedup();
-            return Err(format!("{raw} is the name of {} engineers ({}): give the email of the one to ask", people.len(), emails.join(", ")));
+            return Err(HandoffError::SharedName { raw: raw.to_string(), people: people.len(), emails });
         }
         return Ok((first.to_string(), seen.iter().filter(|h| h.engineers.iter().any(|e| named.contains(&e.as_str()))).collect()));
     }
@@ -2689,7 +2682,7 @@ fn whom<'h, 'r>(seen: &'h [Host<'r>], names: &Book, aliases: &collective::Aliase
     match theirs.as_slice() {
         [h] => Ok((h.node.clone(), theirs)),
         [] => Ok((raw.to_string(), theirs)),
-        more => Err(format!("{raw} names {} nodes: give more of the key", more.len())),
+        more => Err(HandoffError::Nodes { raw: raw.to_string(), count: more.len() }),
     }
 }
 
@@ -2707,22 +2700,20 @@ struct Asked {
 /// `PROTOCOL`; else the gap, named. Their clones of the repos (`repos`: each one's clone URL and keys,
 /// clones.rs `keys_of`) only warn: the presence tells the clones their borg recorded, which can lag
 /// behind what they hold.
-fn check_to(home: &Path, raw: &str, repos: &[(String, Vec<String>)], now: i64) -> Result<Asked, String> {
+fn check_to(home: &Path, raw: &str, repos: &[(String, Vec<String>)], now: i64) -> Result<Asked, HandoffError> {
     let remote = presence::remote(home, now);
     let seen = hosts(home, now, &remote);
     let names = Book::of(home, &remote);
     let (to, theirs) = whom(&seen, &names, collective::aliases(), raw)?;
     if theirs.is_empty() {
-        return Err(format!(
-            "no machine of {raw} was seen in the last day (borg checks whom it asks by the team's signed presence): offer it without --to, or once they are back"
-        ));
+        return Err(HandoffError::NotSeen { raw: raw.to_string() });
     }
     let speaking: Vec<(&Host, &presence::Machine)> =
         theirs.iter().filter_map(|h| h.machine.as_ref().filter(|m| m.handoff >= PROTOCOL).map(|m| (*h, m))).collect();
     if speaking.is_empty() {
         let versions: Vec<String> =
             theirs.iter().map(|h| h.machine.as_ref().map_or_else(|| "a borg without hand-offs".to_string(), |m| format!("borg {}", m.borg))).collect();
-        return Err(format!("{raw} runs {}, which takes no hand-off: they need borg {} or newer", versions.join(", "), env!("CARGO_PKG_VERSION")));
+        return Err(HandoffError::NoHandoffs { raw: raw.to_string(), versions });
     }
     let holds = |m: &presence::Machine, keys: &[String]| m.clones.iter().any(|c| keys.contains(&c.url.to_string()));
     let missing = |m: &presence::Machine| repos.iter().filter(|(_, keys)| !holds(m, keys)).count();
@@ -2826,6 +2817,227 @@ pub fn board(home: &Path, now: i64) -> serde_json::Value {
     serde_json::json!({"here": here, "handoffs": handoffs, "machines": machines})
 }
 
+/// Why a step of `borg handoff` failed before or beside the hand-off log: a command-line flag, the
+/// brief or note, a remote that could not be asked, no clone to take into, a checkout, or whom `--to`
+/// names. The Display is the text `borg handoff` prints.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HandoffError {
+    #[error("{flag} needs a value")]
+    NeedsValue { flag: String },
+    #[error("unknown flag {flag}")]
+    UnknownFlag { flag: String },
+    #[error("cannot read the brief from stdin: {0}")]
+    BriefStdin(#[source] std::io::Error),
+    #[error("cannot read the brief {path}: {source}")]
+    BriefFile {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the brief is empty: write it first (Goal, Where we are, Plan, Next step, Decisions, Open questions, How to verify, Context)")]
+    BriefEmpty,
+    #[error("the note is one line for the listing: put the rest in the brief")]
+    NoteLines,
+    /// The remote of an offer's repo could not be asked to delete what the offer pushed.
+    #[error("cannot ask {remote} yet ({source})")]
+    Unreachable {
+        remote: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// No clone here reaches the repo (`reach`).
+    #[error("{0}")]
+    NoClone(Box<NoClone>),
+    /// A new work tree would belong to another collective (`place`).
+    #[error("{0}")]
+    OtherCollective(Box<OtherCollective>),
+    #[error("{0}")]
+    FetchState(Box<FetchState>),
+    #[error("{0}")]
+    TreeMismatch(Box<TreeMismatch>),
+    #[error(transparent)]
+    Git(#[from] git::GitError),
+    #[error("{raw} is the name of {people} engineers ({}): give the email of the one to ask", emails.join(", "))]
+    SharedName { raw: String, people: usize, emails: Vec<String> },
+    #[error("{raw} names {count} nodes: give more of the key")]
+    Nodes { raw: String, count: usize },
+    #[error(
+        "no machine of {raw} was seen in the last day (borg checks whom it asks by the team's signed presence): offer it without --to, or once they are back"
+    )]
+    NotSeen { raw: String },
+    #[error("{raw} runs {}, which takes no hand-off: they need borg {} or newer", versions.join(", "), env!("CARGO_PKG_VERSION"))]
+    NoHandoffs { raw: String, versions: Vec<String> },
+    /// `me` may not abort or finish the hand-off (close.rs `may_close`).
+    #[error("{0}")]
+    MayNotClose(Box<MayNotClose>),
+    #[error("--why is one line")]
+    WhyLines,
+    /// A remote of the hand-off could not be asked, or refused, at one step (`RemoteFailed`).
+    #[error(transparent)]
+    Remote(Box<RemoteFailed>),
+    /// An offer that failed (`why`) could not take back what it pushed: the remote did not answer.
+    #[error("{why}; {source}: `borg handoff` deletes what it may hold once the remote answers")]
+    UndoLater {
+        why: String,
+        #[source]
+        source: Box<HandoffError>,
+    },
+    /// An interrupted offer could not be rolled back yet: the remote did not answer.
+    #[error("{0}: rolled back once it answers")]
+    RollBackLater(#[source] Box<HandoffError>),
+}
+
+impl From<RemoteFailed> for HandoffError {
+    fn from(r: RemoteFailed) -> Self {
+        Self::Remote(Box::new(r))
+    }
+}
+
+impl From<RemoteFailed> for wal::Halt {
+    fn from(r: RemoteFailed) -> Self {
+        Self::Handoff(r.into())
+    }
+}
+
+/// A git call to a remote of the hand-off failed at one step: the remote (redacted) or the repo's
+/// name, git's error, and what that left. The Display is the line `borg handoff` prints.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RemoteFailed {
+    /// An abort could not ask the arbiter's remote what it holds.
+    #[error("cannot reach {remote} ({source}): nothing aborted")]
+    AbortUnreachable {
+        remote: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// An abort could not fetch the offer it puts back.
+    #[error("cannot fetch the offer from {remote} ({source}): nothing aborted")]
+    AbortFetch {
+        remote: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// Clearing the refs of repo `repo` could not ask its remote what it holds.
+    #[error("cannot reach {remote} of {repo} ({source}): run it again once it answers")]
+    ClearUnreachable {
+        remote: String,
+        repo: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// The remote of repo `repo` refused deleting the hand-off refs.
+    #[error("{remote} of {repo} refused deleting the hand-off refs ({source})")]
+    ClearRefused {
+        remote: String,
+        repo: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// A refresh could not ask `remote` before putting back what it pushed.
+    #[error("cannot ask {remote} yet ({source}): put back once it answers")]
+    RestoreUnreachable {
+        remote: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// The remote of repo `repo` refused putting back a refresh.
+    #[error("cannot put back the refresh of {repo} ({source})")]
+    RestoreRefused {
+        repo: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// An interrupted refresh could not ask `remote` whether the offer was taken.
+    #[error("cannot ask {remote} yet ({source}): finished once it answers")]
+    RecoverUnreachable {
+        remote: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// A take could not ask `remote` whether the offer is claimed.
+    #[error("cannot reach {remote} ({source}): nothing claimed; the offer stays open")]
+    TakeUnreachable {
+        remote: String,
+        #[source]
+        source: git::GitError,
+    },
+    /// After its claim held, a take could not ask `remote` whether the offer still stands.
+    #[error("the claim holds, but {remote} could not say whether the offer still stands ({source}): run `borg handoff` again")]
+    StillOffered {
+        remote: String,
+        #[source]
+        source: git::GitError,
+    },
+}
+
+/// A new work tree `work_tree` for the offered `branch` would belong to another collective than the
+/// clone's (`clone`) or none (`place`).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the work tree would be {}, which belongs to another collective than {} (or none): make the clone clean and on {branch} so it is checked out in place, or add {} to the collective's paths",
+    work_tree.display(), clone.display(), work_tree.display()
+)]
+pub(crate) struct OtherCollective {
+    work_tree: PathBuf,
+    clone: PathBuf,
+    branch: String,
+}
+
+/// Who may close hand-off `id` (`who`), what was asked (`what`: abort, finish), and why this node's
+/// steer does not count.
+#[derive(Debug, thiserror::Error)]
+#[error("only {who} or a member with the admin or steer role may {what} {id}; {why}")]
+pub(crate) struct MayNotClose {
+    pub(crate) who: &'static str,
+    pub(crate) what: &'static str,
+    pub(crate) id: String,
+    pub(crate) why: msg::NoSteer,
+}
+
+/// `reach` found no clone of `repo` (`url`, redacted); `asked`: the clones whose remotes were asked.
+#[derive(Debug)]
+pub(crate) struct NoClone {
+    repo: String,
+    url: String,
+    asked: Vec<PathBuf>,
+    id: String,
+}
+
+impl std::fmt::Display for NoClone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let NoClone { repo, url, asked, id } = self;
+        match asked.as_slice() {
+            [] => write!(f, "no clone of {repo} ({url}) here: clone it into the collective's paths, or run it in your clone of it"),
+            tried => write!(
+                f,
+                "no clone of {repo} ({url}) here: {} {} asked, and no remote of theirs holds {id}: run it in your clone of {url}",
+                tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
+                if tried.len() == 1 { "was" } else { "were" }
+            ),
+        }
+    }
+}
+
+/// The state of a take could be fetched neither by its ref (`by_ref`, when that failed) nor by its id.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot fetch its state {} ({}; {source})", short(state), by_ref.as_ref().map(ToString::to_string).unwrap_or_default())]
+pub(crate) struct FetchState {
+    state: String,
+    by_ref: Option<git::GitError>,
+    #[source]
+    source: git::GitError,
+}
+
+/// The checkout of `branch` at `at` has tree `got`, not the offer's `want`.
+#[derive(Debug, thiserror::Error)]
+#[error("checked out {branch} in {}, but its tree is {} and the offer's {}", at.display(), short(got), short(want))]
+pub(crate) struct TreeMismatch {
+    branch: String,
+    at: PathBuf,
+    got: String,
+    want: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2874,6 +3086,7 @@ mod tests {
         let aliases =
             collective::Aliases::new(&[collective::Engineer { name: "Ann".into(), emails: vec!["ann@example.com".into(), "ann@home.example".into()] }]);
         let Err(err) = whom(&seen, &names, &aliases, "david") else { panic!("a name two go by") };
+        let err = err.to_string();
         assert!(err.contains("2 engineers") && err.contains("david.a@example.com, david.b@example.com"), "{err}");
         let (to, theirs) = whom(&seen, &names, &aliases, "DAVID.B@example.com").unwrap();
         assert_eq!((to.as_str(), theirs.iter().map(|h| h.node.as_str()).collect::<Vec<_>>()), ("DAVID.B@example.com", vec!["k2"]));
@@ -2921,5 +3134,44 @@ mod tests {
         let brief = "# Parser\n\n## Goal\nerror paths\n\n## Where we are\ndone: lexer\n";
         assert_eq!(head_of(brief), "# Parser\n\n## Goal\nerror paths");
         assert_eq!(head_of(&format!("{}\n", "y".repeat(2 * msg::WIRE_TEXT))), "", "a head within a message's bound");
+    }
+
+    /// The refusals before anything is pushed read as before: a flag, an empty brief, a clone that is
+    /// not here (with and without the clones asked), a state that cannot be fetched by its ref nor by
+    /// its id, a tree that is not the offer's.
+    #[test]
+    fn handoff_errors_read_as_before() {
+        assert_eq!(parse(&["--from"]).unwrap_err().to_string(), "--from needs a value");
+        assert_eq!(parse(&["--withdraw"]).unwrap_err().to_string(), "unknown flag --withdraw");
+        let d = std::env::temp_dir().join(format!("borg-handoff-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let empty = d.join("brief.md");
+        std::fs::write(&empty, " \n").unwrap();
+        assert!(matches!(read_brief(&empty.display().to_string()), Err(HandoffError::BriefEmpty)));
+        let missing = d.join("none.md").display().to_string();
+        let e = read_brief(&missing).unwrap_err();
+        assert!(matches!(e, HandoffError::BriefFile { .. }) && e.to_string().starts_with(&format!("cannot read the brief {missing}: ")), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+        let none = NoClone { repo: "app".into(), url: "git@h:app".into(), asked: Vec::new(), id: "h0123456789ab".into() };
+        assert_eq!(
+            HandoffError::NoClone(Box::new(none)).to_string(),
+            "no clone of app (git@h:app) here: clone it into the collective's paths, or run it in your clone of it"
+        );
+        let two = NoClone { repo: "app".into(), url: "u".into(), asked: vec![PathBuf::from("/a"), PathBuf::from("/b")], id: "h0123456789ab".into() };
+        assert_eq!(two.to_string(), "no clone of app (u) here: /a, /b were asked, and no remote of theirs holds h0123456789ab: run it in your clone of u");
+        let failed = || git::GitError::Failed { args: vec!["fetch".to_string()].into(), stderr: "fatal: no".into() };
+        let state = "a".repeat(40);
+        let by_id = FetchState { state: state.clone(), by_ref: None, source: failed() };
+        assert_eq!(by_id.to_string(), "cannot fetch its state aaaaaaaaaaaa (; git fetch: fatal: no)");
+        let both = FetchState { state, by_ref: Some(failed()), source: failed() };
+        assert_eq!(both.to_string(), "cannot fetch its state aaaaaaaaaaaa (git fetch: fatal: no; git fetch: fatal: no)");
+        let t = TreeMismatch { branch: "b".into(), at: PathBuf::from("/w"), got: "1".repeat(40), want: "2".repeat(40) };
+        assert_eq!(t.to_string(), "checked out b in /w, but its tree is 111111111111 and the offer's 222222222222");
+        assert_eq!(short("abcdefghijk\u{e9}xyz"), "abcdefghijk\u{e9}xyz", "never cut inside a character");
+        assert_eq!(short(&"f".repeat(40)), "ffffffffffff");
+        let halt = Halt::from(HandoffError::NoteLines);
+        assert!(matches!(halt, Halt::Handoff(HandoffError::NoteLines)));
+        assert_eq!(halt.to_string(), "the note is one line for the listing: put the rest in the brief");
     }
 }

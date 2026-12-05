@@ -1,6 +1,9 @@
 //! The queen end to end through the binary: the Stop hook asks in the routed collective only, `borg queen`
 //! lists and answers there, and the answer reaches the next drone through the conscience.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

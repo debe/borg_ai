@@ -336,6 +336,10 @@ pub fn lines<T: Serialize>(v: &[T]) -> String {
 }
 
 /// Replaces `p` with `body` atomically (a reader sees the old file or the new one).
+///
+/// # Errors
+///
+/// The temp file cannot be written or renamed over `p`.
 pub fn rewrite(p: &Path, body: &str) -> std::io::Result<()> {
     let tmp = p.with_extension(format!("jsonl.{}.tmp", std::process::id()));
     std::fs::write(&tmp, body)?;

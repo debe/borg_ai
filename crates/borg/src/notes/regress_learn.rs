@@ -30,7 +30,7 @@ fn fix_context(git: &Git, l: &Landed, link: &Link, task: &str) -> FixContext {
 }
 
 /// Lists episode `id` in the borg note of `commit`, if it has one.
-fn list_episode(repo: &Path, commit: &str, id: &str) -> Result<(), String> {
+fn list_episode(repo: &Path, commit: &str, id: &str) -> Result<(), notes::NotesError> {
     let Some(mut e) = notes::note_of(repo, commit) else { return Ok(()) };
     if e.episodes.iter().any(|x| x == id) {
         return Ok(());
@@ -64,7 +64,7 @@ fn learn_regrets(l: &Landed, git: &Git, scope: &Scope, found: &[Link], done: &mu
                 known.insert(&id);
                 continue;
             }
-            Err(err) => done.errors.push(format!("{}: {err}", scope.store.display())),
+            Err(err) => done.errors.push(notes::at_store(&scope.store)(err)),
         }
         done.errors.extend(list_episode(l.repo, &link.fix, &id).err());
     }

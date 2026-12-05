@@ -2,6 +2,9 @@
 //! `borg memory export --json` prints them, an absorbed lesson with its note, absorb time and recurrence,
 //! and `absorbed=true` keeping the absorbed ones only.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::sync::Arc;
 
 use axum::body::Body;

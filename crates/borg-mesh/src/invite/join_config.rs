@@ -2,9 +2,9 @@
 //! the joiner's repo directories (`--paths`), else a placeholder (`invite::placeholder`) that routes no
 //! repo until replaced. Shown as a diff; written, with a backup, only with `--apply`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use borg::collective::Share;
+use borg::collective::{ConfigError, Share};
 use borg::install::Change;
 use serde_json::{Value, json};
 
@@ -24,7 +24,7 @@ pub fn paths(args: &[String]) -> Vec<String> {
 ///
 /// # Errors
 /// What `config_change` refuses, or a failed write.
-pub fn write(config: &Path, name: &str, relay: &Relay, paths: &[String], apply: bool) -> Result<bool, String> {
+pub fn write(config: &Path, name: &str, relay: &Relay, paths: &[String], apply: bool) -> Result<bool, JoinConfigError> {
     let Some(change) = config_change(config, name, relay, paths)? else { return Ok(true) };
     print!("{}", borg::install::diff(&change.path, change.before.as_deref(), change.after.as_deref()));
     if change.before.is_none() {
@@ -36,7 +36,7 @@ pub fn write(config: &Path, name: &str, relay: &Relay, paths: &[String], apply: 
         return Ok(false);
     }
     let stamp = format!("{}Z", borg::install::utc(borg::learn::now_ms()));
-    if let Some(b) = borg::install::apply(&change, &stamp).map_err(|e| format!("{}: {e}", change.path.display()))? {
+    if let Some(b) = borg::install::apply(&change, &stamp).map_err(|source| JoinConfigError::File { path: change.path.clone(), source })? {
         println!("backup: {}", b.display());
     }
     println!("wrote {}", change.path.display());
@@ -51,15 +51,15 @@ pub fn write(config: &Path, name: &str, relay: &Relay, paths: &[String], apply: 
 /// # Errors
 /// The config lists the collective as local (the joiner decided it never leaves the machine), or is
 /// unreadable or broken.
-pub fn config_change(config: &Path, name: &str, relay: &Relay, paths: &[String]) -> Result<Option<Change>, String> {
+pub fn config_change(config: &Path, name: &str, relay: &Relay, paths: &[String]) -> Result<Option<Change>, JoinConfigError> {
     let before = match std::fs::read_to_string(config) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", config.display())),
+        Err(source) => return Err(JoinConfigError::File { path: config.to_path_buf(), source }),
     };
     let listed = listed_share(config, name)?;
     let mut doc: Value = match &before {
-        Some(t) => serde_json::from_str(t).map_err(|e| format!("{}: {e}", config.display()))?,
+        Some(t) => serde_json::from_str(t).map_err(|source| JoinConfigError::Json { path: config.to_path_buf(), source })?,
         None => json!({ "default": "off", "collectives": [] }),
     };
     let list = collectives_of(&mut doc, config)?;
@@ -69,22 +69,23 @@ pub fn config_change(config: &Path, name: &str, relay: &Relay, paths: &[String])
         list.push(new_entry(name, relay, paths));
         true
     };
-    let after = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
+    let after = serde_json::to_string_pretty(&doc).map_err(JoinConfigError::Serialise)? + "\n";
     Ok(changed.then(|| Change { path: config.to_path_buf(), before, after: Some(after), through_links: true, backup: true }))
 }
 
 /// The `collectives` list of the config `doc` (read from `config`), added when absent.
-fn collectives_of<'a>(doc: &'a mut Value, config: &Path) -> Result<&'a mut Vec<Value>, String> {
-    let list = doc.as_object_mut().ok_or(format!("{}: not a JSON object", config.display()))?.entry("collectives").or_insert(json!([]));
-    list.as_array_mut().ok_or(format!("{}: collectives is not a list", config.display()))
+fn collectives_of<'a>(doc: &'a mut Value, config: &Path) -> Result<&'a mut Vec<Value>, JoinConfigError> {
+    let shape = |what| JoinConfigError::Shape { path: config.to_path_buf(), what };
+    let list = doc.as_object_mut().ok_or_else(|| shape("not a JSON object"))?.entry("collectives").or_insert(json!([]));
+    list.as_array_mut().ok_or_else(|| shape("collectives is not a list"))
 }
 
 /// How the (valid) config at `config` already lists `name`: `None` when it does not; an error when it
 /// is local, which a join must never turn into a synced collective.
-fn listed_share(config: &Path, name: &str) -> Result<Option<Share>, String> {
+fn listed_share(config: &Path, name: &str) -> Result<Option<Share>, JoinConfigError> {
     let Some(cfg) = borg::collective::load_from(config)? else { return Ok(None) };
     match cfg.collectives.iter().find(|c| c.name == name).map(|c| c.share) {
-        Some(Share::Local) => Err(format!("{} lists {name:?} as local (never leaves this machine): change that first if you mean to join", config.display())),
+        Some(Share::Local) => Err(JoinConfigError::Local { path: config.to_path_buf(), name: name.into() }),
         share => Ok(share),
     }
 }
@@ -110,6 +111,33 @@ fn extend_paths(list: &mut [Value], name: &str, paths: &[String]) -> bool {
     have.retain(|h| paths.is_empty() || *h != placeholder(name));
     have.extend(new.iter().map(|p| Value::from(p.as_str())));
     !new.is_empty() || stale
+}
+
+/// Why a join cannot add its collective to the joiner's collectives config.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinConfigError {
+    /// The config cannot be read, or the change cannot be written.
+    #[error("{}: {source}", path.display())]
+    File {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{}: {what}", path.display())]
+    Shape { path: PathBuf, what: &'static str },
+    /// The config is no valid collectives config (borg collective.rs `load_from`).
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("{} lists {name:?} as local (never leaves this machine): change that first if you mean to join", path.display())]
+    Local { path: PathBuf, name: Box<str> },
+    #[error(transparent)]
+    Serialise(serde_json::Error),
 }
 
 #[cfg(test)]
@@ -142,8 +170,9 @@ mod tests {
         let after: serde_json::Value = serde_json::from_str(c.after.as_deref().unwrap()).unwrap();
         assert_eq!(after["collectives"][0]["name"], "mine");
         assert_eq!(after["collectives"][1], serde_json::json!({"name": "corp", "paths": [placeholder("corp")], "share": "team"}));
-        assert!(config_change(&cfg, "mine", &Relay::Default, &[]).unwrap_err().contains("local"));
+        assert!(matches!(config_change(&cfg, "mine", &Relay::Default, &[]), Err(JoinConfigError::Local { .. })));
         std::fs::write(&cfg, "{broken").unwrap();
+        assert!(matches!(config_change(&cfg, "corp", &Relay::Default, &[]), Err(JoinConfigError::Config(_))), "a broken config is refused, typed");
         assert!(config_change(&cfg, "corp", &Relay::Default, &[]).is_err());
     }
 

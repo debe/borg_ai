@@ -68,7 +68,7 @@ fn create_with_mode(p: &Path, text: &str, mode: Option<u32>) -> std::io::Result<
 /// `<file>.borg-backup-<stamp>`, or `-1`, `-2`, … after it: an existing backup is never overwritten
 /// (an install and an uninstall in the same second would otherwise lose the original).
 fn write_backup(path: &Path, name: &str, stamp: &str, text: &str, mode: Option<u32>) -> std::io::Result<PathBuf> {
-    for n in 0u32.. {
+    for n in 0..=u32::MAX {
         let suffix = if n == 0 { String::new() } else { format!("-{n}") };
         let p = path.with_file_name(format!("{name}.borg-backup-{stamp}{suffix}"));
         match create_with_mode(&p, text, mode) {
@@ -77,7 +77,7 @@ fn write_backup(path: &Path, name: &str, stamp: &str, text: &str, mode: Option<u
             Err(e) => return Err(e),
         }
     }
-    unreachable!("u32 backups")
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("no free backup name: u32 backups of {name} at {stamp} exist")))
 }
 
 #[cfg(unix)]

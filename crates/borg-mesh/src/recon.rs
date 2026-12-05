@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache::Fingerprints;
 use crate::lines::Hash;
-use crate::{from_hex, to_hex};
+use crate::{HexError, from_hex, to_hex};
 
 /// At or below this many hashes in a differing range, the hashes themselves are exchanged. Method:
 /// trades rounds against message size (`log16(n / LEAF)` rounds, `LEAF·d` hashes per round); both
@@ -186,14 +186,17 @@ impl<'a, V> Recon<'a, V> {
     }
 
     /// Takes the peer's message for the round this side just sent; true once nothing is open.
-    pub fn absorb(&mut self, mine: &Round, theirs: Round) -> Result<bool, String> {
+    ///
+    /// # Errors
+    /// [`ReconError`]: the peer's round does not answer this one.
+    pub fn absorb(&mut self, mine: &Round, theirs: Round) -> Result<bool, ReconError> {
         if theirs.fps.len() != self.open.len() || theirs.leaves.len() != self.leaves.len() {
-            return Err("reconciliation: peer is out of step".into());
+            return Err(ReconError::OutOfStep);
         }
         for (r, hashes) in self.leaves.iter().zip(theirs.leaves) {
             let theirs: BTreeSet<Hash> = hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<_, _>>()?;
             if !theirs.iter().all(|h| r.contains(h)) {
-                return Err("reconciliation: peer sent a hash outside its range".into());
+                return Err(ReconError::OutsideRange);
             }
             for k in self.keys(r).copied().collect::<Vec<_>>() {
                 if !theirs.contains(&k) {
@@ -214,12 +217,29 @@ impl<'a, V> Recon<'a, V> {
             }
         }
         if open.len() > MAX_OPEN {
-            return Err("reconciliation: too many differing ranges".into());
+            return Err(ReconError::TooMany);
         }
         (self.open, self.leaves) = (open, leaves);
         Ok(self.open.is_empty() && self.leaves.is_empty())
     }
 }
+
+/// Why a peer's reconciliation round was refused (`Recon::absorb`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReconError {
+    #[error("reconciliation: peer is out of step")]
+    OutOfStep,
+    #[error("reconciliation: peer sent a hash outside its range")]
+    OutsideRange,
+    #[error("reconciliation: too many differing ranges")]
+    TooMany,
+    /// A hash that is no hex of 32 bytes.
+    #[error(transparent)]
+    Hex(#[from] HexError),
+}
+
+// Per round of every log of a session: kept small.
+const _: () = assert!(std::mem::size_of::<ReconError>() <= 40);
 
 #[cfg(test)]
 mod tests {
@@ -244,6 +264,21 @@ mod tests {
         assert_eq!((&ra.want, &ra.give), (&rb.give, &rb.want));
         let cost = Cost { rounds: ra.cost.rounds, fps: ra.cost.fps + rb.cost.fps, hashes: ra.cost.hashes + rb.cost.hashes };
         (ra.want, ra.give, cost)
+    }
+
+    /// A round that does not answer this side's, or names a hash that is no hash, is refused, typed.
+    #[test]
+    fn a_round_out_of_step_or_garbled_is_refused() {
+        let a = set(0..10);
+        let mut r = Recon::new(&a);
+        let m = r.message();
+        let bad = Round { fps: m.fps.clone(), leaves: vec![Vec::new(); m.leaves.len() + 1] };
+        assert_eq!(r.absorb(&m, bad), Err(ReconError::OutOfStep));
+        let mut garbled = m.clone();
+        if let Some(leaf) = garbled.leaves.first_mut() {
+            leaf.push("zz".into());
+            assert!(matches!(r.absorb(&m, garbled), Err(ReconError::Hex(_))));
+        }
     }
 
     #[test]

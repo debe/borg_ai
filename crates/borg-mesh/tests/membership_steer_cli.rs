@@ -2,6 +2,9 @@
 //! `revoke`, a demotion by `invite --role`, and `join` of a history that revoked the steerer each
 //! lift that steerer's pause on this machine.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

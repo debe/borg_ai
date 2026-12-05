@@ -150,6 +150,10 @@ pub fn versions(store: &Path) -> BTreeMap<String, PeerVersion> {
 }
 
 /// Records what member `key` told this node (the newest session stays), `PeerVersion::clean`.
+///
+/// # Errors
+///
+/// The record cannot be written (presence.rs `write_mesh`).
 pub fn note_version(store: &Path, key: &str, v: &PeerVersion) -> std::io::Result<()> {
     let v = v.clone().clean();
     let mut all = versions(store);
@@ -161,6 +165,10 @@ pub fn note_version(store: &Path, key: &str, v: &PeerVersion) -> std::io::Result
 }
 
 /// Keeps only the version records of keys `keep` still allows, as `retain_mismatches` keeps theirs.
+///
+/// # Errors
+///
+/// The record cannot be written (presence.rs `write_mesh`).
 pub fn retain_versions(store: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<()> {
     retain(store, &versions_path(store), versions(store), keep)
 }
@@ -216,6 +224,10 @@ pub fn mismatches(store: &Path) -> BTreeMap<String, Mismatch> {
 }
 
 /// Records that `key` speaks another protocol (the newest sighting stays).
+///
+/// # Errors
+///
+/// The record cannot be written (presence.rs `write_mesh`).
 pub fn note_mismatch(store: &Path, key: &str, m: Mismatch) -> std::io::Result<()> {
     let mut all = mismatches(store);
     all.insert(key.into(), m);
@@ -223,6 +235,10 @@ pub fn note_mismatch(store: &Path, key: &str, m: Mismatch) -> std::io::Result<()
 }
 
 /// Drops `key`'s record: a session with it completed, so it speaks this node's protocol now.
+///
+/// # Errors
+///
+/// The record cannot be written (presence.rs `write_mesh`).
 pub fn forget_mismatch(store: &Path, key: &str) -> std::io::Result<()> {
     let mut all = mismatches(store);
     if all.remove(key).is_none() {
@@ -233,6 +249,10 @@ pub fn forget_mismatch(store: &Path, key: &str) -> std::io::Result<()> {
 
 /// Keeps only the records of keys `keep` still allows (the mesh calls it when the membership it holds
 /// changes: a removed or revoked member never completes another session, so nothing else drops it).
+///
+/// # Errors
+///
+/// The record cannot be written (presence.rs `write_mesh`).
 pub fn retain_mismatches(store: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<()> {
     retain(store, &protocols_path(store), mismatches(store), keep)
 }

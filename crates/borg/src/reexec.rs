@@ -120,6 +120,22 @@ impl std::fmt::Display for ReexecError {
     }
 }
 
+/// Why `Image::restart` did not replace the mesh daemon's image, with what the engineer does now.
+#[derive(Debug, thiserror::Error)]
+pub enum RestartError {
+    #[error(
+        "{} cannot take over a running `borg mesh serve` (a borg-mesh built before it could, or one that changed meanwhile): start `borg mesh serve` again",
+        path.display()
+    )]
+    NotTaken { path: PathBuf },
+    #[error("could not run the reinstalled borg-mesh ({}: {source}): install it again, then start `borg mesh serve`", path.display())]
+    Exec {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
 impl std::error::Error for ReexecError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -213,7 +229,12 @@ impl Image {
     /// file whose probe says it unblocks them there (`takes_restart`) is exec'd. On Linux it first
     /// waits up to `ALONE_WAIT` for its other threads to end, so none can take a stop meanwhile (the
     /// daemon's are gone once its runtime shut down). Err with what the engineer does now.
-    pub fn restart(&mut self) -> Result<(), String> {
+    ///
+    /// # Errors
+    ///
+    /// [`RestartError::NotTaken`] when the file's probe says it cannot take over a running daemon,
+    /// [`RestartError::Exec`] when the exec failed; the image is this one then.
+    pub fn restart(&mut self) -> Result<(), RestartError> {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
@@ -241,13 +262,8 @@ impl Image {
             // A stop held across the probe (a Ctrl-C at the terminal reached the probe too): the
             // caller ends as stopped.
             _ if stopped() => Ok(()),
-            None => Err(format!(
-                "{} cannot take over a running `borg mesh serve` (a borg-mesh built before it could, or one that changed meanwhile): start `borg mesh serve` again",
-                self.path.display()
-            )),
-            Some(why) => {
-                Err(format!("could not run the reinstalled borg-mesh ({}: {why}): install it again, then start `borg mesh serve`", self.path.display()))
-            }
+            None => Err(RestartError::NotTaken { path: self.path.clone() }),
+            Some(source) => Err(RestartError::Exec { path: self.path.clone(), source }),
         }
     }
 }
@@ -577,5 +593,19 @@ mod tests {
         mine.lock().unwrap();
         assert!(adopt(mine.into(), &lock).is_some(), "the description that holds the lock");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A restart that does not happen says what the engineer does now, as before.
+    #[test]
+    fn a_failed_restart_says_what_to_do() {
+        let path = PathBuf::from("/x/borg-mesh");
+        assert_eq!(
+            RestartError::NotTaken { path: path.clone() }.to_string(),
+            "/x/borg-mesh cannot take over a running `borg mesh serve` (a borg-mesh built before it could, or one that changed meanwhile): start `borg mesh serve` again"
+        );
+        let e = RestartError::Exec { path, source: std::io::Error::from_raw_os_error(libc::ENOENT) };
+        assert!(e.to_string().starts_with("could not run the reinstalled borg-mesh (/x/borg-mesh: "), "{e}");
+        assert!(e.to_string().ends_with("): install it again, then start `borg mesh serve`"), "{e}");
+        assert!(std::error::Error::source(&e).is_some(), "the exec's error is kept");
     }
 }

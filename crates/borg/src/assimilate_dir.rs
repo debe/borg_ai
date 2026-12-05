@@ -142,8 +142,10 @@ fn fnv(s: &str) -> String {
     format!("{:016x}", s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)))
 }
 
-/// A glob (`*`, `?`, `**`) as an anchored regex over `/`-separated relative paths.
-pub fn glob(pattern: &str) -> Regex {
+/// A glob (`*`, `?`, `**`) as an anchored regex over `/`-separated relative paths. None when the regex
+/// does not build (only a glob beyond the regex size limit, every other character is escaped): such a
+/// glob matches no path, as an unknown one would.
+pub fn glob(pattern: &str) -> Option<Regex> {
     let mut re = String::from("^");
     let mut it = pattern.chars().peekable();
     while let Some(c) = it.next() {
@@ -163,7 +165,7 @@ pub fn glob(pattern: &str) -> Regex {
         }
     }
     re.push('$');
-    Regex::new(&re).unwrap_or_else(|_| Regex::new("^$").unwrap())
+    Regex::new(&re).ok()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -223,8 +225,9 @@ fn columns(line: &str, header: &[String], keep: &dyn Fn(&str) -> bool) -> String
     format!("| {} |", kept.join(" | "))
 }
 
-static MARKER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"(?i)your decision|open conflict|open decision|skill conflicts?\b|no rule covers|until this is decided|\bundecided\b").unwrap()
+/// A detector: failing to build, it matches nothing (no decision chunk), never more.
+static MARKER: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
+    Regex::new(r"(?i)your decision|open conflict|open decision|skill conflicts?\b|no rule covers|until this is decided|\bundecided\b").ok()
 });
 
 /// The chunks of one file for one part.
@@ -238,13 +241,15 @@ pub fn chunks_of(part: Part, path: &str, text: &str) -> Vec<Chunk> {
                 return vec![chunk(part, path.into(), path, &owned(&all))];
             }
             // Split at `## ` headings, packing sections up to CHUNK_LINES (a longer section stays whole).
-            let mut pieces: Vec<Vec<Line>> = vec![Vec::new()];
+            let mut pieces: Vec<Vec<Line>> = Vec::new();
+            let mut piece: Vec<Line> = Vec::new();
             for &(n, l) in &all {
-                if l.starts_with("## ") && pieces.last().is_some_and(|p| p.len() >= CHUNK_LINES / 2) {
-                    pieces.push(Vec::new());
+                if l.starts_with("## ") && piece.len() >= CHUNK_LINES / 2 {
+                    pieces.push(std::mem::take(&mut piece));
                 }
-                pieces.last_mut().unwrap().push((n, l.to_string()));
+                piece.push((n, l.to_string()));
             }
+            pieces.push(piece);
             pieces.iter().enumerate().map(|(i, p)| chunk(part, format!("{path}#{i}"), path, p)).collect()
         }
         Part::Retro => {
@@ -275,7 +280,7 @@ pub fn chunks_of(part: Part, path: &str, text: &str) -> Vec<Chunk> {
             // the next heading or blank line (at most 8 lines).
             let mut keep: Vec<bool> = vec![false; all.len()];
             for (i, (_, l)) in all.iter().enumerate() {
-                if !MARKER.is_match(l) {
+                if !MARKER.as_ref().is_some_and(|r| r.is_match(l)) {
                     continue;
                 }
                 let from = (i.saturating_sub(25)..=i).rev().find(|&j| all[j].1.starts_with('#')).unwrap_or(i.saturating_sub(25));
@@ -301,7 +306,7 @@ pub fn chunks(dir: &Path, spec: &Spec) -> Vec<Chunk> {
     let skip = crate::assimilate::skip_words();
     // What the team's knowledge base says it covers frames every other source too: a retro or a failure
     // family learned on that system's work belongs to it (its own wording often sounds general).
-    let knowledge: Vec<Regex> = spec.knowledge.iter().map(|g| glob(g)).collect();
+    let knowledge: Vec<Regex> = spec.knowledge.iter().filter_map(|g| glob(g)).collect();
     let mut team: Vec<String> = Vec::new();
     for f in files.iter().filter(|f| knowledge.iter().any(|r| r.is_match(f))) {
         let d = skill_description(dir, f);
@@ -311,7 +316,7 @@ pub fn chunks(dir: &Path, spec: &Spec) -> Vec<Chunk> {
     }
     let team = team.join(" ");
     for (part, globs) in [(Part::Knowledge, &spec.knowledge), (Part::Retro, &spec.retros), (Part::Family, &spec.families), (Part::Decision, &spec.decisions)] {
-        let res: Vec<Regex> = globs.iter().map(|g| glob(g)).collect();
+        let res: Vec<Regex> = globs.iter().filter_map(|g| glob(g)).collect();
         for f in files.iter().filter(|f| f.ends_with(".md") && res.iter().any(|r| r.is_match(f))) {
             let Ok(text) = std::fs::read_to_string(dir.join(f)) else { continue };
             if crate::assimilate::mentions(&text, &skip) {
@@ -446,15 +451,15 @@ fn common_word(w: &str) -> bool {
     WORDS.get_or_init(|| include_str!("../data/common-words.txt").lines().filter(|l| !l.starts_with('#')).collect()).contains(w)
 }
 
+/// A code span and a code-shaped word (`identifiers`): a detector, failing to build it finds none.
+static SPAN: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| Regex::new(r"`([^`\n]+)`").ok());
+static WORD: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+").ok());
+
 /// The identifiers and paths a text shows: code spans, and words shaped like code (`_`, `/`, `.` or
 /// `-` inside, letters with digits, or a camelCase hump), never plain prose words.
 fn identifiers(text: &str) -> Vec<&str> {
-    static SPAN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    static WORD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let span = SPAN.get_or_init(|| Regex::new(r"`([^`\n]+)`").unwrap());
-    let word = WORD.get_or_init(|| Regex::new(r"[A-Za-z0-9_./-]+").unwrap());
-    let mut out: Vec<&str> = span.captures_iter(text).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
-    for w in word.find_iter(text).map(|m| m.as_str().trim_matches(['.', '-', '/'])) {
+    let mut out: Vec<&str> = SPAN.iter().flat_map(|r| r.captures_iter(text)).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
+    for w in WORD.iter().flat_map(|r| r.find_iter(text)).map(|m| m.as_str().trim_matches(['.', '-', '/'])) {
         let cs: Vec<char> = w.chars().collect();
         let hump = cs.windows(2).any(|p| p[0].is_lowercase() && p[1].is_uppercase());
         let mixed = cs.iter().any(char::is_ascii_digit) && cs.iter().any(|c| c.is_alphabetic());
@@ -674,7 +679,7 @@ fn append_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> std::io::Result<()> {
     }
     let mut text = String::new();
     for r in rows {
-        text.push_str(&serde_json::to_string(r).map_err(std::io::Error::other)?);
+        text.push_str(&serde_json::to_string(r).map_err(std::io::Error::from)?);
         text.push('\n');
     }
     // One write, under the store's write fence (fence.rs).
@@ -731,19 +736,13 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: Ask, now: i64
     // `--apply --plan` applies exactly the reviewed plan: a plan that cannot be read stops the run.
     let planned: Option<HashMap<(String, String), Done>> = match opts.plan.as_ref().filter(|_| opts.apply) {
         None => None,
-        Some(p) => {
-            let read = std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| {
-                let v: Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-                serde_json::from_value::<Vec<Done>>(v["chunks"].clone()).map_err(|e| e.to_string())
-            });
-            match read {
-                Ok(ds) => Some(ds.into_iter().map(|d| ((d.key.clone(), d.sha.clone()), d)).collect()),
-                Err(e) => {
-                    report.error = Some(format!("cannot read the plan {} ({e}): nothing written", p.display()));
-                    return report;
-                }
+        Some(p) => match read_plan(p) {
+            Ok(ds) => Some(ds.into_iter().map(|d| ((d.key.clone(), d.sha.clone()), d)).collect()),
+            Err(e) => {
+                report.error = Some(format!("cannot read the plan {} ({e}): nothing written", p.display()));
+                return report;
             }
-        }
+        },
     };
     let repo = repo_name(&dir);
     let all = chunks(&dir, &opts.spec);
@@ -796,7 +795,7 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: Ask, now: i64
                     let Some(c) = ask_for.get(i) else { break };
                     // The model is unavailable (quota, login): stop asking instead of burning the queue.
                     if failures.load(Ordering::SeqCst) >= crate::runner::MAX_FAILURES && successes.load(Ordering::SeqCst) == 0 {
-                        results.lock().unwrap().push((i, Err(())));
+                        results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, Err(())));
                         continue;
                     }
                     let got = ask(&prompt(&repo, c), &schema()).and_then(|(v, cost)| build(&repo, &cwd, c, &v, &prov[&c.path], now).map(|(l, d)| (l, d, cost)));
@@ -814,12 +813,12 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: Ask, now: i64
                             Err(())
                         }
                     };
-                    results.lock().unwrap().push((i, r));
+                    results.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, r));
                 }
             });
         }
     });
-    let mut results = results.into_inner().unwrap();
+    let mut results = results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     results.sort_by_key(|(i, _)| *i);
     for (i, r) in results {
         match r {
@@ -1072,9 +1071,57 @@ pub fn main(args: &[&str], ask: Ask) -> i32 {
     i32::from(!report.failed.is_empty() || !report.unplanned.is_empty())
 }
 
+/// The answers of a reviewed plan (`--plan`): its `chunks`.
+fn read_plan(p: &Path) -> Result<Vec<Done>, AssimilateError> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+    Ok(serde_json::from_value(v["chunks"].clone())?)
+}
+
+/// Why a reviewed plan cannot be applied; `run` reports it after the plan's path, so the text is the
+/// cause's own.
+#[derive(Debug, thiserror::Error)]
+enum AssimilateError {
+    #[error("{0}")]
+    PlanRead(#[from] std::io::Error),
+    /// Not JSON, or its `chunks` are not a list of answers.
+    #[error("{0}")]
+    PlanJson(#[from] serde_json::Error),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        assert!(MARKER.is_some() && SPAN.is_some() && WORD.is_some());
+    }
+
+    /// A plan that is missing, not JSON or holds no answers is an error the run reports, not a panic or
+    /// an empty plan.
+    #[test]
+    fn an_unreadable_plan_is_an_error() {
+        let dir = temp("plan-errors");
+        assert!(matches!(read_plan(&dir.join("missing.json")), Err(AssimilateError::PlanRead(_))));
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "not json").unwrap();
+        assert!(matches!(read_plan(&bad), Err(AssimilateError::PlanJson(_))));
+        std::fs::write(&bad, r#"{"chunks": 3}"#).unwrap();
+        assert!(matches!(read_plan(&bad), Err(AssimilateError::PlanJson(_))));
+        std::fs::write(&bad, r#"{"chunks": []}"#).unwrap();
+        assert!(read_plan(&bad).unwrap().is_empty());
+    }
+
+    /// A long file splits at `## ` headings into pieces of at least half a chunk, the first starting at
+    /// line 1 (the push that once needed an `unwrap`).
+    #[test]
+    fn a_long_knowledge_file_splits_at_headings() {
+        let text: String = (0..CHUNK_LINES * 2).map(|i| if i % (CHUNK_LINES / 2) == 0 && i > 0 { format!("## h{i}\n") } else { format!("l{i}\n") }).collect();
+        let cs = chunks_of(Part::Knowledge, "k.md", &text);
+        assert!(cs.len() >= 2, "{}", cs.len());
+        assert_eq!(cs[0].lines.first(), Some(&1));
+        assert_eq!(cs.iter().map(|c| c.lines.len()).sum::<usize>(), CHUNK_LINES * 2);
+    }
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("borg-assimilate-dir-{name}-{}", std::process::id()));
@@ -1175,9 +1222,9 @@ mod tests {
         assert!(!ticket_prefix("Lumen", "# Retro: LUMEN-213\nthe Lumen environment"), "a proper noun stays");
         assert!(!ticket_prefix("SR3", "SR3 summaries; SR3-1 is a ticket"), "named on its own too");
         // Globs: `**/` spans directories, `*` stays within one.
-        assert!(glob("docs/**/*coverage-audit*.md").is_match("docs/skill-evaluations/eval-coverage-audit-1.md"));
-        assert!(glob("docs/**/*.md").is_match("docs/a.md"));
-        assert!(!glob("skills/*-knowledge/SKILL.md").is_match("skills/a/b-knowledge/SKILL.md"));
+        assert!(glob("docs/**/*coverage-audit*.md").unwrap().is_match("docs/skill-evaluations/eval-coverage-audit-1.md"));
+        assert!(glob("docs/**/*.md").unwrap().is_match("docs/a.md"));
+        assert!(!glob("skills/*-knowledge/SKILL.md").unwrap().is_match("skills/a/b-knowledge/SKILL.md"));
     }
 
     #[test]

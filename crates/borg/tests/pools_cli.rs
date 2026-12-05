@@ -3,6 +3,9 @@
 //! scores; none of it reaches the prompt. The model is the fake `claude` of tests/common; every test lets
 //! its checks end on their own before it removes its store.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::path::Path;

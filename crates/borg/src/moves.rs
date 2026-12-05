@@ -84,21 +84,20 @@ pub fn stores(cfg: Option<&Config>, base: &Path) -> Vec<Store> {
 /// The store of the collective `name`.
 ///
 /// # Errors
-/// An unknown or off collective, with the list of collectives.
-pub fn named(cfg: Option<&Config>, base: &Path, name: &str) -> Result<Store, String> {
-    let all = stores(cfg, base);
-    all.iter().find(|s| s.name == name).cloned().ok_or_else(|| {
-        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
-        let what = if name == "off" { "off is no collective".to_string() } else { format!("no collective {name:?}") };
-        format!("{what}; the collectives are: {} (borg collective, borg status)", names.join(", "))
-    })
+/// `MovesError::NoCollective`: an unknown or off collective, with the list of collectives.
+pub fn named(cfg: Option<&Config>, base: &Path, name: &str) -> Result<Store, MovesError> {
+    let mut all = stores(cfg, base);
+    match all.iter().position(|s| s.name == name) {
+        Some(i) => Ok(all.swap_remove(i)),
+        None => Err(MovesError::NoCollective { name: name.into(), known: all.into_iter().map(|s| s.name).collect::<Vec<_>>().into() }),
+    }
 }
 
 /// The store `cwd` routes to.
-fn routed(cfg: Option<&Config>, base: &Path, cwd: &str) -> Result<Store, String> {
+fn routed(cfg: Option<&Config>, base: &Path, cwd: &str) -> Result<Store, MovesError> {
     match collective::route(cfg, cwd, base) {
         Route::Collective { name, home, share } => Ok(Store { name, home, share }),
-        Route::Off => Err(format!("{cwd} belongs to no collective: name the source with --from <collective>")),
+        Route::Off => Err(MovesError::Unrouted { cwd: cwd.into() }),
     }
 }
 
@@ -228,10 +227,10 @@ impl LessonMove {
 /// `me` is this engineer.
 ///
 /// # Errors
-/// The same store, or no live lesson `id` in the source.
-pub fn plan_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str, aliases: &Aliases) -> Result<LessonMove, String> {
+/// `MovesError::Here`: the same store; `Withdrawn` or `NoLesson`: no live lesson `id` in the source.
+pub fn plan_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str, aliases: &Aliases) -> Result<LessonMove, MovesError> {
     if from.home == to.home {
-        return Err(format!("lesson {id} is in {} already", to.name));
+        return Err(MovesError::Here { id: id.into(), to: to.name.as_str().into() });
     }
     // The version this engineer has: a personal one over the team's (learn.rs `store_lessons`).
     let live = |home: &Path, file: &'static str| latest(&home.join(file), id).filter(|l| !withdrawn(file, l)).map(|l| (file, l));
@@ -255,8 +254,8 @@ pub fn plan_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str,
         }
         let gone = latest(&from.home.join(LESSONS_FILE), id).is_some();
         return Err(match gone {
-            true => format!("lesson {id} is withdrawn in {} (a tombstone): name the collective holding its text with --from", from.name),
-            false => format!("no lesson {id} in {} ({}): name its collective with --from", from.name, from.home.display()),
+            true => MovesError::Withdrawn { id: id.into(), from: from.name.as_str().into() },
+            false => MovesError::NoLesson { id: id.into(), from: Box::new(from.clone()) },
         });
     };
     let to_file = if personal || from_file == PERSONAL_FILE { PERSONAL_FILE } else { LESSONS_FILE };
@@ -305,31 +304,30 @@ pub fn plan_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str,
 /// planned again under them; the dry run writes nothing.
 ///
 /// # Errors
-/// What `plan_lesson` refuses, or a write that failed.
-pub fn move_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str, aliases: &Aliases, apply: bool) -> Result<LessonMove, String> {
+/// What `plan_lesson` refuses; `MovesError::Write` for a write that failed, `Fence` for a fence an
+/// erase held past the wait (nothing written).
+pub fn move_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str, aliases: &Aliases, apply: bool) -> Result<LessonMove, MovesError> {
     if !apply || from.home == to.home {
         return plan_lesson(from, to, id, personal, me, aliases);
     }
-    let fail = |e: std::io::Error| format!("cannot write: {e}");
     // The locks live beside the files: a store not written yet gets its directory first.
     for home in [&from.home, &to.home] {
-        std::fs::create_dir_all(home).map_err(fail)?;
+        std::fs::create_dir_all(home).map_err(MovesError::Write)?;
     }
     with_locks(&[from.home.join(LESSONS_FILE), to.home.join(LESSONS_FILE)], &[], || {
         let m = plan_lesson(from, to, id, personal, me, aliases)?;
         if !m.already {
-            learn::append_jsonl(&to.home.join(m.to_file), &m.copy).map_err(fail)?;
+            learn::append_jsonl(&to.home.join(m.to_file), &m.copy).map_err(MovesError::Write)?;
         }
         if !placed(&to.home).contains(&(id.to_string(), from.name.clone())) {
             let note = serde_json::json!({"id": id, "from": from.name, "ms": learn::now_ms()});
-            learn::append_jsonl(&to.home.join(PLACED_FILE), &note).map_err(fail)?;
+            learn::append_jsonl(&to.home.join(PLACED_FILE), &note).map_err(MovesError::Write)?;
         }
         if let Some(t) = &m.tombstone {
-            learn::append_jsonl(&from.home.join(m.from_file), t).map_err(fail)?;
+            learn::append_jsonl(&from.home.join(m.from_file), t).map_err(MovesError::Write)?;
         }
         Ok(m)
-    })
-    .map_err(|e| format!("cannot write: {e}"))?
+    })?
 }
 
 /// What moving a repo's evidence takes from one store.
@@ -424,7 +422,21 @@ fn plan_repo_from(from: &Store, to: &Store, repo: &str) -> RepoFrom {
 /// Writes one source's part of a repo move: the target gets what it does not hold, then the source
 /// loses the moved episodes (a rename of its rewritten file, done again if an append landed meanwhile),
 /// its file as it was kept beside it first. Returns that copy.
-fn apply_repo_from(f: &RepoFrom, to: &Store) -> std::io::Result<PathBuf> {
+///
+/// # Errors
+/// `MovesError::Store` for a write that failed, `KeptChanging` when appends kept landing during the
+/// rewrite (the target holds the episodes; the source keeps them too).
+fn apply_repo_from(f: &RepoFrom, to: &Store) -> Result<PathBuf, MovesError> {
+    match rewrite_repo_from(f, to).map_err(in_store(&f.store))? {
+        Some(backup) => Ok(backup),
+        None => {
+            Err(MovesError::KeptChanging { store: f.store.name.as_str().into(), path: f.store.home.join(EPISODES_FILE).into(), to: to.name.as_str().into() })
+        }
+    }
+}
+
+/// `apply_repo_from`'s writes; None when the source's episodes kept changing under the rewrite.
+fn rewrite_repo_from(f: &RepoFrom, to: &Store) -> std::io::Result<Option<PathBuf>> {
     let mut known = learn::Known::read(&to.home);
     let target_skipped = skipped_ids(&to.home);
     std::fs::create_dir_all(&to.home)?;
@@ -448,11 +460,11 @@ fn apply_repo_from(f: &RepoFrom, to: &Store) -> std::io::Result<PathBuf> {
         std::fs::write(&tmp, kept)?;
         if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == before.len() as u64 {
             std::fs::write(&backup, &before)?;
-            return std::fs::rename(&tmp, &path).map(|()| backup);
+            return std::fs::rename(&tmp, &path).map(|()| Some(backup));
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    Err(std::io::Error::other(format!("{} kept changing; the episodes are in {} too, run the move again", path.display(), to.name)))
+    Ok(None)
 }
 
 /// Moves the waiting episodes of `repo` (a repo name, as episodes carry it) from `sources` to `to`, one
@@ -461,25 +473,25 @@ fn apply_repo_from(f: &RepoFrom, to: &Store) -> std::io::Result<PathBuf> {
 /// locks, in `borg learn`'s order (`with_locks`); the dry run writes nothing.
 ///
 /// # Errors
-/// A write that failed, or a fence an erase held past the wait (nothing moved from that source).
-pub fn move_repo(sources: &[Store], to: &Store, repo: &str, apply: bool) -> Result<RepoMove, String> {
+/// `MovesError::Store`: a write that failed, or a fence an erase held past the wait (nothing moved from
+/// that source), with the store it failed in.
+pub fn move_repo(sources: &[Store], to: &Store, repo: &str, apply: bool) -> Result<RepoMove, MovesError> {
     let mut out = RepoMove { repo: repo.to_string(), to: to.clone(), from: Vec::new() };
     for s in sources.iter().filter(|s| s.home != to.home) {
         let f = match apply {
             false => plan_repo_from(s, to, repo),
             true => {
                 let (lessons, episodes) = ([s.home.join(LESSONS_FILE), to.home.join(LESSONS_FILE)], [s.home.join(EPISODES_FILE), to.home.join(EPISODES_FILE)]);
-                std::fs::create_dir_all(&to.home).map_err(|e| format!("{}: {e}", to.name))?;
+                std::fs::create_dir_all(&to.home).map_err(in_store(to))?;
                 with_locks(&lessons, &episodes, || {
                     let mut f = plan_repo_from(s, to, repo);
                     if !f.moved.is_empty() {
                         f.backup = Some(apply_repo_from(&f, to)?);
                     }
-                    Ok::<_, std::io::Error>(f)
+                    Ok::<_, MovesError>(f)
                 })
-                .map_err(std::io::Error::from)
-                .and_then(|r| r)
-                .map_err(|e| format!("{}: {e}", s.name))?
+                // The fence as an `io::Error` of kind `ResourceBusy`, which `crate::fence::refused` tells.
+                .map_err(|e| in_store(s)(std::io::Error::from(e)))??
             }
         };
         if !f.moved.is_empty() || f.stay > 0 {
@@ -725,13 +737,13 @@ type Parsed<'a> = (BTreeMap<String, &'a str>, BTreeSet<String>, Vec<&'a str>);
 
 /// The value after each flag of `with_value`, the `bare` flags given, and the arguments that are
 /// neither flags nor their values.
-fn parse<'a>(args: &[&'a str], with_value: &[&str], bare: &[&str]) -> Result<Parsed<'a>, String> {
+fn parse<'a>(args: &[&'a str], with_value: &[&'static str], bare: &[&str]) -> Result<Parsed<'a>, MovesError> {
     let (mut values, mut flags, mut words) = (BTreeMap::new(), BTreeSet::new(), Vec::new());
     let mut i = 0;
     while i < args.len() {
         let a = args[i];
-        if with_value.contains(&a) {
-            let v = args.get(i + 1).ok_or_else(|| format!("{a} needs a value"))?;
+        if let Some(flag) = with_value.iter().find(|f| **f == a) {
+            let v = args.get(i + 1).ok_or(MovesError::NeedsValue(flag))?;
             values.insert(a.to_string(), *v);
             i += 2;
             continue;
@@ -739,7 +751,7 @@ fn parse<'a>(args: &[&'a str], with_value: &[&str], bare: &[&str]) -> Result<Par
         if bare.contains(&a) {
             flags.insert(a.to_string());
         } else if a.starts_with("--") {
-            return Err(format!("unknown flag {a}"));
+            return Err(MovesError::UnknownFlag(a.into()));
         } else {
             words.push(a);
         }
@@ -800,11 +812,8 @@ pub fn main_move(args: &[&str]) -> i32 {
                 Some(f) => resolve(f).map(|s| vec![s]),
                 None => Ok(repo_sources(cfg.as_ref(), &base, &repo, &target)),
             },
-            Route::Collective { name, .. } => Err(format!(
-                "{} routes to {name}, not {to}: its evidence would wait unlearned in {to}; route it to {to} in the collectives config first (borg collective)",
-                path.display()
-            )),
-            Route::Off => Err(format!("{} routes to no collective: route it to {to} in the collectives config first (borg collective)", path.display())),
+            Route::Collective { name, .. } => Err(MovesError::RoutesElsewhere { path: path.as_path().into(), routes: name.into(), to: (*to).into() }),
+            Route::Off => Err(MovesError::RoutesOff { path: path.as_path().into(), to: (*to).into() }),
         };
         sources.and_then(|s| move_repo(&s, &target, &repo, apply)).map(|m| m.describe())
     } else {
@@ -992,7 +1001,7 @@ pub fn main_correct(args: &[&str]) -> i32 {
         None => match crate::msg::caller(&drones) {
             Ok(c) => c.map(|(s, _)| s),
             Err(e) => {
-                eprintln!("borg correct: {}", session_hint(&e));
+                eprintln!("borg correct: {}", session_hint(&e.to_string()));
                 return 1;
             }
         },
@@ -1040,6 +1049,59 @@ pub fn main_correct(args: &[&str]) -> i32 {
         }
     }
     0
+}
+
+/// The store a failed repo move was writing (`move_repo`).
+fn in_store(s: &Store) -> impl FnOnce(std::io::Error) -> MovesError + '_ {
+    move |source| MovesError::Store { store: s.name.as_str().into(), source }
+}
+
+/// How `MovesError::NoCollective` names what it did not find.
+fn no_collective(name: &str) -> String {
+    if name == "off" { "off is no collective".to_string() } else { format!("no collective {name:?}") }
+}
+
+/// Why `borg move` or `borg correct` did nothing. The text is what they printed after `borg move: ` or
+/// `borg correct: ` when it was a string.
+#[derive(Debug, thiserror::Error)]
+pub enum MovesError {
+    #[error("{0} needs a value")]
+    NeedsValue(&'static str),
+    #[error("unknown flag {0}")]
+    UnknownFlag(Box<str>),
+    /// No collective `name` (or `off`); `known` are the collectives there are.
+    #[error("{}; the collectives are: {} (borg collective, borg status)", no_collective(name), known.join(", "))]
+    NoCollective { name: Box<str>, known: Box<[String]> },
+    /// The directory `cwd` routes to no collective, and no `--from` names the source.
+    #[error("{cwd} belongs to no collective: name the source with --from <collective>")]
+    Unrouted { cwd: Box<str> },
+    /// Lesson `id` would move into the store it is in.
+    #[error("lesson {id} is in {to} already")]
+    Here { id: Box<str>, to: Box<str> },
+    /// The source holds only a tombstone of lesson `id`.
+    #[error("lesson {id} is withdrawn in {from} (a tombstone): name the collective holding its text with --from")]
+    Withdrawn { id: Box<str>, from: Box<str> },
+    #[error("no lesson {id} in {} ({}): name its collective with --from", from.name, from.home.display())]
+    NoLesson { id: Box<str>, from: Box<Store> },
+    /// A repo's evidence would move to `to`, but the repo at `path` routes to `routes`.
+    #[error("{} routes to {routes}, not {to}: its evidence would wait unlearned in {to}; route it to {to} in the collectives config first (borg collective)", path.display())]
+    RoutesElsewhere { path: Box<Path>, routes: Box<str>, to: Box<str> },
+    /// A repo's evidence would move to `to`, but the repo at `path` routes to no collective.
+    #[error("{} routes to no collective: route it to {to} in the collectives config first (borg collective)", path.display())]
+    RoutesOff { path: Box<Path>, to: Box<str> },
+    /// A lesson move's write failed.
+    #[error("cannot write: {0}")]
+    Write(#[source] std::io::Error),
+    /// A lesson move's write fence was not taken (an erase held it past the wait): nothing written.
+    #[error("cannot write: {0}")]
+    Fence(#[from] crate::fence::FenceError),
+    /// A repo move failed in `store`: a write, or its fence (`crate::fence::refused` tells).
+    #[error("{store}: {source}")]
+    Store { store: Box<str>, source: std::io::Error },
+    /// Appends kept landing in the source's episodes (`path`) while a repo move rewrote them: the target
+    /// `to` holds the episodes, the source still too.
+    #[error("{store}: {} kept changing; the episodes are in {to} too, run the move again", path.display())]
+    KeptChanging { store: Box<str>, path: Box<Path>, to: Box<str> },
 }
 
 #[cfg(test)]
@@ -1221,9 +1283,10 @@ mod tests {
         assert!(!a.home.join(EPISODES_FILE).exists());
         assert!(record_correction(&b.home, &Said { ms: 8, ..s }).unwrap().is_none(), "the same words of the session once");
         let cfg: Config = serde_json::from_str(r#"{"default": "off", "collectives": [{"name": "corp", "paths": []}, {"name": "oss", "paths": []}]}"#).unwrap();
-        let err = named(Some(&cfg), &root, "nope").unwrap_err();
+        let err = named(Some(&cfg), &root, "nope").unwrap_err().to_string();
         assert!(err.contains("corp, oss"), "{err}");
-        assert!(named(Some(&cfg), &root, "off").unwrap_err().starts_with("off is no collective"));
+        assert_eq!(err, "no collective \"nope\"; the collectives are: corp, oss (borg collective, borg status)");
+        assert!(named(Some(&cfg), &root, "off").unwrap_err().to_string().starts_with("off is no collective"));
     }
 
     #[test]
@@ -1418,9 +1481,27 @@ mod tests {
         assert_eq!(lines(&b.home.join(EPISODES_FILE)).len(), 2, "the learn run's episode and the moved one");
     }
 
+    /// A lesson that cannot move says why in the words `borg move` printed when they were strings.
+    #[test]
+    fn a_refused_lesson_move_keeps_its_text() {
+        let root = std::env::temp_dir().join(format!("borg-moves-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = |name: &str| Store { name: name.into(), home: root.join(name), share: Share::Team };
+        let (a, b) = (store("a"), store("b"));
+        let aliases = Aliases::default();
+        let here = plan_lesson(&a, &a, "L1", false, "", &aliases).unwrap_err();
+        assert_eq!(here.to_string(), "lesson L1 is in a already");
+        let none = move_lesson(&a, &b, "L1", false, "", &aliases, true).unwrap_err();
+        assert!(matches!(none, MovesError::NoLesson { .. }), "{none:?}");
+        assert_eq!(none.to_string(), format!("no lesson L1 in a ({}): name its collective with --from", a.home.display()));
+        assert_eq!(parse(&["--to"], &["--to"], &[]).err().map(|e| e.to_string()).as_deref(), Some("--to needs a value"));
+        assert_eq!(parse(&["--nope"], &["--to"], &[]).err().map(|e| e.to_string()).as_deref(), Some("unknown flag --nope"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_ambiguous_session_error_names_the_flag_correct_takes() {
-        let e = crate::msg::pick(vec![("s1".into(), "claude"), ("s2".into(), "codex")], &[], &[]).unwrap_err();
+        let e = crate::msg::pick(vec![("s1".into(), "claude"), ("s2".into(), "codex")], &[], &[]).unwrap_err().to_string();
         assert!(e.contains("--from"), "msg's own wording: {e}");
         let h = session_hint(&e);
         assert!(h.contains("--session ID") && !h.contains("--from"), "{h}");

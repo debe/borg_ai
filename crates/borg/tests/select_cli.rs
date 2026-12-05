@@ -7,6 +7,9 @@
 //! reads, and a learned stop that never runs the question-count test (a live check's, gone with live
 //! mode in 0.7.6). The fake `claude` of tests/common: no test makes a real model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::path::Path;

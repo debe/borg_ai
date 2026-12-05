@@ -3,6 +3,9 @@
 //! behave as before, and `borg status` counts both. The model is a fake `claude` on PATH that logs
 //! each call: no test makes a real model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

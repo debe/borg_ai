@@ -4,6 +4,9 @@
 //! early lesson delivery; once per session; never in another repo; never with BORG_QUEEN_ASK=off or
 //! BORG_LEARN=off, nor to an adapter that will not wait for it (`"context": false`).
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

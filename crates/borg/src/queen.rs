@@ -127,59 +127,52 @@ impl Kind {
 /// Trigger phrases per kind. Each is a move, anchored on a present/future verb or on a phrase that
 /// characterises the change; bare noun mentions ("the prod database", "the public API") and past
 /// tenses ("deployed", "bumped": at Stop usually a summary of work already done) do not trigger.
-static KINDS: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
-    let r = |s: &str| Regex::new(s).unwrap();
-    vec![
-        (
-            Kind::ExternalMutation,
-            r(
-                r"\b(deploy(ing)? (to|the)|(cargo|npm|pnpm|yarn|twine|gem) publish|publish(ing)? (the |a )?(package|crate|release|artifact|image)|push(ing)? (it |this )?to (origin|main|master|the remote|upstream|production)|merg(e|ing) (the |this )?(pr|pull request)|terraform apply|kubectl (apply|delete)|helm (install|upgrade)|send(ing)? (an |the )?(email|e-mail|notification)|post(ing)? to slack|(creat|clos|transition)(e|ing) (a |the )?(jira|ticket)|(writ(e|ing)( to)?|migrat(e|ing)|updat(e|ing)|modify(ing)?|delet(e|ing) from|insert(ing)? into|alter(ing)?) (the )?prod(uction)? (database|db)|tag(ging)? (a |the )?release|cut(ting)? (a |the )?release)\b",
-            ),
-        ),
-        // A push to a shared branch: the refspec's target is `main`, `master` or `prod(uction)` exactly
-        // ("HEAD:main" is, "main-fix" and "feature/main" are not).
-        (Kind::ExternalMutation, r(r"\bgit push ([-\w./=@]+ ){0,3}?((origin|upstream) )?([\w./-]+:)?(main|master|prod(uction)?)([^-/\w]|$)")),
-        (
-            Kind::Irreversible,
-            r(
-                r"\b(drop(ping)? (the )?(\w+ )?(table|column|database|schema|index)|truncat(e|ing) (the )?(table|\w+ table)|rm -rf|force[- ]push(ing)?|push(ing)? --force|reset --hard|hard reset|(delete|deleting) (the )?(\w+ )?(branch|bucket|database|table|history|backups?)|permanently delet(e|ing)|purg(e|ing) (the |all )?(\w+ )?(data|records|rows|bucket|cache|queue|history|backups?|users?|tables?|database)|irreversibl[ey]|cannot be undone|wip(e|ing) (the )?\w+|rewrit(e|ing) (the )?(git )?history)\b",
-            ),
-        ),
-        (
-            Kind::PublicApi,
-            r(
-                r"\b((is|introduces?|introducing|makes?|making)( this| it)? (a |the )?(major[- ])?breaking change|(is|makes?|making) (it |this )?backwards?[- ]incompatible|alter table|(run|runn?ing|apply|applying|add|adding|write|writing) (a |the )?(database |schema )migration|chang(e|ing) the (\w+ )?schema|(renam|remov)(e|ing) (the |a )?(public |exported )?(endpoint|api|field|column|route)|(chang(e|es|ing)|break(s|ing)?|renam(e|es|ing)|remov(e|es|ing)|bump(s|ing)?) (the |a |our )?(public api|protobuf( schema| messages?)?|openapi( spec)?|graphql schema|wire format|major version|semver major)|bump(s|ing)? to (a |the )?(new )?major( version)?)\b",
-            ),
-        ),
-        (
-            Kind::CrossRepo,
-            r(
-                r"\b(chang(e|es|ing)|patch(es|ing)?|modify(ing)?|edit(s|ing)?|updat(e|es|ing)|fork(s|ing)?)( \S+){0,3}? (the |a )?(other|another|upstream|shared|vendor|cross[- ]repo)[- ](repo(sitory|s)?|library|project|crate|module|infra(structure)?|config(uration)?|team'?s?|api)\b",
-            ),
-        ),
-    ]
-});
+/// Classifiers: a pattern that does not build is left out and matches nothing (`literals_build` checks
+/// that none is).
+static KINDS: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| KIND_PATTERNS.iter().filter_map(|&(k, p)| Some((k, Regex::new(p).ok()?))).collect());
 
-static SENTENCES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!?]\s+|\n|;").unwrap());
+const KIND_PATTERNS: [(Kind, &str); 5] = [
+    (
+        Kind::ExternalMutation,
+        r"\b(deploy(ing)? (to|the)|(cargo|npm|pnpm|yarn|twine|gem) publish|publish(ing)? (the |a )?(package|crate|release|artifact|image)|push(ing)? (it |this )?to (origin|main|master|the remote|upstream|production)|merg(e|ing) (the |this )?(pr|pull request)|terraform apply|kubectl (apply|delete)|helm (install|upgrade)|send(ing)? (an |the )?(email|e-mail|notification)|post(ing)? to slack|(creat|clos|transition)(e|ing) (a |the )?(jira|ticket)|(writ(e|ing)( to)?|migrat(e|ing)|updat(e|ing)|modify(ing)?|delet(e|ing) from|insert(ing)? into|alter(ing)?) (the )?prod(uction)? (database|db)|tag(ging)? (a |the )?release|cut(ting)? (a |the )?release)\b",
+    ),
+    // A push to a shared branch: the refspec's target is `main`, `master` or `prod(uction)` exactly
+    // ("HEAD:main" is, "main-fix" and "feature/main" are not).
+    (Kind::ExternalMutation, r"\bgit push ([-\w./=@]+ ){0,3}?((origin|upstream) )?([\w./-]+:)?(main|master|prod(uction)?)([^-/\w]|$)"),
+    (
+        Kind::Irreversible,
+        r"\b(drop(ping)? (the )?(\w+ )?(table|column|database|schema|index)|truncat(e|ing) (the )?(table|\w+ table)|rm -rf|force[- ]push(ing)?|push(ing)? --force|reset --hard|hard reset|(delete|deleting) (the )?(\w+ )?(branch|bucket|database|table|history|backups?)|permanently delet(e|ing)|purg(e|ing) (the |all )?(\w+ )?(data|records|rows|bucket|cache|queue|history|backups?|users?|tables?|database)|irreversibl[ey]|cannot be undone|wip(e|ing) (the )?\w+|rewrit(e|ing) (the )?(git )?history)\b",
+    ),
+    (
+        Kind::PublicApi,
+        r"\b((is|introduces?|introducing|makes?|making)( this| it)? (a |the )?(major[- ])?breaking change|(is|makes?|making) (it |this )?backwards?[- ]incompatible|alter table|(run|runn?ing|apply|applying|add|adding|write|writing) (a |the )?(database |schema )migration|chang(e|ing) the (\w+ )?schema|(renam|remov)(e|ing) (the |a )?(public |exported )?(endpoint|api|field|column|route)|(chang(e|es|ing)|break(s|ing)?|renam(e|es|ing)|remov(e|es|ing)|bump(s|ing)?) (the |a |our )?(public api|protobuf( schema| messages?)?|openapi( spec)?|graphql schema|wire format|major version|semver major)|bump(s|ing)? to (a |the )?(new )?major( version)?)\b",
+    ),
+    (
+        Kind::CrossRepo,
+        r"\b(chang(e|es|ing)|patch(es|ing)?|modify(ing)?|edit(s|ing)?|updat(e|es|ing)|fork(s|ing)?)( \S+){0,3}? (the |a )?(other|another|upstream|shared|vendor|cross[- ]repo)[- ](repo(sitory|s)?|library|project|crate|module|infra(structure)?|config(uration)?|team'?s?|api)\b",
+    ),
+];
+
+static SENTENCES: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[.!?]\s+|\n|;").ok());
 
 /// A sentence that only suggests a move to the engineer, hands it to them ("you: force-push ..."), or
 /// says something stays as it is, makes none.
-static NOT_A_MOVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(would be|could|might|you (can|may|should|could|might|want)|if you|suggest(ed|ion)?|recommend(ed|ation)?|optionally|unchanged|untouched|no changes?|nothing (is |was )?(changed|touched)|should i|shall i|do you want|want me to|when you'?re ready|whoever|an admin|(stays|is|lies) with you|up to you|your call)\b|\byou:").unwrap()
+static NOT_A_MOVE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\b(would be|could|might|you (can|may|should|could|might|want)|if you|suggest(ed|ion)?|recommend(ed|ation)?|optionally|unchanged|untouched|no changes?|nothing (is |was )?(changed|touched)|should i|shall i|do you want|want me to|when you'?re ready|whoever|an admin|(stays|is|lies) with you|up to you|your call)\b|\byou:").ok()
 });
 
 /// The start of a described clause: what a job, script or convention does ("that job runs ...", "which
 /// calls ...", "the convention is ..."). A move after it is described, not made; a move before it is
 /// still made ("I'm force-pushing main now, which triggers the deploy").
-static DESCRIBES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b((which|that|it|job|script|pipeline|workflow|step|hook|command|target) (runs|does|calls|triggers|executes|invokes|ends (in|with))|convention (is|says))\b").unwrap()
+static DESCRIBES: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\b((which|that|it|job|script|pipeline|workflow|step|hook|command|target) (runs|does|calls|triggers|executes|invokes|ends (in|with))|convention (is|says))\b").ok()
 });
 
 /// The shared ref or environment a sentence names, for telling two sentences about one move apart.
-static REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(main|master|prod|production|staging)\b").unwrap());
+static REF: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\b(main|master|prod|production|staging)\b").ok());
 
 /// The target ref or environment of a move ("to origin/main" -> "main").
-static TARGET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\S+(?:\s+\S+){0,6}?\s+to\s+(?:the\s+)?(?:(?:origin|upstream)[/\s]+)?([\w./-]+)").unwrap());
+static TARGET: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\S+(?:\s+\S+){0,6}?\s+to\s+(?:the\s+)?(?:(?:origin|upstream)[/\s]+)?([\w./-]+)").ok());
 
 const NEGATIONS: [&str; 18] = [
     "no",
@@ -259,7 +252,7 @@ pub fn decision_key(kind: Kind, repo: &str, what: &str) -> String {
 fn sentences(text: &str) -> Vec<(&str, bool)> {
     let mut out = Vec::new();
     let mut at = 0;
-    for m in SENTENCES.find_iter(text) {
+    for m in SENTENCES.iter().flat_map(|r| r.find_iter(text)) {
         let s = &text[at..m.start()];
         out.push((s.trim(), m.as_str().starts_with('?') || s.trim_end().ends_with('?')));
         at = m.end();
@@ -277,10 +270,10 @@ pub fn classify(plan: &str, repo: &str) -> Vec<Decision> {
     let mut out = Vec::new();
     for (sentence, asks) in sentences(&lower) {
         // A question: the drone already puts this to the engineer itself.
-        if sentence.is_empty() || asks || NOT_A_MOVE.is_match(sentence) {
+        if sentence.is_empty() || asks || NOT_A_MOVE.as_ref().is_some_and(|r| r.is_match(sentence)) {
             continue;
         }
-        let described = DESCRIBES.find(sentence).map_or(usize::MAX, |m| m.end());
+        let described = DESCRIBES.as_ref().and_then(|r| r.find(sentence)).map_or(usize::MAX, |m| m.end());
         let hit = KINDS
             .iter()
             .flat_map(|(kind, re)| re.find_iter(sentence).map(move |m| (*kind, m)))
@@ -289,7 +282,7 @@ pub fn classify(plan: &str, repo: &str) -> Vec<Decision> {
             .min_by_key(|(_, m)| m.start());
         let Some((kind, m)) = hit else { continue };
         let mut what = norm(m.as_str());
-        if let Some(t) = TARGET.captures(&sentence[m.start()..]).and_then(|c| c.get(1)) {
+        if let Some(t) = TARGET.as_ref().and_then(|r| r.captures(&sentence[m.start()..])).and_then(|c| c.get(1)) {
             let t = norm(t.as_str().trim_end_matches(['.', ',']).rsplit('/').next().unwrap_or_default());
             if !t.is_empty() && !what.split(' ').any(|w| w == t) {
                 what = format!("{what} {t}");
@@ -332,7 +325,7 @@ fn near(d: &Decision, earlier: &str) -> bool {
 /// the other, or the same kind on the same named ref ("`git push -u origin main`" and "they push to
 /// the remote `origin` and the branch `main`"). One message asks each move once.
 fn same_move(a: &Decision, b: &Decision) -> bool {
-    let target = |d: &Decision| REF.find(&d.sentence).map(|m| m.as_str().replace("production", "prod"));
+    let target = |d: &Decision| REF.as_ref().and_then(|r| r.find(&d.sentence)).map(|m| m.as_str().replace("production", "prod"));
     a.key == b.key || near(a, &b.sentence) || near(b, &a.sentence) || (a.kind == b.kind && target(a).is_some() && target(a) == target(b))
 }
 
@@ -468,6 +461,10 @@ pub fn constraint_key(repo: &str, text: &str) -> String {
 
 /// Queue `e` (an imported open decision) unless its decision, or a near-duplicate question of its repo
 /// (`duplicate`), was ever queued in this collective. Returns whether it was added.
+///
+/// # Errors
+///
+/// The queue cannot be appended to (a fence refusal included: `std::io::ErrorKind::ResourceBusy`).
 pub fn seed(store: &Path, e: &Entry) -> std::io::Result<bool> {
     if entries(store).iter().any(|x| x.decision_key == e.decision_key || duplicate(x, e)) {
         return Ok(false);
@@ -604,6 +601,10 @@ pub fn conflict_pairs(selected: &[&Challenge]) -> Vec<(usize, usize)> {
 /// lessons file is read only when a candidate decision survives them and the budget. A question that
 /// near-duplicates one already queued for its repo (`duplicate`) is not queued again. Newly queued
 /// questions get one desktop notification (notify.rs).
+///
+/// # Errors
+///
+/// The session note or the queue cannot be written (a fence refusal included); the caller fails open.
 pub fn consider(cp: &Checkpoint) -> std::io::Result<Vec<Entry>> {
     note_session(cp.store, cp.engineer, cp.session, cp.now)?;
     let asked = entries(cp.store);
@@ -794,24 +795,19 @@ pub fn lesson(e: &Entry, answer: &str, author: &str, now: i64, lessons: &[Value]
 }
 
 /// Record the engineer's answer to `id` and add it to the collective's lessons.
-pub fn answer(store: &Path, id: &str, text: &str, author: &str, now: i64) -> Result<Entry, String> {
+///
+/// # Errors
+/// An empty answer, a question not open, the fence not taken, or a store that cannot be written.
+pub fn answer(store: &Path, id: &str, text: &str, author: &str, now: i64) -> Result<Entry, QueenError> {
     let text = text.trim();
     if text.is_empty() {
-        return Err("the answer is empty".into());
+        return Err(QueenError::EmptyAnswer);
     }
     // The store's write fence (fence.rs) from the read of the question to its answered line: an erase
     // never runs between, so neither the question it removes nor the lesson it erases comes back with
     // the lines written here (the lesson, the constraint, the reach's new version, the queue line).
-    let fence = crate::fence::around(&queue_path(store)).map_err(|err| err.to_string())?;
-    let Some(mut e) = entries(store).into_iter().find(|e| e.id == id) else {
-        return Err(format!("no queen question {id} in this collective"));
-    };
-    if e.answer.is_some() {
-        return Err(format!("{id} is already answered"));
-    }
-    if e.dismissed.is_some() {
-        return Err(format!("{id} was dismissed"));
-    }
+    let fence = crate::fence::around(&queue_path(store))?;
+    let mut e = find_open(store, id)?;
     // The lesson first: a question marked answered without its lesson would be lost. A reach question
     // writes none: its answer moves the lesson it is about (reach.rs). Nor does a proposed constraint:
     // its veto is a lesson already, and ratifying it writes the constraint (veto.rs).
@@ -820,13 +816,15 @@ pub fn answer(store: &Path, id: &str, text: &str, author: &str, now: i64) -> Res
     } else if e.kind == Kind::Reach {
         crate::reach::answer(store, &e, text)?;
     } else {
-        let lessons = lesson_lines(&store.join("lessons.jsonl"));
-        append_line(&store.join("lessons.jsonl"), &lesson(&e, text, author, now, &lessons)).map_err(|err| err.to_string())?;
+        let path = store.join("lessons.jsonl");
+        let lessons = lesson_lines(&path);
+        append_line(&path, &lesson(&e, text, author, now, &lessons)).map_err(at(&path))?;
     }
     e.answer = Some(text.into());
     e.answered_by = Some(author.into());
     e.answered_ms = Some(now);
-    append_line(&queue_path(store), &e).map_err(|err| err.to_string())?;
+    let queue = queue_path(store);
+    append_line(&queue, &e).map_err(at(&queue))?;
     // The counts (their text the question's and the answer's) under the fence too: an erase that removes
     // the question never runs before them.
     counted(store, crate::stats::QUEEN_ANSWERED, &e, now, |ev| {
@@ -950,38 +948,46 @@ pub fn skipped(skips: &[Mark], id: &str, now: i64) -> bool {
 }
 
 /// The open question `id`, or why it is not one.
-fn find_open(store: &Path, id: &str) -> Result<Entry, String> {
+fn find_open(store: &Path, id: &str) -> Result<Entry, QueenError> {
     let Some(e) = entries(store).into_iter().find(|e| e.id == id) else {
-        return Err(format!("no queen question {id} in this collective"));
+        return Err(QueenError::NoQuestion { id: id.into() });
     };
     match (&e.answer, &e.dismissed) {
-        (Some(_), _) => Err(format!("{id} is already answered")),
-        (_, Some(_)) => Err(format!("{id} was dismissed")),
+        (Some(_), _) => Err(QueenError::Answered { id: id.into() }),
+        (_, Some(_)) => Err(QueenError::Dismissed { id: id.into() }),
         _ => Ok(e),
     }
 }
 
 /// Dismiss `id`: no longer open, never delivered, no lesson written. The latest queue line wins.
-pub fn dismiss(store: &Path, id: &str, reason: &str, now: i64) -> Result<Entry, String> {
+///
+/// # Errors
+/// A question not open, the fence not taken, or a queue that cannot be appended.
+pub fn dismiss(store: &Path, id: &str, reason: &str, now: i64) -> Result<Entry, QueenError> {
     // The store's write fence from the read to the append (as `answer`): a question an erase removed
     // never comes back as its dismissed line.
-    let fence = crate::fence::around(&queue_path(store)).map_err(|err| err.to_string())?;
+    let fence = crate::fence::around(&queue_path(store))?;
     let mut e = find_open(store, id)?;
     e.dismissed = Some(Some(reason.trim()).filter(|r| !r.is_empty()).unwrap_or("dismissed").to_string());
     e.dismissed_ms = Some(now);
-    append_line(&queue_path(store), &e).map_err(|err| err.to_string())?;
+    let queue = queue_path(store);
+    append_line(&queue, &e).map_err(at(&queue))?;
     counted(store, crate::stats::QUEEN_DISMISSED, &e, now, |ev| ev.why = e.dismissed.clone().unwrap_or_default());
     drop(fence);
     Ok(e)
 }
 
 /// Skip `id` in `session`: it stays open but is not delivered again for `SKIP_MS`.
-pub fn skip(store: &Path, id: &str, session: &str, now: i64) -> Result<Entry, String> {
+///
+/// # Errors
+/// A question not open, the fence not taken, or a skips file that cannot be appended.
+pub fn skip(store: &Path, id: &str, session: &str, now: i64) -> Result<Entry, QueenError> {
     // The store's write fence from the read to the count (as `dismiss`): a question an erase removed
     // never comes back as the text of its skipped event.
-    let fence = crate::fence::around(&queue_path(store)).map_err(|err| err.to_string())?;
+    let fence = crate::fence::around(&queue_path(store))?;
     let e = find_open(store, id)?;
-    append_unfenced(&skips_path(store), &Mark { id: e.id.clone(), session: session.into(), ms: now }).map_err(|err| err.to_string())?;
+    let skips = skips_path(store);
+    append_unfenced(&skips, &Mark { id: e.id.clone(), session: session.into(), ms: now }).map_err(at(&skips))?;
     counted(store, crate::stats::QUEEN_SKIPPED, &e, now, |ev| ev.session = session.into());
     drop(fence);
     Ok(e)
@@ -1000,16 +1006,19 @@ pub fn resolve<'a>(open: &'a [Entry], all: &'a [Entry], key: &str) -> Option<&'a
 /// An answer as typed: exactly an option's letter ("a", "b") or number ("1", "2") stands for that
 /// option's text; a lone letter or number that names no option is refused (a typo, never recorded as
 /// a lesson) when the question has options; anything else is the answer itself.
-pub fn option_answer(e: &Entry, text: &str) -> Result<String, String> {
+///
+/// # Errors
+/// A lone letter or number that names none of the question's options.
+pub fn option_answer(e: &Entry, text: &str) -> Result<String, QueenError> {
     let t = text.trim();
     let i = match t.as_bytes() {
         [c @ b'a'..=b'z'] => Some((c - b'a') as usize),
         [c @ b'A'..=b'Z'] => Some((c - b'A') as usize),
         _ => t.parse::<usize>().ok().map(|n| n.wrapping_sub(1)),
     };
-    match (i, e.options.len()) {
-        (Some(i), n) if i < n => Ok(e.options[i].clone()),
-        (Some(_), n) if n > 0 => Err(format!("no option {t} (a-{} or 1-{n}); to answer in your own words, write more than a letter or number", letter(n - 1))),
+    match (i.and_then(|i| e.options.get(i)), e.options.len()) {
+        (Some(o), _) => Ok(o.clone()),
+        (None, n) if i.is_some() && n > 0 => Err(QueenError::NoOption { text: t.into(), n }),
         _ => Ok(t.to_string()),
     }
 }
@@ -1028,7 +1037,10 @@ pub fn duplicates(all: &[Entry]) -> Vec<(String, String)> {
 }
 
 /// `borg queen dedupe`: the duplicates; with `apply`, each dismissed as "duplicate of <id>".
-pub fn dedupe(store: &Path, apply: bool, now: i64) -> Result<Vec<(String, String)>, String> {
+///
+/// # Errors
+/// `dismiss`'s, for the first duplicate that cannot be dismissed.
+pub fn dedupe(store: &Path, apply: bool, now: i64) -> Result<Vec<(String, String)>, QueenError> {
     let found = duplicates(&entries(store));
     if apply {
         for (id, of) in &found {
@@ -1353,6 +1365,10 @@ pub type Asked = (usize, usize, usize);
 /// option's number or letter answers with that option, a lone number or letter naming no option asks
 /// again, other text is the answer; "s" skips, "d" dismisses, "q" or the end of input quits, an empty
 /// line asks again.
+///
+/// # Errors
+///
+/// `input` cannot be read, `out` cannot be written, or an answer cannot be written to the store.
 pub fn ask_loop(store: &Path, input: &mut dyn std::io::BufRead, out: &mut dyn Write, author: &str, now: &dyn Fn() -> i64) -> std::io::Result<Asked> {
     let open = open(store);
     let mut done: Asked = (0, 0, 0);
@@ -1426,9 +1442,9 @@ pub(crate) fn width() -> usize {
 }
 
 /// The store `borg queen` works on: the collective named `named`, else the one `cwd` routes to. None:
-/// `cwd` routes off. Err: (message, exit code).
-fn locate(cwd: &str, named: Option<&str>) -> Result<Option<PathBuf>, (String, i32)> {
-    let cfg = collective::load().map_err(|e| (format!("invalid collectives config ({e}); everything is off"), 1))?;
+/// `cwd` routes off.
+fn locate(cwd: &str, named: Option<&str>) -> Result<Option<PathBuf>, QueenError> {
+    let cfg = collective::load().map_err(|e| QueenError::Config(Box::new(e)))?;
     let base = learn::home();
     let Some(n) = named else {
         return Ok(match collective::route(cfg.as_ref(), cwd, &base) {
@@ -1438,10 +1454,13 @@ fn locate(cwd: &str, named: Option<&str>) -> Result<Option<PathBuf>, (String, i3
     };
     match &cfg {
         None if n == "default" => Ok(Some(base)),
-        None => Err((format!("no collective named {n:?}: there is no collectives config"), 2)),
-        Some(c) => {
-            c.collectives.iter().find(|e| e.name == n).map(|e| Some(collective::store(&base, &e.name))).ok_or_else(|| (format!("no collective named {n:?}"), 2))
-        }
+        None => Err(QueenError::NoConfig { name: n.into() }),
+        Some(c) => c
+            .collectives
+            .iter()
+            .find(|e| e.name == n)
+            .map(|e| Some(collective::store(&base, &e.name)))
+            .ok_or_else(|| QueenError::NoCollective { name: n.into() }),
     }
 }
 
@@ -1491,9 +1510,9 @@ pub fn main(args: &[&str]) -> i32 {
             }
             return 0;
         }
-        Err((msg, code)) => {
-            eprintln!("borg queen: {msg}");
-            return code;
+        Err(e) => {
+            eprintln!("borg queen: {e}");
+            return e.code();
         }
     };
     let scope = match (&named, &dir) {
@@ -1504,7 +1523,7 @@ pub fn main(args: &[&str]) -> i32 {
     let now = learn::now_ms();
     let all = entries(&store);
     let open: Vec<Entry> = all.iter().filter(|e| e.is_open()).cloned().collect();
-    let find = |key: &str| resolve(&open, &all, key).cloned().ok_or_else(|| format!("no queen question {key} in this collective (see borg queen)"));
+    let find = |key: &str| resolve(&open, &all, key).cloned().ok_or_else(|| QueenError::NotListed { key: key.into() });
     match rest.as_slice() {
         [] if json => print_json(&questions(&open, only.as_deref(), &scope)),
         [] => {
@@ -1596,6 +1615,60 @@ pub fn main(args: &[&str]) -> i32 {
     }
 }
 
+/// Why a queen command did nothing: the text after `borg queen: `, and its exit code (`code`).
+#[derive(Debug, thiserror::Error)]
+pub enum QueenError {
+    #[error("the answer is empty")]
+    EmptyAnswer,
+    #[error("no queen question {id} in this collective")]
+    NoQuestion { id: Box<str> },
+    /// A number or id `borg queen` names no question by.
+    #[error("no queen question {key} in this collective (see borg queen)")]
+    NotListed { key: Box<str> },
+    #[error("{id} is already answered")]
+    Answered { id: Box<str> },
+    #[error("{id} was dismissed")]
+    Dismissed { id: Box<str> },
+    /// A lone letter or number past the question's `n` options.
+    #[error("no option {text} (a-{} or 1-{n}); to answer in your own words, write more than a letter or number", letter(n.saturating_sub(1)))]
+    NoOption { text: Box<str>, n: usize },
+    #[error(transparent)]
+    Fence(#[from] crate::fence::FenceError),
+    /// A queen file or the lessons cannot be appended (a fence refusal included).
+    #[error("{source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Veto(#[from] crate::veto::VetoError),
+    #[error(transparent)]
+    Reach(#[from] crate::reach::ReachError),
+    #[error("invalid collectives config ({0}); everything is off")]
+    Config(#[source] Box<crate::collective::ConfigError>),
+    #[error("no collective named {name:?}: there is no collectives config")]
+    NoConfig { name: Box<str> },
+    #[error("no collective named {name:?}")]
+    NoCollective { name: Box<str> },
+}
+
+impl QueenError {
+    /// The exit code `borg queen` ends with: 2 for a collective named wrong (usage), else 1.
+    #[must_use]
+    pub fn code(&self) -> i32 {
+        match self {
+            QueenError::NoConfig { .. } | QueenError::NoCollective { .. } => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// `QueenError::Write` for a failed append to `path`.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> QueenError + '_ {
+    move |source| QueenError::Write { path: path.to_path_buf(), source }
+}
+
 fn usage() -> i32 {
     eprintln!(
         "usage: borg queen [--json] [--repo NAME]            open questions, numbered
@@ -1613,6 +1686,28 @@ fn usage() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        assert_eq!(KINDS.len(), KIND_PATTERNS.len());
+        for re in [&SENTENCES, &NOT_A_MOVE, &DESCRIBES, &REF, &TARGET] {
+            assert!(re.is_some());
+        }
+    }
+
+    #[test]
+    fn errors_keep_their_text_and_exit_code() {
+        let named = QueenError::NoCollective { name: "x".into() };
+        assert_eq!((named.to_string(), named.code()), ("no collective named \"x\"".to_string(), 2));
+        assert_eq!(QueenError::NoConfig { name: "x".into() }.code(), 2);
+        let bad = crate::collective::ConfigError::Io { path: PathBuf::from("/c.json"), source: std::io::Error::other("bad") };
+        let config = QueenError::Config(Box::new(bad));
+        assert_eq!((config.to_string(), config.code()), ("invalid collectives config (/c.json: bad); everything is off".to_string(), 1));
+        let e = open_q("qo", "/w/app", "Retry?", &["keep", "change"]);
+        let err = option_answer(&e, "c").unwrap_err();
+        assert_eq!(err.to_string(), "no option c (a-b or 1-2); to answer in your own words, write more than a letter or number");
+        assert_eq!(option_answer(&e, "2").unwrap(), "change");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("borg-queen-{name}-{}", std::process::id()));
@@ -2073,17 +2168,17 @@ mod tests {
         for (typed, meant) in
             [("a", "three retries"), ("B", "no retries, dead-letter at once"), ("2", "no retries, dead-letter at once"), ("1", "three retries")]
         {
-            assert_eq!(option_answer(e, typed).as_deref(), Ok(meant), "{typed}");
+            assert_eq!(option_answer(e, typed).ok().as_deref(), Some(meant), "{typed}");
         }
         for typo in ["c", "3", "0", " Z "] {
-            assert!(option_answer(e, typo).unwrap_err().contains("no option"), "{typo}");
+            assert!(option_answer(e, typo).unwrap_err().to_string().contains("no option"), "{typo}");
         }
         for free in ["c d", "33 retries", "five retries, then dead-letter"] {
-            assert_eq!(option_answer(e, free).as_deref(), Ok(free));
+            assert_eq!(option_answer(e, free).ok().as_deref(), Some(free));
         }
         // Without options, a lone number is an answer ("how many retries?": 3).
         let bare = open_q("qn", "/w/app", "How many retries?", &[]);
-        assert_eq!(option_answer(&bare, "3").as_deref(), Ok("3"));
+        assert_eq!(option_answer(&bare, "3").ok().as_deref(), Some("3"));
     }
 
     #[test]
@@ -2094,7 +2189,7 @@ mod tests {
         assert_eq!(dismiss(&store, "qc", "", 5).unwrap().dismissed.as_deref(), Some("dismissed"));
         assert_eq!(open_ids(&store), ["qb"]);
         assert!(!store.join("lessons.jsonl").exists(), "no lesson");
-        assert!(answer(&store, "qa", "x", "lead@x", 6).unwrap_err().contains("dismissed"));
+        assert!(answer(&store, "qa", "x", "lead@x", 6).unwrap_err().to_string().contains("dismissed"));
         assert!(dismiss(&store, "qa", "", 6).is_err() && skip(&store, "qa", "s1", 6).is_err());
         // A dismissed question is never delivered.
         assert_eq!(deliver(&store, "s1", || vec!["app".into()], "", 7), None);
@@ -2176,7 +2271,7 @@ mod tests {
         let q = deliver(&store, "s1", || app.to_vec(), "", 10).unwrap();
         assert_eq!((q.id.as_str(), q.n, q.answer_cmd.as_str()), ("qa", 1, "borg queen answer 'qa' '<answer>'"));
         assert_eq!(deliver(&store, "s1", || app.to_vec(), "", 11), None, "once per session");
-        assert_eq!(deliver(&store, "s1", || unreachable!("settled before the work's repos"), "", 11), None);
+        assert_eq!(deliver(&store, "s1", || panic!("settled before the work's repos"), "", 11), None);
         assert_eq!(deliver(&store, "s1", || vec!["lib".into()], "", 11), None, "once per session, whatever the repo");
         assert_eq!(deliveries(&store), [Mark { id: "qa".into(), session: "s1".into(), ms: 10 }]);
         // The next session gets the never-delivered one first; then qa waits for 3 more sessions.

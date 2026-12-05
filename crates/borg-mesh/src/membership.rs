@@ -41,7 +41,7 @@ use std::sync::{LazyLock, Mutex};
 use borg::follow::{self, Mark};
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{self, Identity};
+use crate::identity::{self, Identity, IdentityError};
 use crate::to_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,8 +118,10 @@ struct Unsigned<'a> {
     sig: &'a str,
 }
 
-/// The signed bytes: a domain tag and the document without its signature (and without `also`).
-fn body(m: &Membership) -> Vec<u8> {
+/// The signed bytes: a domain tag and the document without its signature (and without `also`). Its
+/// fields are strings, numbers and lists, which always serialise; were one ever not to, the document
+/// has no body, and no signature over it verifies (`verify`).
+fn body(m: &Membership) -> Result<Vec<u8>, serde_json::Error> {
     let unsigned = Unsigned {
         collective: &m.collective,
         admin: &m.admin,
@@ -132,8 +134,8 @@ fn body(m: &Membership) -> Vec<u8> {
         sig: "",
     };
     let mut b = b"borg-membership-v1\n".to_vec();
-    serde_json::to_writer(&mut b, &unsigned).expect("membership serialises");
-    b
+    serde_json::to_writer(&mut b, &unsigned)?;
+    Ok(b)
 }
 
 /// The `id`s of the documents this process verified: each is signature-checked once, however many
@@ -174,13 +176,15 @@ impl Membership {
             sig: String::new(),
             also: Vec::new(),
         };
-        m.sig = admin.sign(&body(&m));
+        // Unsigned should the body not serialise (`body`): such a document never verifies.
+        m.sig = body(&m).map(|b| admin.sign(&b)).unwrap_or_default();
         m
     }
 
-    /// The hash that names this signed version (what a child puts in `prev`).
+    /// The hash that names this signed version (what a child puts in `prev`). A document without a
+    /// body (`body`) is named by its signature alone; it never verifies, so it never attaches.
     pub fn id(&self) -> String {
-        to_hex(self.named(&body(self)).as_bytes())
+        to_hex(self.named(&body(self).unwrap_or_default()).as_bytes())
     }
 
     /// The hash of this document's signed bytes `body` and its signature: what `id` names.
@@ -205,17 +209,21 @@ impl Membership {
 
     /// Signed by its admin, and the admin is listed as admin. Both follow from what `id` hashes, so a
     /// document this process verified before is not checked again (`VERIFIED`).
-    pub fn verify(&self) -> Result<(), String> {
-        let body = body(self);
+    ///
+    /// # Errors
+    /// The signature does not hold, or the admin is not listed as admin.
+    pub fn verify(&self) -> Result<(), MembershipError> {
+        let body = body(self).map_err(MembershipError::Serialise)?;
         let id = *self.named(&body).as_bytes();
         if VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) {
             return Ok(());
         }
         #[cfg(test)]
         CHECKED.with(|c| c.set(c.get() + 1));
-        identity::verify(&self.admin, &body, &self.sig).map_err(|e| format!("membership of {}: {e}", self.collective))?;
+        identity::verify(&self.admin, &body, &self.sig)
+            .map_err(|source| MembershipError::Signature { collective: self.collective.as_str().into(), source: Box::new(source) })?;
         if self.listed(&self.admin) != Some("admin") {
-            return Err(format!("membership of {}: its admin is not listed as admin", self.collective));
+            return Err(MembershipError::AdminNotListed { collective: self.collective.as_str().into() });
         }
         VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
         Ok(())
@@ -236,7 +244,10 @@ impl Membership {
 
     /// Adds (or changes the role of) `key`; only an admin can, and the document is re-signed.
     /// Inviting a revoked key again lifts its revocation (a fork's included).
-    pub fn invite(&mut self, admin: &Identity, key: &str, role: &str) -> Result<(), String> {
+    ///
+    /// # Errors
+    /// The document does not verify, `admin` is no admin of it, or `key` is no key.
+    pub fn invite(&mut self, admin: &Identity, key: &str, role: &str) -> Result<(), MembershipError> {
         self.check_admin(admin, "invite")?;
         identity::check_key(key)?;
         let parent = self.id();
@@ -250,14 +261,17 @@ impl Membership {
     }
 
     /// Removes `key` and records its revocation at `now_ms`; only an admin can, never itself.
-    pub fn revoke(&mut self, admin: &Identity, key: &str, now_ms: i64) -> Result<(), String> {
+    ///
+    /// # Errors
+    /// The document does not verify, `admin` is no admin of it, `key` is no key, `admin` itself, or no member.
+    pub fn revoke(&mut self, admin: &Identity, key: &str, now_ms: i64) -> Result<(), MembershipError> {
         self.check_admin(admin, "revoke")?;
         identity::check_key(key)?;
         if key == admin.public() {
-            return Err("an admin cannot revoke itself; another admin can".into());
+            return Err(MembershipError::RevokeSelf);
         }
         if self.role_of(key).is_none() {
-            return Err(format!("{key} is not a member of {}", self.collective));
+            return Err(MembershipError::NotMember { key: key.into(), collective: self.collective.as_str().into() });
         }
         let parent = self.id();
         self.members.retain(|m| m.key != key);
@@ -268,7 +282,10 @@ impl Membership {
 
     /// Switches the collective's hand-offs off (naming `admin` and `now_ms`) or on again; only an admin
     /// can, and the document is re-signed. Nothing to do when they are as asked already.
-    pub fn switch_handoffs(&mut self, admin: &Identity, off: bool, now_ms: i64) -> Result<bool, String> {
+    ///
+    /// # Errors
+    /// The document does not verify, or `admin` is no admin of it.
+    pub fn switch_handoffs(&mut self, admin: &Identity, off: bool, now_ms: i64) -> Result<bool, MembershipError> {
         self.check_admin(admin, "switch hand-offs")?;
         if self.handoffs_off.is_some() == off {
             return Ok(false);
@@ -278,17 +295,17 @@ impl Membership {
         self.resign(admin, parent).map(|()| true)
     }
 
-    fn check_admin(&self, admin: &Identity, what: &str) -> Result<(), String> {
+    fn check_admin(&self, admin: &Identity, what: &'static str) -> Result<(), MembershipError> {
         self.verify()?;
         if self.role_of(&admin.public()) != Some("admin") {
-            return Err(format!("only an admin of {} can {what}", self.collective));
+            return Err(MembershipError::NotAdmin { collective: self.collective.as_str().into(), what });
         }
         Ok(())
     }
 
     /// The next version, signed by `admin`, with the fork revocations held in `also` folded in.
-    fn resign(&mut self, admin: &Identity, parent: String) -> Result<(), String> {
-        self.version = self.version.checked_add(1).ok_or("membership version exhausted")?;
+    fn resign(&mut self, admin: &Identity, parent: String) -> Result<(), MembershipError> {
+        self.version = self.version.checked_add(1).ok_or(MembershipError::Exhausted)?;
         for a in std::mem::take(&mut self.also) {
             if self.members.iter().any(|m| m.key == a.key) {
                 self.members.retain(|m| m.key != a.key);
@@ -303,7 +320,7 @@ impl Membership {
         }
         self.prev = parent;
         self.admin = admin.public();
-        self.sig = admin.sign(&body(self));
+        self.sig = admin.sign(&body(self).map_err(MembershipError::Serialise)?);
         self.verify()
     }
 
@@ -372,13 +389,18 @@ impl Membership {
     /// it changed. With the files unchanged since a call found that their history, with the same
     /// documents of `more` beyond it, resolves to the held version, the answer is known without
     /// resolving: `resolve` sees the same documents.
-    pub fn adopt(home: &Path, more: &[Membership]) -> Result<(Membership, bool), String> {
+    ///
+    /// # Errors
+    /// No verified membership is held, or the result cannot be written.
+    pub fn adopt(home: &Path, more: &[Membership]) -> Result<(Membership, bool), MembershipError> {
         let (held, own, read, settled) = files(home, |f| {
-            let held = f.held(home)?.cloned().ok_or_else(|| format!("no membership in {}", path(home).display()))?;
+            let held = f.held(home)?.cloned().ok_or_else(|| MembershipError::NoMembership { path: path(home) })?;
             let own = f.history(home);
-            Ok::<_, String>((held, own, f.read(), f.settled.clone()))
+            Ok::<_, MembershipError>((held, own, f.read(), f.settled.clone()))
         })?;
-        let mut extra: Vec<[u8; 32]> = more.iter().filter(|d| !own.iter().any(|o| o.same_signed(d))).map(|d| *d.named(&body(d)).as_bytes()).collect();
+        // As `id` names them: a document without a body (`body`) by its signature alone.
+        let mut extra: Vec<[u8; 32]> =
+            more.iter().filter(|d| !own.iter().any(|o| o.same_signed(d))).map(|d| *d.named(&body(d).unwrap_or_default()).as_bytes()).collect();
         extra.sort_unstable();
         extra.dedup();
         let key = read.map(|r| (r, extra));
@@ -401,17 +423,26 @@ impl Membership {
     }
 
     /// The verified document in `home`'s store, if any.
-    pub fn load(home: &Path) -> Result<Option<Membership>, String> {
+    ///
+    /// # Errors
+    /// The file cannot be read, or holds a document that does not verify.
+    pub fn load(home: &Path) -> Result<Option<Membership>, MembershipError> {
         files(home, |f| Ok(f.held(home)?.cloned()))
     }
 
-    pub fn save(&self, home: &Path) -> Result<(), String> {
+    /// Verifies this version and installs it as `home`'s membership, recorded in the history.
+    ///
+    /// # Errors
+    /// It does not verify, or a file cannot be written.
+    pub fn save(&self, home: &Path) -> Result<(), MembershipError> {
         self.verify()?;
         let p = path(home);
-        std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
+        let dir = identity::dir(home);
+        std::fs::create_dir_all(&dir).map_err(|source| MembershipError::Dir { path: dir, source })?;
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self).unwrap()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let text = serde_json::to_string_pretty(self).map_err(MembershipError::Serialise)?;
+        std::fs::write(&tmp, text).map_err(at(&tmp))?;
+        std::fs::rename(&tmp, &p).map_err(at(&p))?;
         // A key this version no longer lists never completes another session to clear its records.
         let _ = borg::presence::retain_mismatches(home, |k| self.role_of(k).is_some());
         let _ = borg::presence::retain_reads(home, |k| self.role_of(k).is_some());
@@ -420,17 +451,22 @@ impl Membership {
     }
 
     /// Adds this version (as signed) to the history, once.
-    pub fn record(&self, home: &Path) -> Result<(), String> {
+    ///
+    /// # Errors
+    /// It does not verify, or the history cannot be written.
+    pub fn record(&self, home: &Path) -> Result<(), MembershipError> {
         let signed = self.signed();
         signed.verify()?;
         if files(home, |f| f.recorded(home).contains(&signed)) {
             return Ok(());
         }
         use std::io::Write;
-        std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
+        let dir = identity::dir(home);
+        std::fs::create_dir_all(&dir).map_err(|source| MembershipError::Dir { path: dir, source })?;
         let h = history_path(home);
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&h).map_err(|e| format!("{}: {e}", h.display()))?;
-        writeln!(f, "{}", serde_json::to_string(&signed).unwrap()).map_err(|e| format!("{}: {e}", h.display()))
+        let line = serde_json::to_string(&signed).map_err(MembershipError::Serialise)?;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&h).map_err(at(&h))?;
+        writeln!(f, "{line}").map_err(at(&h))
     }
 }
 
@@ -456,7 +492,7 @@ type Pool = ((Mark, Mark), Vec<[u8; 32]>);
 impl Files {
     /// The held document, `membership.json` read again if it changed. An error is not kept: the next
     /// call reads the file again.
-    fn held(&mut self, home: &Path) -> Result<Option<&Membership>, String> {
+    fn held(&mut self, home: &Path) -> Result<Option<&Membership>, MembershipError> {
         let p = path(home);
         if let Some((mark, text)) = changed(&p, self.held.as_ref().map(|h| h.0)) {
             self.held = None;
@@ -507,20 +543,20 @@ fn changed(p: &Path, seen: Option<Mark>) -> Option<(Mark, String)> {
 
 /// The verified document in `text`, what `p` holds. Text that is no document (a missing, unreadable or
 /// non-UTF-8 file reads as empty) is read again the plain way, for its exact answer.
-fn held_in(p: &Path, text: &str) -> Result<Option<Membership>, String> {
+fn held_in(p: &Path, text: &str) -> Result<Option<Membership>, MembershipError> {
     let Ok(m) = serde_json::from_str::<Membership>(text) else { return read_held(p) };
     m.verify()?;
     Ok(Some(m))
 }
 
 /// The verified document at `p`, read the plain way: none when the file is missing.
-fn read_held(p: &Path) -> Result<Option<Membership>, String> {
+fn read_held(p: &Path) -> Result<Option<Membership>, MembershipError> {
     let text = match std::fs::read_to_string(p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", p.display())),
+        Err(source) => return Err(MembershipError::File { path: p.to_path_buf(), source }),
     };
-    let m: Membership = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+    let m: Membership = serde_json::from_str(&text).map_err(|source| MembershipError::Parse { path: p.to_path_buf(), source })?;
     m.verify()?;
     Ok(Some(m))
 }
@@ -539,11 +575,66 @@ fn recorded_in(text: &str) -> Vec<Membership> {
 
 /// The documents in a file an admin handed over: one document (membership.json) or one per line
 /// (membership-history.jsonl).
-pub fn parse_docs(text: &str) -> Result<Vec<Membership>, String> {
+///
+/// # Errors
+/// A non-empty line that is no document.
+pub fn parse_docs(text: &str) -> Result<Vec<Membership>, serde_json::Error> {
     if let Ok(m) = serde_json::from_str::<Membership>(text) {
         return Ok(vec![m.signed()]);
     }
-    text.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str::<Membership>(l).map(|m| m.signed()).map_err(|e| e.to_string())).collect()
+    text.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str::<Membership>(l).map(|m| m.signed())).collect()
+}
+
+/// Why a membership document does not verify, may not be changed as asked, or cannot be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum MembershipError {
+    #[error("membership of {collective}: {source}")]
+    Signature {
+        collective: Box<str>,
+        #[source]
+        source: Box<IdentityError>,
+    },
+    #[error("membership of {collective}: its admin is not listed as admin")]
+    AdminNotListed { collective: Box<str> },
+    #[error("only an admin of {collective} can {what}")]
+    NotAdmin { collective: Box<str>, what: &'static str },
+    #[error("an admin cannot revoke itself; another admin can")]
+    RevokeSelf,
+    #[error("{key} is not a member of {collective}")]
+    NotMember { key: Box<str>, collective: Box<str> },
+    #[error("membership version exhausted")]
+    Exhausted,
+    /// A key to invite or revoke that is no key.
+    #[error(transparent)]
+    Key(#[from] IdentityError),
+    #[error("no membership in {}", path.display())]
+    NoMembership { path: PathBuf },
+    /// The store's mesh directory `path` cannot be created. The Display is the OS's text alone.
+    #[error("{source}")]
+    Dir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    File {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("membership does not serialise: {0}")]
+    Serialise(#[source] serde_json::Error),
+}
+
+/// [`MembershipError::File`] at `path`, for `map_err`.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> MembershipError + '_ {
+    move |source| MembershipError::File { path: path.to_path_buf(), source }
 }
 
 #[cfg(test)]
@@ -582,6 +673,36 @@ mod tests {
         let versions: Vec<String> = borg::protocol::versions(&ha).into_keys().collect();
         assert_eq!(versions, vec![eve.public()], "and the version it last told");
         for h in [ha, hb, hc] {
+            let _ = std::fs::remove_dir_all(h);
+        }
+    }
+
+    /// Each refusal is its own variant, and reads as the String it was.
+    #[test]
+    fn refusals_are_typed_and_read_as_before() {
+        let ((ha, admin), (hb, bob)) = (node("err-a"), node("err-b"));
+        let mut m = Membership::found("work", &admin);
+        let e = m.clone().revoke(&admin, &admin.public(), 1).unwrap_err();
+        assert!(matches!(e, MembershipError::RevokeSelf), "{e:?}");
+        assert_eq!(e.to_string(), "an admin cannot revoke itself; another admin can");
+        let e = m.clone().revoke(&admin, &bob.public(), 1).unwrap_err();
+        assert_eq!(e.to_string(), format!("{} is not a member of work", bob.public()));
+        let e = m.clone().invite(&bob, &bob.public(), "member").unwrap_err();
+        assert_eq!(e.to_string(), "only an admin of work can invite");
+        m.invite(&admin, &bob.public(), "member").unwrap();
+        let mut forged = m.clone();
+        forged.version += 1;
+        assert_eq!(forged.verify().unwrap_err().to_string(), "membership of work: bad signature");
+
+        // A broken membership.json is an error naming it, not a membership of none.
+        std::fs::create_dir_all(identity::dir(&hb)).unwrap();
+        std::fs::write(path(&hb), "{not json").unwrap();
+        let e = Membership::load(&hb).unwrap_err();
+        assert!(matches!(e, MembershipError::Parse { .. }), "{e:?}");
+        assert!(e.to_string().starts_with(&format!("{}: ", path(&hb).display())), "{e}");
+        assert_eq!(Membership::adopt(&ha, &[]).unwrap_err().to_string(), format!("no membership in {}", path(&ha).display()));
+        assert!(parse_docs("{not json").is_err());
+        for h in [ha, hb] {
             let _ = std::fs::remove_dir_all(h);
         }
     }
@@ -658,7 +779,7 @@ mod tests {
     /// An admin signs `d` as it is (the test's stand-in for a hand-edited document).
     fn sign_as(admin: &Identity, mut d: Membership) -> Membership {
         d.admin = admin.public();
-        d.sig = admin.sign(&body(&d));
+        d.sig = admin.sign(&body(&d).unwrap());
         d
     }
 
@@ -713,7 +834,7 @@ mod tests {
         let mut top = maxed.clone();
         top.members.push(Member { key: a1.public(), role: "admin".into() });
         let mut top = sign_as(&a1, top);
-        assert!(top.invite(&a1, &a2.public(), "member").unwrap_err().contains("exhausted"));
+        assert!(matches!(top.invite(&a1, &a2.public(), "member"), Err(MembershipError::Exhausted)));
         for h in [ha, hb] {
             let _ = std::fs::remove_dir_all(h);
         }
@@ -981,12 +1102,12 @@ mod tests {
         let (h, a) = node("body");
         let b = Identity::load_or_create(&h.join("b")).unwrap();
         let mut m = Membership::found("work", &a);
-        assert_eq!(body(&m), old::body(&m), "a founding version: no prev, revoked or merged");
+        assert_eq!(body(&m).unwrap(), old::body(&m), "a founding version: no prev, revoked or merged");
         m.invite(&a, &b.public(), "member").unwrap();
         m.revoke(&a, &b.public(), 7).unwrap();
         m.merged.push("ab".into());
         m.also.push(Also { from: "cd".into(), key: b.public(), at_ms: 3 });
-        assert_eq!(body(&m), old::body(&m), "prev, revoked, merged; also dropped");
+        assert_eq!(body(&m).unwrap(), old::body(&m), "prev, revoked, merged; also dropped");
         assert_eq!(m.id(), old::id(&m));
         let _ = std::fs::remove_dir_all(h);
     }
@@ -1046,7 +1167,7 @@ mod tests {
                 assert_eq!(docs[0].resolve(&more), old::resolve(&docs[0], &more), "seed {seed} round {round}: resolve");
                 for _ in 0..2 {
                     let want = old::adopt(&ho, &more);
-                    assert_eq!(Membership::adopt(&hn, &more), want, "seed {seed} round {round}: adopt");
+                    assert_eq!(Membership::adopt(&hn, &more).map_err(|e| e.to_string()), want, "seed {seed} round {round}: adopt");
                     if let Ok((tip, moved)) = &want {
                         seen[4] += usize::from(!tip.also.is_empty());
                         seen[5] += usize::from(*moved);
@@ -1091,7 +1212,7 @@ mod tests {
         let sends = (0..=docs.len()).map(|n| docs[..n].to_vec()).chain([reversed.clone()]);
         for more in sends {
             for _ in 0..2 {
-                assert_eq!(Membership::adopt(&hn, &more), old::adopt(&ho, &more));
+                assert_eq!(Membership::adopt(&hn, &more).map_err(|e| e.to_string()), old::adopt(&ho, &more));
                 assert_eq!(file_bytes(&hn), file_bytes(&ho));
             }
         }
@@ -1103,7 +1224,7 @@ mod tests {
             for more in [&docs, &reversed] {
                 for _ in 0..2 {
                     let want = old::adopt(&ho, more);
-                    assert_eq!(Membership::adopt(&hn, more), want, "from version {}", start.version);
+                    assert_eq!(Membership::adopt(&hn, more).map_err(|e| e.to_string()), want, "from version {}", start.version);
                     assert_eq!(file_bytes(&hn), file_bytes(&ho), "from version {}", start.version);
                     moved += usize::from(want.is_ok_and(|w| w.1));
                 }

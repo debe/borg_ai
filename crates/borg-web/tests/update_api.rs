@@ -3,6 +3,9 @@
 //! version: one on this node's protocol, one on an older one with what it misses (borg protocol.rs
 //! `NOTES`), and one nothing syncs with. A store without `mesh/` or a check has none of it, never an error.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::sync::Arc;
 
 use axum::body::Body;

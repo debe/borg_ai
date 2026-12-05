@@ -274,60 +274,129 @@ pub fn config_path() -> PathBuf {
 
 /// The config, if present. An unreadable or invalid config routes everything off: a broken file
 /// must never leak a private repo into a shared collective.
-pub fn load() -> Result<Option<Config>, String> {
+///
+/// # Errors
+///
+/// The config file exists but cannot be read, is no valid JSON for a `Config`, or fails
+/// [`Config::check`].
+pub fn load() -> Result<Option<Config>, ConfigError> {
     load_from(&config_path())
 }
 
 /// `load` from an explicit path (the mesh re-reads it per session; tests use temp files).
-pub fn load_from(p: &Path) -> Result<Option<Config>, String> {
+///
+/// # Errors
+///
+/// As [`load`], each error naming `p`.
+pub fn load_from(p: &Path) -> Result<Option<Config>, ConfigError> {
     match std::fs::read_to_string(p) {
         Ok(t) => {
-            let cfg: Config = serde_json::from_str(&t).map_err(|e| format!("{}: {e}", p.display()))?;
-            cfg.check().map_err(|e| format!("{}: {e}", p.display()))?;
+            let cfg: Config = serde_json::from_str(&t).map_err(|source| ConfigError::Json { path: p.to_path_buf(), source })?;
+            cfg.check().map_err(|e| e.at(p))?;
             Ok(Some(cfg))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", p.display())),
+        Err(source) => Err(ConfigError::Io { path: p.to_path_buf(), source }),
     }
 }
 
 impl Config {
     /// Every collective must have a store of its own (see the module doc).
-    pub fn check(&self) -> Result<(), String> {
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Invalid`] (without a path) naming the first rule the config breaks.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        let invalid = |why: Invalid| Err(ConfigError::Invalid { path: None, why: Box::new(why) });
         if let Some(p) = &self.personal
             && !self.collectives.iter().any(|c| &c.name == p && c.share == Share::Local)
         {
-            return Err(format!("personal: {p:?} is not a collective with \"share\": \"local\""));
+            return invalid(Invalid::PersonalNotLocal { name: p.clone() });
         }
         let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
         for c in &self.collectives {
             if let Some(other) = seen.insert(store_name(&c.name).to_lowercase(), &c.name) {
-                return Err(format!("collectives {other:?} and {:?} would share one store; rename one", c.name));
+                return invalid(Invalid::SharedStore { first: other.to_string(), second: c.name.clone() });
             }
         }
         let mut names = std::collections::HashSet::new();
         let mut owner: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
         for e in &self.engineers {
             if e.name.trim().is_empty() {
-                return Err("engineers: an entry has no name".into());
+                return invalid(Invalid::NoName);
             }
             if !names.insert(e.name.trim().to_lowercase()) {
-                return Err(format!("engineers: {:?} is listed twice; merge the entries", e.name));
+                return invalid(Invalid::ListedTwice { name: e.name.clone() });
             }
             if e.emails.is_empty() {
-                return Err(format!("engineers: {:?} lists no emails", e.name));
+                return invalid(Invalid::NoEmails { name: e.name.clone() });
             }
             for m in e.emails.iter().map(|m| m.trim().to_lowercase()) {
                 if m.is_empty() {
-                    return Err(format!("engineers: {:?} lists an empty email", e.name));
+                    return invalid(Invalid::EmptyEmail { name: e.name.clone() });
                 }
                 if let Some(other) = owner.insert(m.clone(), &e.name).filter(|o| *o != e.name) {
-                    return Err(format!("engineers: {m} is listed under both {other:?} and {:?}", e.name));
+                    return invalid(Invalid::EmailTwice { email: m, first: other.to_string(), second: e.name.clone() });
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Why the collectives config cannot be used: everything then routes off.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The file exists but cannot be read.
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file is no valid JSON for a `Config`.
+    #[error("{}: {source}", path.display())]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The config breaks a rule of `Config::check`; `path` once it was read from a file.
+    #[error("{}{why}", prefix(path.as_deref()))]
+    Invalid { path: Option<PathBuf>, why: Box<Invalid> },
+}
+
+impl ConfigError {
+    /// The error as read from the file `p`.
+    fn at(self, p: &Path) -> ConfigError {
+        match self {
+            ConfigError::Invalid { why, .. } => ConfigError::Invalid { path: Some(p.to_path_buf()), why },
+            other => other,
+        }
+    }
+}
+
+fn prefix(path: Option<&Path>) -> String {
+    path.map_or_else(String::new, |p| format!("{}: ", p.display()))
+}
+
+/// The rule of `Config::check` a config breaks.
+#[derive(Debug, thiserror::Error)]
+pub enum Invalid {
+    #[error("personal: {name:?} is not a collective with \"share\": \"local\"")]
+    PersonalNotLocal { name: String },
+    #[error("collectives {first:?} and {second:?} would share one store; rename one")]
+    SharedStore { first: String, second: String },
+    #[error("engineers: an entry has no name")]
+    NoName,
+    #[error("engineers: {name:?} is listed twice; merge the entries")]
+    ListedTwice { name: String },
+    #[error("engineers: {name:?} lists no emails")]
+    NoEmails { name: String },
+    #[error("engineers: {name:?} lists an empty email")]
+    EmptyEmail { name: String },
+    #[error("engineers: {email} is listed under both {first:?} and {second:?}")]
+    EmailTwice { email: String, first: String, second: String },
 }
 
 pub(crate) fn expand(p: &str) -> PathBuf {
@@ -617,7 +686,7 @@ mod tests {
             r#"{ "collectives": [ { "name": "x", "paths": ["/a"], "share": "local" }, { "name": "x", "paths": ["/b"] } ] }"#,
             r#"{ "collectives": [ { "name": "Team", "paths": ["/a"], "share": "local" }, { "name": "team", "paths": ["/b"] } ] }"#,
         ] {
-            assert!(cfg(json).check().unwrap_err().contains("share one store"), "{json}");
+            assert!(cfg(json).check().unwrap_err().to_string().contains("share one store"), "{json}");
             let p = std::env::temp_dir().join(format!("borg-collective-dup-{}.json", std::process::id()));
             std::fs::write(&p, json).unwrap();
             assert!(load_from(&p).is_err(), "load rejects it, so everything routes off");
@@ -684,7 +753,7 @@ mod tests {
         ] {
             let p = std::env::temp_dir().join(format!("borg-collective-eng-{}.json", std::process::id()));
             std::fs::write(&p, json).unwrap();
-            let e = load_from(&p).unwrap_err();
+            let e = load_from(&p).unwrap_err().to_string();
             assert!(e.contains(why) && e.contains(&p.display().to_string()), "{json}: {e}");
             let _ = std::fs::remove_file(&p);
         }
@@ -715,5 +784,28 @@ mod tests {
     fn no_config_keeps_one_default_collective() {
         let r = route(None, "/anything", Path::new("/b"));
         assert_eq!(r, Route::Collective { name: "default".into(), home: PathBuf::from("/b"), share: Share::Team });
+    }
+
+    /// The check names the rule alone; a file names its path once before it; an unreadable file is
+    /// an I/O error with its path, a broken one a JSON error with its path.
+    #[test]
+    fn config_errors_name_the_path_once() {
+        let two = r#"{ "collectives": [ { "name": "x", "paths": ["/a"] }, { "name": "X", "paths": ["/b"] } ] }"#;
+        let e = cfg(two).check().unwrap_err();
+        assert_eq!(e.to_string(), r#"collectives "x" and "X" would share one store; rename one"#);
+        let d = std::env::temp_dir().join(format!("borg-collective-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("c.json");
+        std::fs::write(&p, two).unwrap();
+        let e = load_from(&p).unwrap_err();
+        assert_eq!(e.to_string(), format!(r#"{}: collectives "x" and "X" would share one store; rename one"#, p.display()));
+        assert!(matches!(e, ConfigError::Invalid { path: Some(_), .. }));
+        std::fs::write(&p, "{").unwrap();
+        let e = load_from(&p).unwrap_err();
+        assert!(matches!(e, ConfigError::Json { .. }) && e.to_string().starts_with(&format!("{}: ", p.display())), "{e}");
+        let e = load_from(&d).unwrap_err();
+        assert!(matches!(e, ConfigError::Io { .. }) && e.to_string().starts_with(&format!("{}: ", d.display())), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

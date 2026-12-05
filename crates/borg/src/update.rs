@@ -164,27 +164,31 @@ fn version_of(tag: &str) -> Option<String> {
 }
 
 /// The latest release's version from the release feed at `url` (curl, `CHECK_SECS`).
-fn fetch_latest(url: &str) -> Result<String, String> {
+fn fetch_latest(url: &str) -> Result<String, UpdateError> {
     let out = std::process::Command::new("curl")
         .args(["-fsSL", "--max-time", CHECK_SECS, url])
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("curl: {e}"))?;
+        .map_err(|source| UpdateError::Run { tool: "curl", source })?;
     if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if why.is_empty() { format!("curl {url} failed ({})", out.status) } else { why });
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(UpdateError::Curl(Box::new(CurlFailed { url: url.to_string(), status: out.status, stderr })));
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("{url}: not JSON ({e})"))?;
-    let tag = v.get("tag_name").and_then(serde_json::Value::as_str).ok_or_else(|| format!("{url}: no tag_name"))?;
-    version_of(tag).ok_or_else(|| format!("{url}: tag_name {tag:?} is no version"))
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|source| UpdateError::NotJson { url: url.to_string(), source })?;
+    let Some(tag) = v.get("tag_name").and_then(serde_json::Value::as_str) else { return Err(UpdateError::NoTag { url: url.to_string() }) };
+    version_of(tag).ok_or_else(|| UpdateError::NotVersion(Box::new(NotVersion { url: url.to_string(), tag: tag.to_string() })))
 }
 
 /// Asks the release feed (`BORG_RELEASES_URL`, else `RELEASES_URL`) and records the answer in
 /// `update.json`; a failure is recorded too (the earlier `latest` kept). Off with
 /// `BORG_UPDATE_CHECK=off`: then it does nothing and says so.
-pub fn check() -> Result<Checked, String> {
+///
+/// # Errors
+///
+/// [`UpdateError::Off`] when the check is switched off; a failed check is recorded, not returned.
+pub fn check() -> Result<Checked, UpdateError> {
     if !on() {
-        return Err("the release check is off (BORG_UPDATE_CHECK=off)".into());
+        return Err(UpdateError::Off);
     }
     let url = std::env::var("BORG_RELEASES_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| RELEASES_URL.into());
     let p = path();
@@ -200,7 +204,8 @@ fn check_into(update: &Path, url: &str, now: i64) -> Checked {
     let record = match fetch_latest(url) {
         Ok(v) => Record { checked: Checked { checked_ms: now, latest: Some(v), error: None }, failing_since_ms: None },
         Err(e) => Record {
-            checked: Checked { checked_ms: now, latest: before.checked.latest, error: Some(e) },
+            // update.json keeps the reason as its text.
+            checked: Checked { checked_ms: now, latest: before.checked.latest, error: Some(e.to_string()) },
             failing_since_ms: Some(before.failing_since_ms.unwrap_or(now)),
         },
     };
@@ -501,16 +506,16 @@ pub fn sha256_file(path: &Path) -> Option<String> {
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn download(url: &str, to: &Path) -> Result<(), String> {
+fn download(url: &str, to: &Path) -> Result<(), UpdateError> {
     let ok = std::process::Command::new("curl")
         .args(["-fsSL", "--max-time", DOWNLOAD_SECS, "-o"])
         .arg(to)
         .arg(url)
         .stdin(std::process::Stdio::null())
         .status()
-        .map_err(|e| format!("curl: {e}"))?
+        .map_err(|source| UpdateError::Run { tool: "curl", source })?
         .success();
-    if ok { Ok(()) } else { Err(format!("download failed: {url}")) }
+    if ok { Ok(()) } else { Err(UpdateError::Download { url: url.to_string() }) }
 }
 
 /// The binaries of a release, in the order they are replaced: `borg` last, so a borg that runs is
@@ -543,13 +548,13 @@ fn alive(pid: i32) -> bool {
 /// Installs release `version` for `target` into `dir` (where `borg` lives): downloads the tarball and
 /// its `.sha256` into a temporary directory in `dir` (same filesystem), checks the hash, extracts, and
 /// renames each binary over its old one. Nothing in `dir` changes unless all three are ready.
-fn tarball(version: &str, target: &str, dir: &Path) -> Result<(), String> {
+fn tarball(version: &str, target: &str, dir: &Path) -> Result<(), UpdateError> {
     let base = std::env::var("BORG_DOWNLOAD_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| DOWNLOAD_URL.into());
     let name = format!("borg-v{version}-{target}");
     let url = format!("{}/v{version}/{name}.tar.gz", base.trim_end_matches('/'));
     sweep(dir);
     let tmp = TempDir(dir.join(format!("{TEMP_PREFIX}{}", std::process::id())));
-    std::fs::create_dir(&tmp.0).map_err(|e| format!("{}: cannot write there ({e})", dir.display()))?;
+    std::fs::create_dir(&tmp.0).map_err(|source| UpdateError::NotWritable { dir: dir.to_path_buf(), source })?;
     let tgz = tmp.0.join(format!("{name}.tar.gz"));
     let sum = tmp.0.join(format!("{name}.tar.gz.sha256"));
     println!("downloading {url}");
@@ -558,24 +563,32 @@ fn tarball(version: &str, target: &str, dir: &Path) -> Result<(), String> {
     let want = std::fs::read_to_string(&sum).unwrap_or_default().split_whitespace().next().unwrap_or_default().to_lowercase();
     let got = sha256_file(&tgz).unwrap_or_default();
     if want.is_empty() || want != got {
-        return Err(format!("sha256 mismatch for {name}.tar.gz: expected {want}, got {got}"));
+        return Err(UpdateError::Sha256(Box::new(Sha256Mismatch { name, want, got })));
     }
     println!("sha256 ok: {got}");
-    let ok = std::process::Command::new("tar").arg("-xzf").arg(&tgz).arg("-C").arg(&tmp.0).status().map_err(|e| format!("tar: {e}"))?.success();
+    let ok = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(&tgz)
+        .arg("-C")
+        .arg(&tmp.0)
+        .status()
+        .map_err(|source| UpdateError::Run { tool: "tar", source })?
+        .success();
     if !ok {
-        return Err(format!("tar could not extract {name}.tar.gz"));
+        return Err(UpdateError::Extract { name });
     }
     let from = tmp.0.join(&name);
     for b in BINARIES {
         let p = from.join(b);
         if !p.is_file() {
-            return Err(format!("{name}.tar.gz has no {b}"));
+            return Err(UpdateError::NoBinary { name, binary: b });
         }
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", p.display()))?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(|source| UpdateError::Io { path: p, source })?;
     }
     for b in BINARIES {
-        std::fs::rename(from.join(b), dir.join(b)).map_err(|e| format!("{}: {e}", dir.join(b).display()))?;
+        let to = dir.join(b);
+        std::fs::rename(from.join(b), &to).map_err(|source| UpdateError::Io { path: to, source })?;
     }
     println!("installed borg, borg-mesh and borg-web {version} to {}", dir.display());
     Ok(())
@@ -583,17 +596,17 @@ fn tarball(version: &str, target: &str, dir: &Path) -> Result<(), String> {
 
 /// `cargo install` of `crates` (`protocol::CRATES` order: `borg-ai` last) at `version`; stops at the
 /// first that fails.
-fn cargo(version: &str, crates: &[&str]) -> Result<(), String> {
+fn cargo(version: &str, crates: &[&str]) -> Result<(), UpdateError> {
     for &c in crates {
         println!("cargo install {c} --locked --force --version {version}");
         let ok = std::process::Command::new("cargo")
             .args(["install", c, "--locked", "--force", "--version", version])
             .stdin(std::process::Stdio::null())
             .status()
-            .map_err(|e| format!("cargo: {e}"))?
+            .map_err(|source| UpdateError::Run { tool: "cargo", source })?
             .success();
         if !ok {
-            return Err(format!("cargo install {c} failed"));
+            return Err(UpdateError::CargoInstall { krate: c.to_string() });
         }
     }
     Ok(())
@@ -816,6 +829,88 @@ pub fn main(args: &[&str]) -> i32 {
     refresh(&bin)
 }
 
+/// Why `borg update` checked or installed nothing: a tool that could not run or failed, an answer of
+/// the release feed that names no version, or a release that is not whole. The Display is the text
+/// `borg update` prints (and `update.json` records for a failed check).
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("the release check is off (BORG_UPDATE_CHECK=off)")]
+    Off,
+    /// curl, tar or cargo could not be started.
+    #[error("{tool}: {source}")]
+    Run {
+        tool: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{0}")]
+    Curl(Box<CurlFailed>),
+    #[error("{url}: not JSON ({source})")]
+    NotJson {
+        url: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{url}: no tag_name")]
+    NoTag { url: String },
+    /// The feed's `tag_name` is no version.
+    #[error("{0}")]
+    NotVersion(Box<NotVersion>),
+    #[error("download failed: {url}")]
+    Download { url: String },
+    #[error("{}: cannot write there ({source})", dir.display())]
+    NotWritable {
+        dir: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{0}")]
+    Sha256(Box<Sha256Mismatch>),
+    #[error("tar could not extract {name}.tar.gz")]
+    Extract { name: String },
+    #[error("{name}.tar.gz has no {binary}")]
+    NoBinary { name: String, binary: &'static str },
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cargo install {krate} failed")]
+    CargoInstall { krate: String },
+}
+
+/// curl exited with `status`: its stderr, or when it printed none, the URL and the status.
+#[derive(Debug)]
+pub struct CurlFailed {
+    url: String,
+    status: std::process::ExitStatus,
+    stderr: String,
+}
+
+impl std::fmt::Display for CurlFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.stderr.is_empty() { write!(f, "curl {} failed ({})", self.url, self.status) } else { f.write_str(&self.stderr) }
+    }
+}
+
+/// The feed at `url` names a `tag_name` that is no version.
+#[derive(Debug, thiserror::Error)]
+#[error("{url}: tag_name {tag:?} is no version")]
+pub struct NotVersion {
+    url: String,
+    tag: String,
+}
+
+/// The release tarball `name` does not hash to its published sum.
+#[derive(Debug, thiserror::Error)]
+#[error("sha256 mismatch for {name}.tar.gz: expected {want}, got {got}")]
+pub struct Sha256Mismatch {
+    name: String,
+    want: String,
+    got: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,5 +1073,22 @@ mod tests {
         assert_eq!(method(&d.join("bin/borg"), Some("x86_64-unknown-linux-gnu")), Method::Tarball("x86_64-unknown-linux-gnu"));
         assert_eq!(method(&cargo_bin().join("borg"), Some("x86_64-unknown-linux-gnu")), Method::Cargo);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// curl's failure reads as its stderr, or without one as the URL and the status; an off check and
+    /// a broken release keep their sentences.
+    #[test]
+    fn update_errors_read_as_before() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(22 << 8);
+        let quiet = CurlFailed { url: "https://x/latest".into(), status, stderr: String::new() };
+        assert_eq!(quiet.to_string(), format!("curl https://x/latest failed ({status})"));
+        let said = CurlFailed { url: "https://x/latest".into(), status, stderr: "curl: (22) 404".into() };
+        assert_eq!(UpdateError::Curl(Box::new(said)).to_string(), "curl: (22) 404");
+        assert_eq!(UpdateError::Off.to_string(), "the release check is off (BORG_UPDATE_CHECK=off)");
+        assert_eq!(UpdateError::NotVersion(Box::new(NotVersion { url: "u".into(), tag: "x".into() })).to_string(), r#"u: tag_name "x" is no version"#);
+        let e = UpdateError::Sha256(Box::new(Sha256Mismatch { name: "borg-v1".into(), want: "a".into(), got: "b".into() }));
+        assert_eq!(e.to_string(), "sha256 mismatch for borg-v1.tar.gz: expected a, got b");
+        assert_eq!(UpdateError::NoBinary { name: "borg-v1".into(), binary: "borg" }.to_string(), "borg-v1.tar.gz has no borg");
     }
 }

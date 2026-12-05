@@ -322,24 +322,24 @@ pub(crate) struct Entry<'a> {
 pub(crate) const TEST_STOP: &str = "BORG_TEST_HANDOFF_STOP";
 
 /// Why a step did not go on.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum Halt {
     /// The log could not be written: the step did not run.
-    Io(std::io::Error),
-    /// The operation failed, and why (a remote refused or unreachable, a checkout that failed).
+    #[error("cannot write the hand-off log: {0}")]
+    Io(#[source] std::io::Error),
+    /// A check or flag of the hand-off refused the step, in the text `borg handoff` prints.
+    #[error(transparent)]
+    Handoff(#[from] super::HandoffError),
+    /// A git call of the step failed: git's own line.
+    #[error(transparent)]
+    Git(#[from] super::git::GitError),
+    /// The operation ended, and why: the text its `Ended` step logged (a remote refused or
+    /// unreachable, a checkout that failed, a refresh that found the offer taken).
+    #[error("{0}")]
     Failed(String),
     /// `TEST_STOP` asked to stop here.
+    #[error("stopped after step {0} ({TEST_STOP})")]
     Stopped(&'static str),
-}
-
-impl std::fmt::Display for Halt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Halt::Io(e) => write!(f, "cannot write the hand-off log: {e}"),
-            Halt::Failed(why) => f.write_str(why),
-            Halt::Stopped(s) => write!(f, "stopped after step {s} ({TEST_STOP})"),
-        }
-    }
 }
 
 /// An operation in progress on one hand-off: holds its lock until dropped.

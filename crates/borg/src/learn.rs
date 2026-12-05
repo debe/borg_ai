@@ -45,14 +45,16 @@ use crate::trust;
 pub mod candidates;
 pub mod regret;
 
-static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(no\b|nope|don'?t|do not|stop|wrong|that'?s not|not what|why did you|why do you|i said|instead|you should|never\b|always\b|please don'?t|double check|carefully check|check against|are you sure|hmm|but\b|just a second|still\b|can'?t we|don'?t we|isn'?t)").unwrap()
+// Detectors: a literal that failed to build would match nothing (no correction, no rejection, no
+// denial seen), never more; `literals_build` proves they build.
+static CORRECTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(no\b|nope|don'?t|do not|stop|wrong|that'?s not|not what|why did you|why do you|i said|instead|you should|never\b|always\b|please don'?t|double check|carefully check|check against|are you sure|hmm|but\b|just a second|still\b|can'?t we|don'?t we|isn'?t)").ok()
 });
-static REJECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)want to proceed with this tool use.*?the user said:\s*(.*)").unwrap());
+static REJECTION: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?is)want to proceed with this tool use.*?the user said:\s*(.*)").ok());
 /// A tool call the engineer refused without saying why: omp's approval prompt ("Tool call denied by
 /// user: bash"), omp over ACP ("Tool call rejected by user (bash)"), Claude's plain rejection.
-static DENIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(tool call denied by user: |tool call rejected by user \(|the user doesn'?t want to proceed with this tool use)").unwrap()
+static DENIAL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(tool call denied by user: |tool call rejected by user \(|the user doesn'?t want to proceed with this tool use)").ok()
 });
 
 /// The longest excerpt an episode keeps of a correction, a rejected tool call, and the task as the
@@ -70,7 +72,7 @@ pub const PROPOSAL_CHARS: usize = 2000;
 /// A prompt that pushes back on the drone's last proposal (same heuristic as the offline miner).
 pub fn is_correction(prompt: &str) -> bool {
     let t = prompt.trim();
-    t.len() > 3 && !t.starts_with('<') && CORRECTION.is_match(t)
+    t.len() > 3 && !t.starts_with('<') && CORRECTION.as_ref().is_some_and(|r| r.is_match(t))
 }
 
 /// How a prompt becomes a correction episode (`BORG_CORRECTION_GATE`): `model` (default), every prompt
@@ -106,14 +108,14 @@ pub(crate) fn tail_chars(s: &str, n: usize) -> &str {
 
 /// The engineer's words from a rejected tool call or plan, if any.
 pub fn rejection(error: &str) -> Option<String> {
-    let said = REJECTION.captures(error)?.get(1)?.as_str();
+    let said = REJECTION.as_ref()?.captures(error)?.get(1)?.as_str();
     let said = said.split("Note: The user").next().unwrap_or(said).trim();
     (said.len() > 3).then(|| said.chars().take(EXCERPT_CHARS).collect())
 }
 
 /// A refusal that carries no words (see `DENIAL`): the engineer's reason is their next prompt.
 pub fn denied(error: &str) -> bool {
-    rejection(error).is_none() && DENIAL.is_match(error)
+    rejection(error).is_none() && DENIAL.as_ref().is_some_and(|r| r.is_match(error))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1542,6 +1544,11 @@ fn learn_unlocked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        assert!(CORRECTION.is_some() && REJECTION.is_some() && DENIAL.is_some());
+    }
 
     /// A regret or review finding checked against the erases before (notes/regret.rs `Held`, outside the
     /// fence) and erased before its append is neither appended nor counted, and its caller's event does

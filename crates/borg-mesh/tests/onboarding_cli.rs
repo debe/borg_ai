@@ -3,6 +3,9 @@
 //! `join <ticket> --apply`, and holds the admin's lesson. Relays are off: the test stays on
 //! localhost and never touches the network.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};

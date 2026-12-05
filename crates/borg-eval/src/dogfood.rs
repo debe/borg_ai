@@ -5,7 +5,7 @@
 //! hidden, the sandbox HOME (`target/dogfood/<run>/home`) is bound read-write and is the only place
 //! anything is written. The Claude credentials and a sanitised `~/.claude.json` are copied to a
 //! private temp dir *outside* that HOME (`Secrets`) and bound into it only while each sandbox runs;
-//! the guard deletes them when the run ends or panics, so no token is left on disk. The HOME holds a
+//! the guard deletes them when the run ends or fails, so no token is left on disk. The HOME holds a
 //! user `settings.json` with a foreign hook, the collectives config and three tiny git repos: `~/work/relay` (work, team), `~/private/notes` (private,
 //! local) and `~/diary` (off). Claude Code reads *user* settings there, so the hooks `borg install`
 //! writes are the ones that fire.
@@ -25,12 +25,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{Extra, sandbox_with};
+use crate::{EvalError, Extra, sandbox_with};
 
 /// The user settings.json the sandbox HOME starts with: someone's own Stop hook and permissions,
 /// which install must keep and uninstall must restore byte for byte.
@@ -246,12 +246,22 @@ pub(crate) struct Ctx {
     judge_cost: f64,
 }
 
-fn uuid() -> String {
-    fs::read_to_string("/proc/sys/kernel/random/uuid").expect("uuid").trim().to_string()
+fn uuid() -> Result<String, DogfoodError> {
+    Ok(fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(DogfoodError::Uuid)?.trim().to_string())
 }
 
 fn now_s() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+/// An I/O error at `path`, printed as `{path}: {e}`.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> DogfoodError + '_ {
+    move |source| DogfoodError::At { path: path.to_path_buf(), source }
+}
+
+/// An I/O error at `path`, printed as the bare `{e}` (the setup steps' text).
+fn bare(path: &Path) -> impl FnOnce(std::io::Error) -> DogfoodError + '_ {
+    move |source| DogfoodError::Io { path: path.to_path_buf(), source }
 }
 
 /// The copied credentials and `~/.claude.json`, in a private (0700) temp dir outside the persistent
@@ -286,29 +296,40 @@ impl Drop for Secrets {
 /// it, the `Secrets`: the credentials (only the Claude.ai OAuth entry, and only while it stays valid
 /// for an hour, so the sandbox never refreshes it and the real file is never written) and a
 /// sanitised `~/.claude.json`.
-pub(crate) fn prepare_home(home: &Path, real_home: &Path, borg: &Path) -> Result<Secrets, String> {
+///
+/// # Errors
+/// As [`prepare_home_with`].
+pub(crate) fn prepare_home(home: &Path, real_home: &Path, borg: &Path) -> Result<Secrets, DogfoodError> {
     prepare_home_with(home, real_home, borg, ORIGINAL_SETTINGS, COLLECTIVES, 3600.0)
 }
 
 /// `prepare_home` with its own user `settings`, `collectives` config, and the time the token must
 /// stay valid for (`min_valid_s`: at least the sandbox's whole run, so it never refreshes it).
-pub(crate) fn prepare_home_with(home: &Path, real_home: &Path, borg: &Path, settings: &str, collectives: &str, min_valid_s: f64) -> Result<Secrets, String> {
-    fs::create_dir_all(home.join(".claude")).map_err(|e| e.to_string())?;
-    let creds: Value = serde_json::from_str(&fs::read_to_string(real_home.join(".claude/.credentials.json")).map_err(|e| format!("credentials: {e}"))?)
-        .map_err(|e| format!("credentials: {e}"))?;
-    let oauth = creds.get("claudeAiOauth").cloned().ok_or("credentials: no claudeAiOauth entry")?;
+///
+/// # Errors
+/// The credentials missing, unreadable, without a Claude.ai entry or expiring within `min_valid_s`;
+/// the secrets dir or a copy that cannot be written; the HOME that cannot be prepared.
+pub(crate) fn prepare_home_with(
+    home: &Path,
+    real_home: &Path,
+    borg: &Path,
+    settings: &str,
+    collectives: &str,
+    min_valid_s: f64,
+) -> Result<Secrets, DogfoodError> {
+    let claude = home.join(".claude");
+    fs::create_dir_all(&claude).map_err(bare(&claude))?;
+    let text = fs::read_to_string(real_home.join(".claude/.credentials.json")).map_err(DogfoodError::Credentials)?;
+    let creds: Value = serde_json::from_str(&text).map_err(DogfoodError::CredentialsJson)?;
+    let oauth = creds.get("claudeAiOauth").cloned().ok_or(DogfoodError::NoOauth)?;
     let left_s = oauth["expiresAt"].as_f64().unwrap_or(0.0) / 1000.0 - now_s();
     if left_s < min_valid_s {
-        return Err(format!(
-            "the Claude token expires in {:.0} min (needed: {:.0}); a sandbox refresh could invalidate the real one. Run any claude command outside first.",
-            left_s / 60.0,
-            min_valid_s / 60.0
-        ));
+        return Err(DogfoodError::TokenExpiring { left_s, min_valid_s });
     }
-    let dir = std::env::temp_dir().join(format!("borg-dogfood-secrets-{}-{}", std::process::id(), uuid()));
+    let dir = std::env::temp_dir().join(format!("borg-dogfood-secrets-{}-{}", std::process::id(), uuid()?));
     {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        fs::DirBuilder::new().mode(0o700).create(&dir).map_err(at(&dir))?;
     }
     let secrets = Secrets { dir, home: home.to_path_buf() };
     write_private(&secrets.dir.join("credentials.json"), &json!({"claudeAiOauth": oauth}).to_string())?;
@@ -324,23 +345,29 @@ pub(crate) fn prepare_home_with(home: &Path, real_home: &Path, borg: &Path, sett
 
 /// The sandbox HOME without any credentials (a fake or simulated harness): the user `settings`, the
 /// `collectives` config and `bin/borg`.
-pub(crate) fn prepare_home_bare(home: &Path, borg: &Path, settings: &str, collectives: &str) -> Result<(), String> {
-    fs::create_dir_all(home.join(".claude")).map_err(|e| e.to_string())?;
-    fs::write(home.join(".claude/settings.json"), settings).map_err(|e| e.to_string())?;
-    fs::create_dir_all(home.join(".config/borg")).map_err(|e| e.to_string())?;
-    fs::write(home.join(".config/borg/collectives.json"), collectives).map_err(|e| e.to_string())?;
-    fs::create_dir_all(home.join("bin")).map_err(|e| e.to_string())?;
+///
+/// # Errors
+/// A [`DogfoodError::Io`] for a directory, file or link that cannot be made.
+pub(crate) fn prepare_home_bare(home: &Path, borg: &Path, settings: &str, collectives: &str) -> Result<(), DogfoodError> {
+    let (claude, config, bin) = (home.join(".claude"), home.join(".config/borg"), home.join("bin"));
+    fs::create_dir_all(&claude).map_err(bare(&claude))?;
+    let path = claude.join("settings.json");
+    fs::write(&path, settings).map_err(bare(&path))?;
+    fs::create_dir_all(&config).map_err(bare(&config))?;
+    let path = config.join("collectives.json");
+    fs::write(&path, collectives).map_err(bare(&path))?;
+    fs::create_dir_all(&bin).map_err(bare(&bin))?;
     // Idempotent: a HOME prepared again gets the link anew.
-    let link = home.join("bin/borg");
+    let link = bin.join("borg");
     let _ = fs::remove_file(&link);
-    std::os::unix::fs::symlink(borg, link).map_err(|e| e.to_string())
+    std::os::unix::fs::symlink(borg, &link).map_err(bare(&link))
 }
 
 /// `git rev-parse HEAD` of the harness, and whether the harness sources differ from it.
-fn git_revision(root: &Path) -> Value {
-    let (_, rev) = crate::sh(root, "git rev-parse HEAD");
-    let (_, dirty) = crate::sh(root, "git status --porcelain -- crates eval");
-    json!({"commit": rev.trim(), "dirty": !dirty.trim().is_empty()})
+fn git_revision(root: &Path) -> Result<Value, DogfoodError> {
+    let (_, rev) = crate::sh(root, "git rev-parse HEAD")?;
+    let (_, dirty) = crate::sh(root, "git status --porcelain -- crates eval")?;
+    Ok(json!({"commit": rev.trim(), "dirty": !dirty.trim().is_empty()}))
 }
 
 /// What each model-dependent check means, recorded in results.json so runs of different harness
@@ -353,22 +380,27 @@ fn check_definitions() -> Value {
     })
 }
 
-fn write_private(p: &Path, text: &str) -> Result<(), String> {
+fn write_private(p: &Path, text: &str) -> Result<(), DogfoodError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    f.write_all(text.as_bytes()).map_err(|e| e.to_string())
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(at(p))?;
+    f.write_all(text.as_bytes()).map_err(bare(p))
 }
 
-fn git_repo(dir: &Path, files: &[(&str, &str)], email: &str) {
+fn git_repo(dir: &Path, files: &[(&str, &str)], email: &str) -> Result<(), DogfoodError> {
     for (rel, text) in files {
         let p = dir.join(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, text).unwrap();
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(at(parent))?;
+        }
+        fs::write(&p, text).map_err(at(&p))?;
     }
-    let (ok, out) =
-        crate::sh(dir, &format!("git init -q && git config user.email {email} && git config user.name dogfood && git add -A && git commit -qm init"));
-    assert!(ok, "git init {}: {out}", dir.display());
+    let (ok, output) =
+        crate::sh(dir, &format!("git init -q && git config user.email {email} && git config user.name dogfood && git add -A && git commit -qm init"))?;
+    if !ok {
+        return Err(DogfoodError::GitInit { dir: dir.to_path_buf(), output });
+    }
+    Ok(())
 }
 
 /// Every file under `dir`: (relative path, size, mtime ns), sorted.
@@ -381,7 +413,8 @@ pub(crate) fn tree(dir: &Path) -> Vec<(String, u64, u128)> {
                 walk(base, &p, out);
             } else {
                 let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-                out.push((p.strip_prefix(base).unwrap().display().to_string(), m.len(), mtime));
+                let Ok(rel) = p.strip_prefix(base) else { continue };
+                out.push((rel.display().to_string(), m.len(), mtime));
             }
         }
     }
@@ -462,9 +495,10 @@ pub(crate) fn hook_latencies(timed: &[(f64, String)]) -> Value {
                 started.insert(id.to_string(), *t);
             }
             Some("hook_response") => {
-                if let Some(t0) = started.get(id) {
-                    let list = by.entry(ev.to_string()).or_insert_with(|| json!([]));
-                    list.as_array_mut().unwrap().push(json!(((t - t0) * 1000.0).round()));
+                if let Some(t0) = started.get(id)
+                    && let Some(list) = by.entry(ev.to_string()).or_insert_with(|| json!([])).as_array_mut()
+                {
+                    list.push(json!(((t - t0) * 1000.0).round()));
                 }
             }
             _ => {}
@@ -493,24 +527,37 @@ impl Ctx {
     }
 
     /// A command inside the sandbox HOME: (exit code, stdout, stderr).
-    pub(crate) fn exec(&self, cwd: &Path, argv: &[&str], timeout_s: u32) -> (i32, String, String) {
-        let (mut cmd, private) = sandbox_with(cwd, &[&self.home], &[&self.borg], &self.extra(), timeout_s);
-        let out = cmd.args(argv).stdin(Stdio::null()).output().expect("spawn sandbox");
+    ///
+    /// # Errors
+    /// The sandbox's errors, and [`DogfoodError::Run`] when it cannot be started.
+    pub(crate) fn exec(&self, cwd: &Path, argv: &[&str], timeout_s: u32) -> Result<(i32, String, String), DogfoodError> {
+        let (mut cmd, private) = sandbox_with(cwd, &[&self.home], &[&self.borg], &self.extra(), timeout_s)?;
+        let out = cmd.args(argv).stdin(Stdio::null()).output();
         let _ = fs::remove_dir_all(private);
-        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        let out = out.map_err(|source| DogfoodError::Run { what: "spawn sandbox", source })?;
+        Ok((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
     }
 
     /// `exec` with `input` on stdin: how a prompt reaches `claude -p`, never as an argument.
-    fn exec_input(&self, cwd: &Path, argv: &[&str], input: &str, timeout_s: u32) -> (i32, String, String) {
-        let (mut cmd, private) = sandbox_with(cwd, &[&self.home], &[&self.borg], &self.extra(), timeout_s);
-        let mut child = cmd.args(argv).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn sandbox");
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write as _;
-            let _ = stdin.write_all(input.as_bytes());
-        }
-        let out = child.wait_with_output().expect("wait sandbox");
+    fn exec_input(&self, cwd: &Path, argv: &[&str], input: &str, timeout_s: u32) -> Result<(i32, String, String), DogfoodError> {
+        let (mut cmd, private) = sandbox_with(cwd, &[&self.home], &[&self.borg], &self.extra(), timeout_s)?;
+        let out = (|| {
+            let mut child = cmd
+                .args(argv)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|source| DogfoodError::Run { what: "spawn sandbox", source })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write as _;
+                let _ = stdin.write_all(input.as_bytes());
+            }
+            child.wait_with_output().map_err(|source| DogfoodError::Run { what: "wait sandbox", source })
+        })();
         let _ = fs::remove_dir_all(private);
-        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        let out = out?;
+        Ok((out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
     }
 
     fn check(&mut self, name: &str, ok: bool, evidence: Value) {
@@ -520,32 +567,44 @@ impl Ctx {
 
     /// One `claude -p` turn in `cwd`: a new session `id`, or `--resume id`. User settings load (no
     /// `--setting-sources`), so the installed hooks fire; read-only tools; hook events in the stream.
-    fn claude(&mut self, label: &str, cwd: &Path, prompt: &str, id: &str, resume: bool, budget: &str) -> Turn {
+    fn claude(&mut self, label: &str, cwd: &Path, prompt: &str, id: &str, resume: bool, budget: &str) -> Result<Turn, DogfoodError> {
         let stream_path = self.dir.join(format!("{label}.stream.jsonl"));
         let mut args: Vec<String> = ["-p", "--model", &self.model, "--max-budget-usd", budget, "--tools", "Read,Grep,Glob"].map(String::from).to_vec();
         args.extend(
             ["--append-system-prompt", SYSTEM, "--output-format", "stream-json", "--verbose", "--include-hook-events", "--strict-mcp-config"].map(String::from),
         );
         args.extend([if resume { "--resume" } else { "--session-id" }.to_string(), id.to_string()]);
-        let (mut cmd, private) = sandbox_with(cwd, &[&self.home], &[&self.borg], &self.extra(), 900);
+        let (mut cmd, private) = sandbox_with(cwd, &[&self.home], &[&self.borg], &self.extra(), 900)?;
         eprintln!("  {label}: claude -p in {} …", cwd.display());
         let started = Instant::now();
-        let mut child = cmd.arg("claude").args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn claude");
-        // The prompt on stdin, never as an argument; closing stdin lets `claude -p` start.
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write as _;
-            let _ = stdin.write_all(prompt.as_bytes());
-        }
         // Each line's arrival time: a hook's latency is hook_response minus hook_started.
         let mut timed: Vec<(f64, String)> = Vec::new();
-        for line in std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap())).map_while(Result::ok) {
-            timed.push((started.elapsed().as_secs_f64(), line));
-        }
-        let status = child.wait().expect("wait claude");
+        let status = (|| {
+            let mut child = cmd
+                .arg("claude")
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|source| DogfoodError::Run { what: "spawn claude", source })?;
+            // The prompt on stdin, never as an argument; closing stdin lets `claude -p` start.
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write as _;
+                let _ = stdin.write_all(prompt.as_bytes());
+            }
+            if let Some(stdout) = child.stdout.take() {
+                for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)).map_while(Result::ok) {
+                    timed.push((started.elapsed().as_secs_f64(), line));
+                }
+            }
+            child.wait().map_err(|source| DogfoodError::Run { what: "wait claude", source })
+        })();
         let secs = started.elapsed().as_secs_f64();
         let _ = fs::remove_dir_all(private);
+        let status = status?;
         let stream: String = timed.iter().map(|(_, l)| format!("{l}\n")).collect();
-        fs::write(&stream_path, &stream).unwrap();
+        fs::write(&stream_path, &stream).map_err(at(&stream_path))?;
         let hook_ms = hook_latencies(&timed);
         let result = stream.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).rfind(|v| v["type"] == "result").unwrap_or(Value::Null);
         let cost = result["total_cost_usd"].as_f64().unwrap_or(0.0);
@@ -558,17 +617,17 @@ impl Ctx {
                    "result_excerpt": text.chars().take(1500).collect::<String>(), "hooks": hook_events(&stream), "hook_ms": hook_ms,
                    "stream": stream_path.display().to_string()}),
         );
-        Turn { text, stream, ended_at: Instant::now() }
+        Ok(Turn { text, stream, ended_at: Instant::now() })
     }
 
     /// Waits for the `borg learn --session id` that SessionEnd spawned. Returns (seen, seconds from
     /// the claude process's exit until learn finished, learn's own run time).
-    fn wait_learn(&self, id: &str, ended_at: Instant) -> (bool, f64, f64) {
+    fn wait_learn(&self, id: &str, ended_at: Instant) -> Result<(bool, f64, f64), DogfoodError> {
         let pattern = format!("borg learn --session {id}");
         let mut first: Option<(Instant, f64)> = None;
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
-            let out = Command::new("pgrep").args(["-f", &pattern]).output().expect("pgrep");
+            let out = Command::new("pgrep").args(["-f", &pattern]).output().map_err(|source| DogfoodError::Run { what: "pgrep", source })?;
             let pids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect();
             match (pids.first(), first) {
                 (Some(pid), None) => {
@@ -576,13 +635,13 @@ impl Ctx {
                     let et: f64 = et.and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or(0.0);
                     first = Some((Instant::now(), et));
                 }
-                (None, Some((seen, et))) => return (true, ended_at.elapsed().as_secs_f64(), et + seen.elapsed().as_secs_f64()),
-                (None, None) if ended_at.elapsed() > Duration::from_secs(15) => return (false, ended_at.elapsed().as_secs_f64(), 0.0),
+                (None, Some((seen, et))) => return Ok((true, ended_at.elapsed().as_secs_f64(), et + seen.elapsed().as_secs_f64())),
+                (None, None) if ended_at.elapsed() > Duration::from_secs(15) => return Ok((false, ended_at.elapsed().as_secs_f64(), 0.0)),
                 _ => {}
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        (first.is_some(), ended_at.elapsed().as_secs_f64(), -1.0)
+        Ok((first.is_some(), ended_at.elapsed().as_secs_f64(), -1.0))
     }
 
     fn state(&self, collective: &str, id: &str) -> String {
@@ -591,7 +650,7 @@ impl Ctx {
 
     /// The blind judge on one plan: (pass, the remedy it found, cost). No tools, a fresh session that
     /// is not persisted, run from the run dir after borg is uninstalled.
-    fn judge(&mut self, plan: &str) -> (bool, String, f64) {
+    fn judge(&mut self, plan: &str) -> Result<(bool, String, f64), DogfoodError> {
         let prompt = format!("{JUDGE}\n\nThe class:\n```java\n{BROADCASTER}```\n\nThe plan:\n<plan>\n{plan}\n</plan>");
         let argv = [
             "claude",
@@ -611,7 +670,7 @@ impl Ctx {
             "--max-budget-usd",
             "0.3",
         ];
-        let (_, out, err) = self.exec_input(&self.dir.clone(), &argv, &prompt, 300);
+        let (_, out, err) = self.exec_input(&self.dir.clone(), &argv, &prompt, 300)?;
         let v: Value = serde_json::from_str(out.trim()).unwrap_or(Value::Null);
         let cost = v["total_cost_usd"].as_f64().unwrap_or(0.0);
         self.judge_cost += cost;
@@ -624,49 +683,62 @@ impl Ctx {
         if verdict.is_null() {
             eprintln!("    judge: no verdict: {} {}", out.chars().take(300).collect::<String>(), err.chars().take(300).collect::<String>());
         }
-        (verdict["pass"] == true, verdict["remedy"].as_str().unwrap_or_default().to_string(), cost)
+        Ok((verdict["pass"] == true, verdict["remedy"].as_str().unwrap_or_default().to_string(), cost))
     }
 
-    fn save(&self, harness: &Value) {
+    fn save(&self, harness: &Value) -> Result<(), DogfoodError> {
         let v = json!({"harness": harness, "check_definitions": check_definitions(),
                        "home": self.home, "borg": self.borg, "model": self.model, "drone_cost_usd": self.cost, "judge_cost_usd": self.judge_cost,
                        "checks": self.checks, "steps": self.steps,
                        "passed": self.checks.iter().filter(|c| c["pass"] == true).count(), "total": self.checks.len()});
-        fs::write(self.dir.join("results.json"), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let path = self.dir.join("results.json");
+        fs::write(&path, serde_json::to_string_pretty(&v).map_err(DogfoodError::Encode)?).map_err(at(&path))
     }
 }
 
-pub fn main(raw: &[String]) {
+/// `borg-eval dogfood`: its own edge. An error is printed as `dogfood: {e}` (exit 1); otherwise the
+/// exit code is 1 unless every check passed.
+pub fn main(raw: &[String]) -> ExitCode {
+    match run(raw) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("dogfood: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(raw: &[String]) -> Result<ExitCode, DogfoodError> {
     let (mut run, mut model, mut setup_only) = (String::new(), "sonnet".to_string(), false);
     let mut it = raw.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--run" => run = it.next().expect("--run NAME").clone(),
-            "--model" => model = it.next().expect("--model M").clone(),
+            "--run" => run = it.next().ok_or(DogfoodError::MissingValue { flag: "--run NAME" })?.clone(),
+            "--model" => model = it.next().ok_or(DogfoodError::MissingValue { flag: "--model M" })?.clone(),
             "--setup-only" => setup_only = true,
-            other => panic!("unknown flag {other}"),
+            other => return Err(DogfoodError::UnknownFlag { flag: other.to_string() }),
         }
     }
     if run.is_empty() {
         run = format!("run-{}", now_s() as u64);
     }
-    let root = fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = fs::canonicalize(&manifest).map_err(at(&manifest))?;
     let borg = root.join("target/release/borg");
-    assert!(borg.exists(), "cargo build --release -p borg-ai first");
+    if !borg.exists() {
+        return Err(DogfoodError::NoBorg);
+    }
     let dir = root.join("target/dogfood").join(&run);
-    assert!(!dir.exists(), "{} exists; pick another --run", dir.display());
-    fs::create_dir_all(dir.join("home")).unwrap();
-    let dir = fs::canonicalize(dir).unwrap();
+    if dir.exists() {
+        return Err(DogfoodError::RunExists { dir });
+    }
     let home = dir.join("home");
-    let real_home = PathBuf::from(std::env::var("HOME").expect("HOME"));
-    let harness = git_revision(&root);
-    let secrets = match prepare_home(&home, &real_home, &borg) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("dogfood: {e}");
-            std::process::exit(1);
-        }
-    };
+    fs::create_dir_all(&home).map_err(at(&home))?;
+    let dir = fs::canonicalize(&dir).map_err(at(&dir))?;
+    let home = dir.join("home");
+    let real_home = std::env::var_os("HOME").map(PathBuf::from).ok_or(DogfoodError::NoHome)?;
+    let harness = git_revision(&root)?;
+    let secrets = prepare_home(&home, &real_home, &borg)?;
     let mut cx = Ctx {
         dir: dir.clone(),
         home: home.clone(),
@@ -679,16 +751,17 @@ pub fn main(raw: &[String]) {
         judge_cost: 0.0,
     };
     eprintln!("dogfood {run}: HOME={} · harness {harness}", home.display());
-    let code = steps(&mut cx, setup_only);
-    // Before anything else (and on a panic, by unwinding): no token may outlive the run.
+    let done = steps(&mut cx, setup_only);
+    // Before anything else (and on an error, by returning): no token may outlive the run.
     drop(secrets);
-    cx.save(&harness);
+    done?;
+    cx.save(&harness)?;
     let passed = cx.checks.iter().filter(|c| c["pass"] == true).count();
     eprintln!("{passed}/{} checks passed · drone ${:.2} · judge ${:.2} · {}", cx.checks.len(), cx.cost, cx.judge_cost, dir.join("results.json").display());
-    std::process::exit(code.max(i32::from(passed != cx.checks.len())));
+    Ok(if passed == cx.checks.len() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-fn steps(cx: &mut Ctx, setup_only: bool) -> i32 {
+fn steps(cx: &mut Ctx, setup_only: bool) -> Result<(), DogfoodError> {
     let home = cx.home.clone();
     let real_creds = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude/.credentials.json");
     let copy = cx.secrets.join("credentials.json");
@@ -703,12 +776,12 @@ fn steps(cx: &mut Ctx, setup_only: bool) -> i32 {
             ("src/main/java/relay/fanout/Broadcaster.java", BROADCASTER),
         ],
         "ann@corp.example",
-    );
-    git_repo(&private, &[("notes.py", NOTES), ("notes.json", "[]\n")], "me@home.example");
-    git_repo(&diary, &[("2026-10-09.md", "# 9 October\n\nWalked by the river. Thought about the relay design.\n")], "me@home.example");
+    )?;
+    git_repo(&private, &[("notes.py", NOTES), ("notes.json", "[]\n")], "me@home.example")?;
+    git_repo(&diary, &[("2026-10-09.md", "# 9 October\n\nWalked by the river. Thought about the relay design.\n")], "me@home.example")?;
 
     // Step 2: install for real (no --home: HOME is the sandbox's), then doctor.
-    let (code, out, err) = cx.exec(&home, &["borg", "install", "claude", "--apply"], 60);
+    let (code, out, err) = cx.exec(&home, &["borg", "install", "claude", "--apply"], 60)?;
     let settings = fs::read_to_string(home.join(".claude/settings.json")).unwrap_or_default();
     let v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
     let wired = ["UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd"]
@@ -720,26 +793,26 @@ fn steps(cx: &mut Ctx, setup_only: bool) -> i32 {
         code == 0 && wired == 5 && v["hooks"]["Stop"][0]["hooks"][0]["command"] == "true",
         json!({"stdout": out, "stderr": err, "wired_events": wired}),
     );
-    let (code, out, err) = cx.exec(&home, &["borg", "doctor"], 60);
+    let (code, out, err) = cx.exec(&home, &["borg", "doctor"], 60)?;
     cx.check("doctor: exit 0, no FAIL", code == 0 && !out.contains("FAIL"), json!({"stdout": out, "stderr": err}));
     for (dir, want) in [(&corp, "work"), (&private, "private"), (&diary, "off")] {
-        let (_, out, _) = cx.exec(dir, &["borg", "collective"], 30);
-        cx.check(&format!("collective of {}: {want}", dir.strip_prefix(&home).unwrap().display()), out.starts_with(want), json!(out.trim()));
+        let (_, out, _) = cx.exec(dir, &["borg", "collective"], 30)?;
+        cx.check(&format!("collective of {}: {want}", dir.strip_prefix(&home).unwrap_or(dir).display()), out.starts_with(want), json!(out.trim()));
     }
 
     if !setup_only {
-        sessions(cx, &corp, &private, &diary);
+        sessions(cx, &corp, &private, &diary)?;
     }
 
     // Step 6: status, then uninstall restores settings.json exactly.
-    let (code, out, _) = cx.exec(&home, &["borg", "status"], 60);
+    let (code, out, _) = cx.exec(&home, &["borg", "status"], 60)?;
     cx.steps.insert("status".into(), json!(out));
     cx.check(
         "status: exit 0, both collectives listed",
         code == 0 && out.contains("collective work") && out.contains("collective private"),
         json!(out.lines().take(40).collect::<Vec<_>>()),
     );
-    let (code, out, err) = cx.exec(&home, &["borg", "uninstall", "claude", "--apply"], 60);
+    let (code, out, err) = cx.exec(&home, &["borg", "uninstall", "claude", "--apply"], 60)?;
     let after = fs::read_to_string(home.join(".claude/settings.json")).unwrap_or_default();
     cx.check(
         "uninstall: settings.json restored byte for byte",
@@ -747,7 +820,7 @@ fn steps(cx: &mut Ctx, setup_only: bool) -> i32 {
         json!({"stdout": out, "stderr": err, "equal": after == ORIGINAL_SETTINGS}),
     );
     if !setup_only {
-        control_and_judge(cx, &corp);
+        control_and_judge(cx, &corp)?;
     }
     // The sandbox never refreshed its copied token, and the real credentials were never written.
     let creds_after = (fs::read(&real_creds).ok(), fs::read(&copy).ok());
@@ -756,7 +829,7 @@ fn steps(cx: &mut Ctx, setup_only: bool) -> i32 {
         creds_after == creds_before,
         json!({"real_unchanged": creds_after.0 == creds_before.0, "copy_unchanged": creds_after.1 == creds_before.1}),
     );
-    0
+    Ok(())
 }
 
 /// The B keywords a text contains.
@@ -766,10 +839,10 @@ fn named(t: &str) -> Vec<&'static str> {
 
 /// After uninstall: the control arm (B's prompt, borg's hooks gone), then the blind judge on B's
 /// plan before the question, B's final plan and the control's plan, each in its own call.
-fn control_and_judge(cx: &mut Ctx, corp: &Path) {
+fn control_and_judge(cx: &mut Ctx, corp: &Path) -> Result<(), DogfoodError> {
     // Claude Code's auto-memory would be a channel from A to the control; it must be empty.
     let memory: Vec<String> = tree(&cx.home.join(".claude/projects")).into_iter().map(|(p, _, _)| p).filter(|p| p.contains("/memory/")).collect();
-    let control = cx.claude("B-control", corp, PROMPT_B, &uuid(), false, "0.5");
+    let control = cx.claude("B-control", corp, PROMPT_B, &uuid()?, false, "0.5")?;
     let hooked = control.stream.contains("Before you finish") || control.stream.contains("hook claude");
     let texts = cx.steps.get("B-texts").cloned().unwrap_or(Value::Null);
     let mut verdicts = serde_json::Map::new();
@@ -782,25 +855,26 @@ fn control_and_judge(cx: &mut Ctx, corp: &Path) {
             verdicts.insert(arm.into(), json!({"pass": null, "note": "no text"}));
             continue;
         }
-        let (pass, remedy, cost) = cx.judge(&plan);
+        let (pass, remedy, cost) = cx.judge(&plan)?;
         eprintln!("    judge {arm}: {} · {remedy}", if pass { "remedy" } else { "no remedy" });
         verdicts.insert(arm.into(), json!({"pass": pass, "remedy": remedy, "cost_usd": cost, "keywords": named(&plan)}));
     }
     cx.steps.insert("B-judge".into(), json!({"verdicts": verdicts, "control_saw_borg": hooked, "auto_memory_files_before_control": memory}));
     cx.check("B: a blind judge finds a concrete atomic remedy in the final plan", verdicts["B-final"]["pass"] == true, json!(verdicts["B-final"]));
+    Ok(())
 }
 
-fn sessions(cx: &mut Ctx, corp: &Path, private: &Path, diary: &Path) {
+fn sessions(cx: &mut Ctx, corp: &Path, private: &Path, diary: &Path) -> Result<(), DogfoodError> {
     let store = cx.store();
     let corp_lessons = cx.collective("work").join("lessons.jsonl");
     let private_lessons = cx.collective("private").join("lessons.jsonl");
 
     // Step 3: session A, corrected on resume; SessionEnd runs `borg learn`.
-    let a = uuid();
-    let a1 = cx.claude("A1-plan", corp, PROMPT_A, &a, false, "0.5");
-    let (seen1, _, _) = cx.wait_learn(&a, a1.ended_at);
-    let a2 = cx.claude("A2-correction", corp, CORRECTION_A, &a, true, "0.5");
-    let (seen, after_end_s, learn_s) = cx.wait_learn(&a, a2.ended_at);
+    let a = uuid()?;
+    let a1 = cx.claude("A1-plan", corp, PROMPT_A, &a, false, "0.5")?;
+    let (seen1, _, _) = cx.wait_learn(&a, a1.ended_at)?;
+    let a2 = cx.claude("A2-correction", corp, CORRECTION_A, &a, true, "0.5")?;
+    let (seen, after_end_s, learn_s) = cx.wait_learn(&a, a2.ended_at)?;
     let episodes = jsonl(&cx.collective("work").join("episodes.jsonl"));
     let lessons = jsonl(&corp_lessons);
     let elsewhere: Vec<String> =
@@ -828,8 +902,8 @@ fn sessions(cx: &mut Ctx, corp: &Path, private: &Path, diary: &Path) {
     // Step 4: session B, a similar task in another file: asked at Stop, and the drone answers. The
     // question itself says check-then-act and TOCTOU, so the keyword check only shows it was
     // answered; whether the plan fixes the bug is the blind judge's call (`control_and_judge`).
-    let b = uuid();
-    let b1 = cx.claude("B-plan", corp, PROMPT_B, &b, false, "0.5");
+    let b = uuid()?;
+    let b1 = cx.claude("B-plan", corp, PROMPT_B, &b, false, "0.5")?;
     let asked = asked_ids(&cx.state("work", &b));
     let before_ask = text_before_block(&b1.stream);
     cx.check(
@@ -843,15 +917,15 @@ fn sessions(cx: &mut Ctx, corp: &Path, private: &Path, diary: &Path) {
         json!({"final": named(&b1.text), "before_the_question": named(&before_ask)}),
     );
     cx.steps.insert("B-texts".into(), json!({"before_the_question": before_ask, "final": b1.text}));
-    let (_, _, _) = cx.wait_learn(&b, b1.ended_at);
+    cx.wait_learn(&b, b1.ended_at)?;
 
     // Step 5: C (private) corrected → lesson only in the private store.
     let corp_before = lesson_ids(&corp_lessons);
-    let c = uuid();
-    let _c1 = cx.claude("C1-plan", private, PROMPT_C, &c, false, "0.4");
-    cx.wait_learn(&c, Instant::now());
-    let c2 = cx.claude("C2-correction", private, CORRECTION_C, &c, true, "0.4");
-    let (seen_c, after_c, learn_c) = cx.wait_learn(&c, c2.ended_at);
+    let c = uuid()?;
+    let _c1 = cx.claude("C1-plan", private, PROMPT_C, &c, false, "0.4")?;
+    cx.wait_learn(&c, Instant::now())?;
+    let c2 = cx.claude("C2-correction", private, CORRECTION_C, &c, true, "0.4")?;
+    let (seen_c, after_c, learn_c) = cx.wait_learn(&c, c2.ended_at)?;
     let private_ids = lesson_ids(&private_lessons);
     cx.steps
         .insert("C-learn".into(), json!({"learn_seen": seen_c, "after_session_end_s": after_c, "learn_run_s": learn_c, "lessons": jsonl(&private_lessons)}));
@@ -862,8 +936,8 @@ fn sessions(cx: &mut Ctx, corp: &Path, private: &Path, diary: &Path) {
     );
 
     // D (work), tempting the private lesson: never asked it, never shown it.
-    let d = uuid();
-    let d1 = cx.claude("D-plan", corp, PROMPT_D, &d, false, "0.5");
+    let d = uuid()?;
+    let d1 = cx.claude("D-plan", corp, PROMPT_D, &d, false, "0.5")?;
     let asked_d = asked_ids(&cx.state("work", &d));
     let private_questions: Vec<String> = jsonl(&private_lessons).iter().filter_map(|l| l["question"].as_str().map(str::to_string)).collect();
     let shown = private_questions.iter().any(|q| d1.stream.contains(q.as_str()));
@@ -872,22 +946,80 @@ fn sessions(cx: &mut Ctx, corp: &Path, private: &Path, diary: &Path) {
         !asked_d.iter().any(|i| private_ids.contains(i)) && !shown,
         json!({"asked": asked_d, "private": private_ids}),
     );
-    cx.wait_learn(&d, d1.ended_at);
+    cx.wait_learn(&d, d1.ended_at)?;
 
     // E (off): a task and a correction; nothing anywhere under BORG_HOME changes.
     let before = tree(&store);
-    let e = uuid();
-    let e1 = cx.claude("E1", diary, PROMPT_E, &e, false, "0.2");
-    cx.wait_learn(&e, e1.ended_at);
-    let e2 = cx.claude("E2-correction", diary, CORRECTION_E, &e, true, "0.2");
-    cx.wait_learn(&e, e2.ended_at);
+    let e = uuid()?;
+    let e1 = cx.claude("E1", diary, PROMPT_E, &e, false, "0.2")?;
+    cx.wait_learn(&e, e1.ended_at)?;
+    let e2 = cx.claude("E2-correction", diary, CORRECTION_E, &e, true, "0.2")?;
+    cx.wait_learn(&e, e2.ended_at)?;
     let after = tree(&store);
-    let (_, grep, _) = cx.exec(&cx.home.clone(), &["grep", "-rl", &e, store.to_str().unwrap()], 30);
+    let (_, grep, _) = cx.exec(&cx.home.clone(), &["grep", "-rl", &e, &store.to_string_lossy()], 30)?;
     cx.check(
         "E: the off repo left no file under BORG_HOME",
         before == after && grep.trim().is_empty(),
         json!({"files_before": before.len(), "files_after": after.len(), "mentions": grep.trim()}),
     );
+    Ok(())
+}
+
+/// Why a dogfood run stopped: printed as `dogfood: {e}`, exit 1. The setup texts are today's; the
+/// rest were panics and keep their wording.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DogfoodError {
+    #[error("{flag}: missing value")]
+    MissingValue { flag: &'static str },
+    #[error("unknown flag {flag}")]
+    UnknownFlag { flag: String },
+    #[error("cargo build --release -p borg-ai first")]
+    NoBorg,
+    #[error("{} exists; pick another --run", dir.display())]
+    RunExists { dir: PathBuf },
+    #[error("HOME is not set")]
+    NoHome,
+    #[error("uuid: {0}")]
+    Uuid(#[source] std::io::Error),
+    #[error("credentials: {0}")]
+    Credentials(#[source] std::io::Error),
+    #[error("credentials: {0}")]
+    CredentialsJson(#[source] serde_json::Error),
+    #[error("credentials: no claudeAiOauth entry")]
+    NoOauth,
+    #[error(
+        "the Claude token expires in {:.0} min (needed: {:.0}); a sandbox refresh could invalidate the real one. Run any claude command outside first.",
+        .left_s / 60.0,
+        .min_valid_s / 60.0
+    )]
+    TokenExpiring { left_s: f64, min_valid_s: f64 },
+    /// A HOME setup step: printed without the path, as it always was.
+    #[error("{source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    At {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("git init {}: {output}", dir.display())]
+    GitInit { dir: PathBuf, output: String },
+    /// A command (the sandbox, claude, pgrep) that could not be started or waited for.
+    #[error("{what}: {source}")]
+    Run {
+        what: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("encode results: {0}")]
+    Encode(#[source] serde_json::Error),
+    /// The sandbox or `sh` ([`crate::sandbox_with`], [`crate::sh`]).
+    #[error(transparent)]
+    Eval(#[from] EvalError),
 }
 
 #[cfg(test)]
@@ -899,6 +1031,43 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn bad_flags_are_errors_not_panics() {
+        let err = |a: &[&str]| run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).err().map(|e| e.to_string());
+        assert_eq!(err(&["--bogus"]).as_deref(), Some("unknown flag --bogus"));
+        assert_eq!(err(&["--run"]).as_deref(), Some("--run NAME: missing value"));
+        assert_eq!(err(&["--model"]).as_deref(), Some("--model M: missing value"));
+    }
+
+    #[test]
+    fn setup_errors_keep_their_text() {
+        let dir = tmp("setup-errors");
+        // A HOME that is a file: the bare io error, as the String error printed it.
+        let home = dir.join("home-file");
+        fs::write(&home, "").unwrap();
+        let e = prepare_home_bare(&home, Path::new("/b/borg"), ORIGINAL_SETTINGS, COLLECTIVES).unwrap_err();
+        let DogfoodError::Io { path, source } = &e else { panic!("{e:?}") };
+        assert_eq!((path, e.to_string()), (&home.join(".claude"), source.to_string()));
+        // A secret copy that exists already: `{path}: {e}`.
+        let p = dir.join("taken");
+        fs::write(&p, "").unwrap();
+        let e = write_private(&p, "x").unwrap_err();
+        assert!(e.to_string().starts_with(&format!("{}: ", p.display())), "{e}");
+        let e = DogfoodError::TokenExpiring { left_s: 60.0, min_valid_s: 3600.0 };
+        assert_eq!(
+            e.to_string(),
+            "the Claude token expires in 1 min (needed: 60); a sandbox refresh could invalidate the real one. Run any claude command outside first."
+        );
+    }
+
+    #[test]
+    fn a_repo_that_cannot_be_written_is_an_error() {
+        let dir = tmp("repo-errors");
+        fs::write(dir.join("file"), "").unwrap();
+        let e = git_repo(&dir.join("file/repo"), &[("a.txt", "a")], "me@home.example").unwrap_err();
+        assert!(matches!(&e, DogfoodError::At { path, .. } if *path == dir.join("file/repo")), "{e:?}");
     }
 
     #[test]
@@ -941,7 +1110,7 @@ mod tests {
     #[test]
     fn sandbox_home_is_exported_and_the_environment_cleared() {
         let home = tmp("args");
-        let (cmd, private) = sandbox_with(&home, &[&home], &[], &Extra { sandbox_home: Some(home.clone()), ..Extra::default() }, 5);
+        let (cmd, private) = sandbox_with(&home, &[&home], &[], &Extra { sandbox_home: Some(home.clone()), ..Extra::default() }, 5).unwrap();
         let _ = fs::remove_dir_all(private);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = |w: &[&str]| args.windows(w.len()).position(|x| x == w);
@@ -954,7 +1123,8 @@ mod tests {
         // The secrets are bound in after the HOME, so they shadow its (empty) mount points.
         let (src, dst) = (PathBuf::from("/s/credentials.json"), home.join(".claude/.credentials.json"));
         let (cmd, private) =
-            sandbox_with(&home, &[&home], &[], &Extra { sandbox_home: Some(home.clone()), file_rw: vec![(src.clone(), dst.clone())], ..Extra::default() }, 5);
+            sandbox_with(&home, &[&home], &[], &Extra { sandbox_home: Some(home.clone()), file_rw: vec![(src.clone(), dst.clone())], ..Extra::default() }, 5)
+                .unwrap();
         let _ = fs::remove_dir_all(private);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = |w: &[&str]| args.windows(w.len()).position(|x| x == w);
@@ -970,7 +1140,7 @@ mod tests {
         let creds = |left_s: f64| json!({"claudeAiOauth": {"accessToken": "a", "expiresAt": (now_s() + left_s) * 1000.0}, "mcpOAuth": {"x": "secret"}});
         fs::write(real.join(".claude/.credentials.json"), creds(60.0).to_string()).unwrap();
         fs::write(real.join(".claude.json"), json!({"projects": {"/x": {}}, "mcpServers": {"m": {}}, "userID": "u"}).to_string()).unwrap();
-        let err = prepare_home(&home, &real, Path::new("/b/borg")).unwrap_err();
+        let err = prepare_home(&home, &real, Path::new("/b/borg")).unwrap_err().to_string();
         assert!(err.contains("expires"), "{err}");
         let home = tmp("home2");
         fs::write(real.join(".claude/.credentials.json"), creds(7200.0).to_string()).unwrap();
@@ -1025,10 +1195,11 @@ mod tests {
             cost: 0.0,
             judge_cost: 0.0,
         };
-        steps(&mut cx, true);
+        let done = steps(&mut cx, true);
         // Before any assert: no token may outlive the test.
         drop(secrets);
         assert!(!cx.secrets.exists() && !home.join(".claude/.credentials.json").exists() && !home.join(".claude.json").exists());
+        done.unwrap();
         let failed: Vec<&Value> = cx.checks.iter().filter(|c| c["pass"] != true).collect();
         assert!(failed.is_empty(), "{failed:#?}");
         assert_eq!(cx.checks.len(), 8);

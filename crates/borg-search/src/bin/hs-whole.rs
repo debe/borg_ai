@@ -26,8 +26,9 @@
 //!   as one early delivery fits, `conscience::render_early`).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
+use std::process::ExitCode;
 
 use borg::collective::Aliases;
 use borg::conscience::{self, Challenge};
@@ -38,38 +39,65 @@ use serde_json::{Value, json};
 /// `vectors::SHORTLIST` when the eval ran).
 const BM25_N: usize = 30;
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let a = |i: usize| args.get(i).map(String::as_str);
-    match (a(1), a(2), a(3), a(4)) {
-        (Some("plan"), Some(q), Some(r), Some(out)) => plan(q, r, out),
-        (Some("run"), Some(q), Some(r), Some(out)) if args.len() >= 7 => {
-            run(q, r, out, &args[5], args[6].parse().expect("cap"), a(7).unwrap_or("sonnet"), a(8).unwrap_or("AB"))
-        }
+    let done = match (a(1), a(2), a(3), a(4), a(5), a(6)) {
+        (Some("plan"), Some(q), Some(r), Some(out), ..) => plan(q, r, out),
+        (Some("run"), Some(q), Some(r), Some(out), Some(ids), Some(cap)) => match cap.parse() {
+            Ok(cap) => run(q, r, out, ids, cap, a(7).unwrap_or("sonnet"), a(8).unwrap_or("AB")),
+            Err(_) => Err(WholeError::BadArg { name: "cap", value: cap.to_string() }),
+        },
         _ => {
             eprintln!("usage: hs-whole plan <queries> <vector-rank> <out> | run <queries> <vector-rank> <out> <ids.txt> <cap_usd> [model] [arms]");
-            std::process::exit(2);
+            return ExitCode::from(2);
+        }
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hs-whole: {e}");
+            ExitCode::FAILURE
         }
     }
 }
 
-fn lines(path: &str) -> Vec<Value> {
-    std::fs::read_to_string(path).expect(path).lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).expect("json")).collect()
+/// The non-blank lines of a JSONL file, parsed.
+fn lines(path: &str) -> Result<Vec<Value>, WholeError> {
+    let text = std::fs::read_to_string(path).map_err(at(path))?;
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| serde_json::from_str(l).map_err(|source| WholeError::Json { path: path.to_string(), line: i + 1, source }))
+        .collect()
+}
+
+/// Field `field` of row `v` as text.
+fn text<'a>(v: &'a Value, field: &'static str) -> Result<&'a str, WholeError> {
+    v[field].as_str().ok_or_else(|| missing(v, field, "text"))
+}
+
+#[cold]
+fn missing(v: &Value, field: &'static str, want: &'static str) -> WholeError {
+    WholeError::Field { row: v["id"].as_str().or_else(|| v["query"].as_str()).unwrap_or("?").to_string(), field, want }
 }
 
 /// Query id -> its recorded vector ranking (lesson ids, best first).
-fn vector_ranks(path: &str) -> HashMap<String, Vec<String>> {
-    lines(path)
+fn vector_ranks(path: &str) -> Result<HashMap<String, Vec<String>>, WholeError> {
+    lines(path)?
         .into_iter()
         .filter(|r| r["file"].as_str().is_some_and(|f| f.ends_with("hybrid-search/queries.jsonl")))
-        .map(|r| (r["query"].as_str().unwrap().to_string(), r["vector"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(String::from)).collect()))
+        .map(|r| {
+            let ranked = r["vector"].as_array().ok_or_else(|| missing(&r, "vector", "a list"))?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            Ok((text(&r, "query")?.to_string(), ranked))
+        })
         .collect()
 }
 
 /// The pool as the hook would see it for query `q`: gated, nothing done.
-fn pool(q: &Value) -> Vec<Challenge> {
+fn pool(q: &Value) -> Result<Vec<Challenge>, WholeError> {
     let before = q["before_ms"].as_i64().filter(|&b| b > 0);
-    let mut all = conscience::load_unweighted_with(Path::new(q["store"].as_str().unwrap()), before, &Aliases::default());
+    let mut all = conscience::load_unweighted_with(Path::new(text(q, "store")?), before, &Aliases::default());
     for c in &mut all {
         c.facets.clear();
     }
@@ -77,17 +105,17 @@ fn pool(q: &Value) -> Vec<Challenge> {
         let repos: Vec<String> = q["repos"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default();
         borg::systems::gate(&mut all, &repos);
     }
-    all.into_iter().filter(|c| !c.off_system).collect()
+    Ok(all.into_iter().filter(|c| !c.off_system).collect())
 }
 
 /// What arm A and arm B show the model for `q`, and whether B's budget forced a choice.
-fn shown<'a>(q: &Value, pool: &'a [Challenge], vec: &[String]) -> (Vec<&'a Challenge>, Vec<&'a Challenge>, bool) {
-    let text = q["query"].as_str().unwrap();
+fn shown<'a>(q: &Value, pool: &'a [Challenge], vec: &[String]) -> Result<(Vec<&'a Challenge>, Vec<&'a Challenge>, bool), WholeError> {
+    let text = text(q, "query")?;
     let a = vectors::extend(conscience::select_scoped(pool, text, text, BM25_N), vec, pool, text, vectors::DEFAULT_K);
     let ranked = conscience::rank_scoped(pool, text, text);
     let eligible = whole::eligible(pool, &ranked, text);
     let (b, fell) = whole::select(eligible, || a.clone(), &ranked, whole::TOKENS);
-    (a, b, fell)
+    Ok((a, b, fell))
 }
 
 fn ids(v: &[&Challenge]) -> Vec<String> {
@@ -106,15 +134,15 @@ fn head(q: &Value) -> serde_json::Map<String, Value> {
     m
 }
 
-fn plan(queries: &str, ranks: &str, out: &str) {
-    let vr = vector_ranks(ranks);
-    let mut f = std::fs::File::create(out).expect("out");
-    for q in lines(queries) {
-        let id = q["id"].as_str().unwrap();
-        let p = pool(&q);
-        let (a, b, fell) = shown(&q, &p, vr.get(id).map(Vec::as_slice).unwrap_or(&[]));
+fn plan(queries: &str, ranks: &str, out: &str) -> Result<(), WholeError> {
+    let vr = vector_ranks(ranks)?;
+    let mut f = std::fs::File::create(out).map_err(at(out))?;
+    for q in lines(queries)? {
+        let id = text(&q, "id")?;
+        let p = pool(&q)?;
+        let (a, b, fell) = shown(&q, &p, vr.get(id).map(Vec::as_slice).unwrap_or(&[]))?;
         let rel = relevant(&q);
-        let text = q["query"].as_str().unwrap();
+        let text = text(&q, "query")?;
         let mut row = head(&q);
         row.insert("vectors".into(), json!(vr.contains_key(id)));
         row.insert("pool".into(), json!(p.len()));
@@ -131,16 +159,20 @@ fn plan(queries: &str, ranks: &str, out: &str) {
         }
         row.insert("B_fell_back".into(), json!(fell));
         row.insert("n_relevant".into(), json!(rel.len()));
-        writeln!(f, "{}", Value::Object(row)).unwrap();
+        writeln!(f, "{}", Value::Object(row)).map_err(at(out))?;
     }
+    Ok(())
 }
 
-fn run(queries: &str, ranks: &str, out: &str, ids_file: &str, cap: f64, model: &str, arms: &str) {
-    let arms: Vec<String> = arms.chars().map(String::from).collect();
-    assert!(!arms.is_empty() && arms.iter().all(|a| ["A", "B", "C", "D"].contains(&a.as_str())), "arms: letters of ABCD");
-    let vr = vector_ranks(ranks);
-    let wanted: Vec<String> = std::fs::read_to_string(ids_file).expect("ids").lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
-    let all: HashMap<String, Value> = lines(queries).into_iter().map(|q| (q["id"].as_str().unwrap().to_string(), q)).collect();
+fn run(queries: &str, ranks: &str, out: &str, ids_file: &str, cap: f64, model: &str, arms_arg: &str) -> Result<(), WholeError> {
+    let arms: Vec<String> = arms_arg.chars().map(String::from).collect();
+    if arms.is_empty() || !arms.iter().all(|a| ["A", "B", "C", "D"].contains(&a.as_str())) {
+        return Err(WholeError::BadArg { name: "arms: letters of ABCD", value: arms_arg.to_string() });
+    }
+    let vr = vector_ranks(ranks)?;
+    let wanted: Vec<String> =
+        std::fs::read_to_string(ids_file).map_err(at(ids_file))?.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let all: HashMap<String, Value> = lines(queries)?.into_iter().map(|q| Ok((text(&q, "id")?.to_string(), q))).collect::<Result<_, WholeError>>()?;
     let done: Vec<Value> = std::fs::read_to_string(out).map(|t| t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default();
     let mut spent: f64 = done.iter().map(|r| r["cost"].as_f64().unwrap_or(0.0)).sum();
     let mut worst: HashMap<String, f64> = HashMap::new();
@@ -151,12 +183,12 @@ fn run(queries: &str, ranks: &str, out: &str, ids_file: &str, cap: f64, model: &
     }
     let answered: HashSet<(String, String)> =
         done.iter().filter(|r| r["ok"] == true).map(|r| (r["id"].as_str().unwrap_or_default().into(), r["arm"].as_str().unwrap_or_default().into())).collect();
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(out).expect("out");
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(out).map_err(at(out))?;
     for (i, id) in wanted.iter().enumerate() {
-        let q = all.get(id).unwrap_or_else(|| panic!("unknown query {id}"));
-        let text = q["query"].as_str().unwrap();
-        let p = pool(q);
-        let (a, b, fell) = shown(q, &p, vr.get(id).map(Vec::as_slice).unwrap_or(&[]));
+        let q = all.get(id).ok_or_else(|| WholeError::UnknownQuery { id: id.clone() })?;
+        let text = text(q, "query")?;
+        let p = pool(q)?;
+        let (a, b, fell) = shown(q, &p, vr.get(id).map(Vec::as_slice).unwrap_or(&[]))?;
         // Alternate which arm goes first, so neither always meets a warm cache or a quiet machine first.
         let mut order = arms.clone();
         if i % 2 == 1 {
@@ -169,7 +201,7 @@ fn run(queries: &str, ranks: &str, out: &str, ids_file: &str, cap: f64, model: &
             let estimate = worst.get(arm).copied().unwrap_or(0.15);
             if spent + estimate > cap {
                 eprintln!("cap: spent ${spent:.4}, next {arm} call estimated ${estimate:.4} > ${cap}; stopping");
-                return;
+                return Ok(());
             }
             let list = if arm == "A" { &a } else { &b };
             let started = std::time::Instant::now();
@@ -211,9 +243,78 @@ fn run(queries: &str, ranks: &str, out: &str, ids_file: &str, cap: f64, model: &
             row.insert("cost".into(), json!(cost));
             row.insert("ms".into(), json!(ms));
             row.insert("spent".into(), json!(spent));
-            writeln!(f, "{}", Value::Object(row)).unwrap();
-            f.flush().unwrap();
+            writeln!(f, "{}", Value::Object(row)).map_err(at(out))?;
+            f.flush().map_err(at(out))?;
             eprintln!("{id} {arm}: ok={} applies={} ${cost:.4} {ms} ms (spent ${spent:.4})", pred.is_some(), pred.as_ref().map_or(0, |p| p.applies.len()));
         }
+    }
+    Ok(())
+}
+
+/// Why a run stopped.
+#[derive(Debug, thiserror::Error)]
+enum WholeError {
+    #[error("{name}: {value:?}")]
+    BadArg { name: &'static str, value: String },
+    #[error("{path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{path}:{line}: {source}")]
+    Json {
+        path: String,
+        line: usize,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A row lacks a field the eval reads, or holds the wrong kind of value there.
+    #[error("{row}: {field} is not {want}")]
+    Field { row: String, field: &'static str, want: &'static str },
+    #[error("unknown query {id}")]
+    UnknownQuery { id: String },
+}
+
+fn at(path: &str) -> impl FnOnce(io::Error) -> WholeError + '_ {
+    move |source| WholeError::Io { path: path.to_string(), source }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_without_its_field_is_an_error_not_a_panic() {
+        let row = json!({"id": "q7"});
+        assert_eq!(text(&row, "query").err().map(|e| e.to_string()).as_deref(), Some("q7: query is not text"));
+        assert_eq!(text(&row, "id").ok(), Some("q7"));
+    }
+
+    #[test]
+    fn a_bad_json_line_names_file_and_line() {
+        let path = std::env::temp_dir().join(format!("hs-whole-lines-{}.jsonl", std::process::id()));
+        std::fs::write(&path, "{\"id\":\"a\"}\n\nnot json\n").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let e = lines(&path).err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(e, Some(WholeError::Json { line: 3, .. })), "{e:?}");
+    }
+
+    #[test]
+    fn bad_arms_and_unknown_query_are_errors_not_panics() {
+        let e = run("/nonexistent", "/nonexistent", "/nonexistent", "/nonexistent", 1.0, "m", "AX").err().map(|e| e.to_string());
+        assert_eq!(e.as_deref(), Some("arms: letters of ABCD: \"AX\""));
+        let dir = std::env::temp_dir().join(format!("hs-whole-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: &str, body: &str| {
+            let p = dir.join(n);
+            std::fs::write(&p, body).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let (q, r, ids, out) = (file("q.jsonl", "{\"id\":\"a\"}\n"), file("r.jsonl", ""), file("ids.txt", "b\n"), dir.join("out.jsonl"));
+        let e = run(&q, &r, &out.to_string_lossy(), &ids, 1.0, "m", "AB").err().map(|e| e.to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(e.as_deref(), Some("unknown query b"));
     }
 }

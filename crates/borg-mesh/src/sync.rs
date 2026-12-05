@@ -78,20 +78,23 @@ use borg::collective::{self, Config, Route};
 use borg::msg::{LineRef, V1_RATE_MS};
 use iroh::Endpoint;
 use iroh::endpoint::{
-    BindError, Builder, ConnectOptions, Connection, ConnectionError, Incoming, IncomingAddr, PortmapperConfig, RecvStream, SendStream, presets,
+    BindError, Builder, ConnectError, ConnectOptions, ConnectWithOptsError, ConnectingError, Connection, ConnectionError, Incoming, IncomingAddr,
+    InvalidSocketAddr, PortmapperConfig, ReadExactError, RecvStream, SendStream, WriteError, presets,
 };
 use iroh::tls::CaTlsConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::addr::{self, Hint, Relay, Target};
-use crate::cache::{Cache, Fingerprints};
-use crate::identity::Identity;
-use crate::invite::{self, Invite, Ticket};
+use crate::addr::{self, AddrError, Hint, Relay, Target};
+use crate::cache::{Cache, CacheError, Fingerprints};
+use crate::identity::{Identity, IdentityError};
+use crate::invite::{self, Invite, InviteError, Ticket};
 use crate::lines::{self, Hash, REASONING, SYNCED, Snapshot, log_name, logs};
-use crate::membership::Membership;
-use crate::origin::{self, Index, Origin};
-use crate::recon::{self, Recon};
-use crate::{from_hex, peers, to_hex};
+use crate::live::LiveError;
+use crate::membership::{Membership, MembershipError};
+use crate::origin::{self, Index, Origin, OriginError, QuarantineError};
+use crate::peers::PeersError;
+use crate::recon::{self, Recon, ReconError};
+use crate::{HexError, from_hex, peers, to_hex};
 use crate::{live, steer};
 use borg::protocol::PeerVersion;
 
@@ -250,35 +253,45 @@ impl Place {
     }
 
     /// How this collective reaches its members (addr.rs): `BORG_RELAY`, else its `relay` setting.
-    pub fn relay(&self) -> Result<Relay, String> {
+    ///
+    /// # Errors
+    /// The setting is no relay setting.
+    pub fn relay(&self) -> Result<Relay, SyncError> {
         let (cfg, route) = self.resolve();
         let configured = match (&cfg, &route) {
             (Some(c), Route::Collective { name, .. }) => c.collectives.iter().find(|e| e.name == *name).and_then(|e| e.relay.clone()),
             _ => None,
         };
-        Relay::choose(configured.as_deref())
+        Ok(Relay::choose(configured.as_deref())?)
     }
 
     /// The gate on the config as it is now: the collective's name and store, or why nothing may sync.
-    pub fn gate(&self) -> Result<(String, PathBuf), String> {
+    ///
+    /// # Errors
+    /// The collective named is not listed, the route is local or off (`gate`), or a local collective
+    /// maps to the same store.
+    pub fn gate(&self) -> Result<(String, PathBuf), SyncError> {
         let (cfg, route) = self.resolve();
         if let (Some(name), Route::Off) = (&self.collective, &route) {
-            return Err(format!("collective {name:?} is not in {}", self.config.display()));
+            return Err(SyncError::NotListed { name: name.as_str().into(), config: self.config.clone() });
         }
         let (name, home) = gate(&route)?;
         if let Some(local) = collective::local_owner_of(cfg.as_ref(), home, &self.base) {
-            return Err(format!("store {} also belongs to local collective {local:?}: refusing to sync", home.display()));
+            return Err(SyncError::SharedStore { home: home.to_path_buf(), local: local.into() });
         }
         Ok((name.to_string(), home.to_path_buf()))
     }
 }
 
 /// The gate. A collective's data may leave this machine only if `collective::may_sync` says so.
-pub fn gate(route: &Route) -> Result<(&str, &Path), String> {
+///
+/// # Errors
+/// The route is a local collective, or off.
+pub fn gate(route: &Route) -> Result<(&str, &Path), SyncError> {
     match route {
         Route::Collective { name, home, .. } if collective::may_sync(route) => Ok((name, home)),
-        Route::Collective { name, .. } => Err(format!("collective {name:?} is local: it never leaves this machine, refusing to sync")),
-        Route::Off => Err("this repo belongs to no collective (off): nothing may sync".into()),
+        Route::Collective { name, .. } => Err(SyncError::Local { name: name.as_str().into() }),
+        Route::Off => Err(SyncError::Off),
     }
 }
 
@@ -482,7 +495,7 @@ fn tells(var: Option<&str>) -> bool {
 
 /// Why an endpoint did not bind; `in_use`: its address is held by another socket.
 struct Unbound {
-    message: String,
+    error: SyncError,
     in_use: bool,
 }
 
@@ -502,49 +515,62 @@ async fn endpoint(relay: &Relay, me: &Identity, addr: Option<SocketAddr>, tweak:
         .clear_ip_transports()
         .ca_tls_config(ca_trust());
     if let Some(a) = addr {
-        builder = builder.bind_addr(a).map_err(|e| Unbound { message: e.to_string(), in_use: false })?;
+        builder = builder.bind_addr(a).map_err(|e| Unbound { error: SyncError::BindAddr(e), in_use: false })?;
     }
-    let at = addr.map_or_else(|| "relay".to_string(), |a| a.to_string());
+    let at = || addr.map_or_else(|| "relay".to_string(), |a| a.to_string());
     tweak(builder).bind().await.map_err(|e| match e {
         BindError::Sockets { source, .. } if source.kind() == std::io::ErrorKind::AddrInUse => {
-            Unbound { message: format!("bind {at}: {source}"), in_use: true }
+            Unbound { error: SyncError::BindInUse { at: at(), source }, in_use: true }
         }
-        e => Unbound { message: format!("bind {at}: {e}"), in_use: false },
+        e => Unbound { error: SyncError::Bind { at: at(), source: Box::new(e) }, in_use: false },
     })
 }
 
 impl Node {
     /// Opens the endpoint for `place` on `addr` — only after the gate, so a local collective or an
     /// off repo never even gets a socket.
-    pub async fn bind(place: &Place, addr: SocketAddr) -> Result<Node, String> {
+    ///
+    /// # Errors
+    /// As [`Node::open`].
+    pub async fn bind(place: &Place, addr: SocketAddr) -> Result<Node, SyncError> {
         Node::open(place, Some(addr), true, |b| b).await
     }
 
     /// A node of a collective whose membership this machine does not hold yet: it can only `join`.
-    pub async fn joining(place: &Place, addr: SocketAddr) -> Result<Node, String> {
+    ///
+    /// # Errors
+    /// As [`Node::open`].
+    pub async fn joining(place: &Place, addr: SocketAddr) -> Result<Node, SyncError> {
         Node::open(place, Some(addr), false, |b| b).await
     }
 
     /// The endpoint for the collective's relay setting (addr.rs). `addr` is the UDP socket for
     /// direct paths (`None`: relay only, for tests); `member`: refuse without a membership;
     /// `tweak` adjusts the builder (tests trust a local relay's self-signed certificate).
-    pub async fn open(place: &Place, addr: Option<SocketAddr>, member: bool, tweak: impl FnOnce(Builder) -> Builder) -> Result<Node, String> {
+    ///
+    /// # Errors
+    /// The gate refuses, the relay setting or the node's key is broken, there is no membership (with
+    /// `member`), or the endpoint does not bind.
+    pub async fn open(place: &Place, addr: Option<SocketAddr>, member: bool, tweak: impl FnOnce(Builder) -> Builder) -> Result<Node, SyncError> {
         let (home, relay, me) = Node::prepare(place, member)?;
-        let endpoint = endpoint(&relay, &me, addr, tweak).await.map_err(|f| f.message)?;
+        let endpoint = endpoint(&relay, &me, addr, tweak).await.map_err(|f| f.error)?;
         Ok(Node::with(place, home, me, relay, endpoint))
     }
 
     /// A member's node on the first of `addrs` no other socket holds (`serve` without `--bind`: the
     /// daemons of several collectives on one machine each get a port). Any other failure ends it at
     /// once; every address taken, the last refusal.
-    pub async fn bind_free(place: &Place, addrs: &[SocketAddr]) -> Result<Node, String> {
+    ///
+    /// # Errors
+    /// As [`Node::open`]; every address held by another socket, the last refusal.
+    pub async fn bind_free(place: &Place, addrs: &[SocketAddr]) -> Result<Node, SyncError> {
         let (home, relay, me) = Node::prepare(place, true)?;
-        let mut last = "no address to bind".to_string();
+        let mut last = SyncError::NoAddress;
         for &a in addrs {
             match endpoint(&relay, &me, Some(a), |b| b).await {
                 Ok(endpoint) => return Ok(Node::with(place, home, me, relay, endpoint)),
-                Err(f) if f.in_use => last = f.message,
-                Err(f) => return Err(f.message),
+                Err(f) if f.in_use => last = f.error,
+                Err(f) => return Err(f.error),
             }
         }
         Err(last)
@@ -552,7 +578,7 @@ impl Node {
 
     /// The gate (a local collective or an off repo is refused here), the relay setting and this
     /// node's identity; with `member`, refused without a membership.
-    fn prepare(place: &Place, member: bool) -> Result<(PathBuf, Relay, Identity), String> {
+    fn prepare(place: &Place, member: bool) -> Result<(PathBuf, Relay, Identity), SyncError> {
         let (_, home) = place.gate()?;
         let relay = place.relay()?;
         let me = Identity::load_or_create(&home)?;
@@ -609,10 +635,13 @@ impl Node {
     }
 
     /// The gate again, on the config as it is now, and the store must still be the bound one.
-    pub fn gate(&self) -> Result<(String, PathBuf), String> {
+    ///
+    /// # Errors
+    /// As [`Place::gate`], or the place routes to another store now.
+    pub fn gate(&self) -> Result<(String, PathBuf), SyncError> {
         let (name, home) = self.place.gate()?;
         if home != self.home {
-            return Err(format!("{} now routes to store {}, this node serves {}: restart it", self.place.dir, home.display(), self.home.display()));
+            return Err(SyncError::Moved { dir: self.place.dir.as_str().into(), now: home, bound: self.home.clone() });
         }
         Ok((name, home))
     }
@@ -664,15 +693,21 @@ impl Node {
 
     /// Applies the held membership to the logs unless they were already checked against it (a
     /// `join` or `revoke` by another process, or a sync, changed it). Returns how many lines moved.
-    pub fn enforce(&self) -> Result<usize, String> {
+    ///
+    /// # Errors
+    /// No membership is held, or the quarantine failed.
+    pub fn enforce(&self) -> Result<usize, SyncError> {
         let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let m = members(&self.home)?;
         steer::enforce(&self.home, &m, borg::learn::now_ms());
-        origin::apply_if_new(&self.home, &m, &self.cache).map(|a| a.moved)
+        Ok(origin::apply_if_new(&self.home, &m, &self.cache)?.moved)
     }
 
     /// Stamps the lines this node's hooks wrote since the last call as its own (`Store::stamp`).
-    pub fn stamp(&self) -> Result<usize, String> {
+    ///
+    /// # Errors
+    /// As [`Store::stamp`].
+    pub fn stamp(&self) -> Result<usize, SyncError> {
         self.local().stamp()
     }
 
@@ -739,26 +774,26 @@ impl Node {
     /// A session with member `remote` that came up on another protocol (`older`): recorded for `borg
     /// doctor` (borg protocol.rs `protocols_path`), closed, and the error says who has to upgrade; the
     /// close reason says the same from the peer's side.
-    fn mismatch(&self, conn: &Connection, remote: &str) -> String {
+    fn mismatch(&self, conn: &Connection, remote: &str) -> SyncError {
         let m = borg::presence::Mismatch {
             theirs: String::from_utf8_lossy(conn.alpn()).into_owned(),
             ours: String::from_utf8_lossy(ALPN).into_owned(),
             ms: borg::learn::now_ms(),
         };
-        let (line, told) = (m.line(remote), m.told(&self.me.public()));
+        let told = m.told(&self.me.public());
         {
             let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = borg::presence::note_mismatch(&self.home, remote, m);
+            let _ = borg::presence::note_mismatch(&self.home, remote, m.clone());
         }
         conn.close(MISMATCH_CLOSE.into(), told.as_bytes());
-        line
+        SyncError::Mismatch { m: Box::new(m), key: remote.into() }
     }
 
     /// Whether member `remote` closed this session because it does not speak the protocol agreed on
     /// (`MISMATCH_CLOSE`, as its `mismatch` does): a newer node that dropped this node's protocol. Then
     /// it is recorded as `mismatch` records an older one, from the close reason, so `borg doctor`, the
     /// views and the drone notice say that this node has to upgrade; the line says so too.
-    fn refused(&self, conn: &Connection, remote: &str) -> Option<String> {
+    fn refused(&self, conn: &Connection, remote: &str) -> Option<SyncError> {
         let Some(ConnectionError::ApplicationClosed(c)) = conn.close_reason() else { return None };
         if u64::from(c.error_code) != u64::from(MISMATCH_CLOSE) {
             return None;
@@ -769,10 +804,9 @@ impl Node {
             return None;
         }
         let m = borg::presence::Mismatch { ours: String::from_utf8_lossy(ALPN).into_owned(), ..said };
-        let line = m.line(remote);
         let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = borg::presence::note_mismatch(&self.home, remote, m);
-        Some(line)
+        let _ = borg::presence::note_mismatch(&self.home, remote, m.clone());
+        Some(SyncError::Mismatch { m: Box::new(m), key: remote.into() })
     }
 
     /// Forgets `remote`'s last completed session (presence.rs `forget_synced`): a dial to it failed.
@@ -792,40 +826,51 @@ impl Node {
     }
 
     /// Dials the member named by `target` (`<key>[@<hints>]`, addr.rs) and reconciles.
-    pub async fn sync(&self, target: &str) -> Result<Report, String> {
+    ///
+    /// # Errors
+    /// As [`Node::fetch`].
+    pub async fn sync(&self, target: &str) -> Result<Report, SyncError> {
         self.fetch(target, &[]).await
     }
 
     /// `sync`, also asking the peer for the reasoning excerpts of `commits` (step 5): what it
     /// holds lands in this node's reasoning.jsonl.
-    pub async fn fetch(&self, target: &str, commits: &[String]) -> Result<Report, String> {
+    ///
+    /// # Errors
+    /// The gate refuses, `target` is no member, the connection or the session fails, or the store
+    /// cannot be written.
+    pub async fn fetch(&self, target: &str, commits: &[String]) -> Result<Report, SyncError> {
         self.dial(target, commits, ALPN, [vec![V14_ALPN.to_vec(), V13_ALPN.to_vec(), LEGACY_ALPN.to_vec()], older()].concat()).await
     }
 
     /// `fetch` on the protocol `alpn`, with `also` offered beside it (a test speaks an older one alone).
-    async fn dial(&self, target: &str, commits: &[String], alpn: &[u8], also: Vec<Vec<u8>>) -> Result<Report, String> {
+    async fn dial(&self, target: &str, commits: &[String], alpn: &[u8], also: Vec<Vec<u8>>) -> Result<Report, SyncError> {
         let (name, home) = self.gate()?;
         let (name, home) = (name.as_str(), home.as_path());
         let membership = members(home)?;
         let t = Target::parse(target)?;
         if membership.role_of(&t.key).is_none() {
-            return Err(format!("{} is not a member of {name}: refusing to connect", t.key));
+            return Err(SyncError::NotMember { key: t.key.as_str().into(), name: name.into() });
         }
         let started = borg::learn::now_ms();
         let connecting = self.endpoint.connect_with_opts(t.endpoint_addr(&self.relay)?, alpn, ConnectOptions::new().with_additional_alpns(also));
-        let conn = connecting.await.map_err(|e| format!("connect {target}: {e}"))?.await.map_err(|e| format!("connect {target}: {e}"))?;
+        let conn = connecting
+            .await
+            .map_err(|source| SyncError::Connect { target: target.into(), source: Box::new(source) })?
+            .await
+            .map_err(|source| SyncError::Connecting { target: target.into(), source: Box::new(source) })?;
         if !spoken(conn.alpn()) {
             return Err(self.mismatch(&conn, &t.key));
         }
         let result = async {
             let remote = authorise(&conn, &membership, name)?;
-            let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            let (mut tx, mut rx) = conn.open_bi().await?;
             let hello = Msg::Hello { collective: name.into(), listen: self.listen(), relay: self.announced(), borg: self.borg() };
             let Msg::Hello { collective, borg, .. } = swap(true, &mut tx, &mut rx, hello).await? else {
-                return Err("protocol: expected hello".into());
+                return Err(SyncError::Expected("hello"));
             };
             if collective != name {
-                return Err(format!("peer answered for collective {collective:?}, not {name:?}"));
+                return Err(SyncError::Answered { theirs: collective.into(), name: name.into() });
             }
             let report = self.exchange(Peer { key: &remote, alpn: conn.alpn() }, true, &mut tx, &mut rx, membership, commits).await?;
             let _ = tx.finish();
@@ -841,19 +886,27 @@ impl Node {
     /// Joins with an invite ticket (invite.rs): dials the admin that issued it, presents the signed
     /// invite, installs the membership history it answers with (trusted because iroh authenticated
     /// the ticket's admin key), remembers the admin as a peer and syncs with it at once.
-    pub async fn join(&self, ticket: &Ticket) -> Result<(Membership, Report), String> {
+    ///
+    /// # Errors
+    /// The gate refuses, the ticket is for another collective, the admin's node refuses or does not
+    /// answer, its membership does not list this node, or the first sync fails.
+    pub async fn join(&self, ticket: &Ticket) -> Result<(Membership, Report), SyncError> {
         let (name, home) = self.gate()?;
         let (name, home) = (name.as_str(), home.as_path());
         if ticket.invite.collective != name {
-            return Err(format!("the ticket is for collective {:?}, this node is {name:?}", ticket.invite.collective));
+            return Err(SyncError::TicketFor { ticket: ticket.invite.collective.as_str().into(), name: name.into() });
         }
         let admin = ticket.target();
-        let conn = self.endpoint.connect(admin.endpoint_addr(&self.relay)?, JOIN_ALPN).await.map_err(|e| format!("connect {}: {e}", admin.key))?;
+        let conn = self
+            .endpoint
+            .connect(admin.endpoint_addr(&self.relay)?, JOIN_ALPN)
+            .await
+            .map_err(|source| SyncError::ConnectAdmin { target: admin.key.as_str().into(), source: Box::new(source) })?;
         let me = self.public();
         let result = async {
-            let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
+            let (mut tx, mut rx) = conn.open_bi().await?;
             let ask = Msg::Join { invite: ticket.invite.clone(), listen: self.listen(), relay: self.announced() };
-            let Msg::Welcome { docs } = swap(true, &mut tx, &mut rx, ask).await? else { return Err("protocol: expected welcome".into()) };
+            let Msg::Welcome { docs } = swap(true, &mut tx, &mut rx, ask).await? else { return Err(SyncError::Expected("welcome")) };
             let _ = tx.finish();
             let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let installed = match origin::join(home, name, &docs, &self.cache) {
@@ -862,7 +915,7 @@ impl Node {
                 Err(e) => Membership::load(home)?.filter(|m| m.role_of(&me).is_some()).ok_or(e)?,
             };
             if installed.role_of(&me).is_none() {
-                return Err(format!("the admin's membership of {name} does not list this node ({me})"));
+                return Err(SyncError::Unlisted { name: name.into(), me: me.as_str().into() });
             }
             steer::enforce(home, &installed, borg::learn::now_ms());
             Ok(installed)
@@ -871,19 +924,19 @@ impl Node {
         conn.close(0u32.into(), if result.is_ok() { b"done" } else { b"error" });
         let installed = result?;
         peers::remember(home, &admin.key, &addr::join_hints(&admin.hints))?;
-        let report = self.sync(&admin.to_string()).await.map_err(|e| format!("joined {name}, but the first sync failed: {e}"))?;
+        let report = self.sync(&admin.to_string()).await.map_err(|e| SyncError::FirstSync { name: name.into(), source: Box::new(e) })?;
         Ok((installed, report))
     }
 
     /// Answers a node presenting an invite (`join`): checks it (invite.rs `redeem`: issued by this
     /// node, signed, not expired, not spent, not withdrawn), adds the key with the invite's role,
     /// and hands over the membership history.
-    async fn admit(&self, conn: &Connection, observed: Option<SocketAddr>) -> Result<Report, String> {
+    async fn admit(&self, conn: &Connection, observed: Option<SocketAddr>) -> Result<Report, SyncError> {
         let (name, home) = self.gate()?;
         let (name, home) = (name.as_str(), home.as_path());
         let joiner = to_hex(conn.remote_id().as_bytes());
-        let (mut tx, mut rx) = conn.accept_bi().await.map_err(|e| e.to_string())?;
-        let Msg::Join { invite, listen, relay } = recv(&mut rx).await? else { return Err("protocol: expected join".into()) };
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        let Msg::Join { invite, listen, relay } = recv(&mut rx).await? else { return Err(SyncError::Expected("join")) };
         let verdict = {
             let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
             invite::redeem(home, &self.me, name, &invite, &joiner, borg::learn::now_ms())
@@ -891,11 +944,11 @@ impl Node {
         let m = match verdict {
             Ok(m) => m,
             Err(reason) => {
-                send(&mut tx, &Msg::Refused { reason: reason.clone() }).await?;
+                send(&mut tx, &Msg::Refused { reason: reason.to_string() }).await?;
                 let _ = tx.finish();
                 // Let the joiner read why before the connection goes (it closes once it has).
                 let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-                return Err(format!("join by {joiner}: {reason}"));
+                return Err(SyncError::JoinBy { joiner: joiner.into(), source: Box::new(reason) });
             }
         };
         steer::enforce(home, &m, borg::learn::now_ms());
@@ -912,18 +965,24 @@ impl Node {
     }
 
     /// Serves the next peer that dials in; returns what it moved, or why it was turned away.
-    pub async fn accept(&self) -> Result<Report, String> {
-        self.handle(self.incoming().await.ok_or("endpoint closed")?).await
+    ///
+    /// # Errors
+    /// The endpoint is closed, or as [`Node::handle`].
+    pub async fn accept(&self) -> Result<Report, SyncError> {
+        self.handle(self.incoming().await.ok_or(SyncError::Closed)?).await
     }
 
     /// Serves one peer that dialled in.
-    pub async fn handle(&self, incoming: Incoming) -> Result<Report, String> {
+    ///
+    /// # Errors
+    /// The handshake fails, the gate refuses, the peer is no member, or the session fails.
+    pub async fn handle(&self, incoming: Incoming) -> Result<Report, SyncError> {
         self.served(incoming).await.1
     }
 
     /// `handle`, with the key of the node that dialled in once the handshake authenticated it (a
     /// member or not): the daemon logs the session under it (daemon.rs `log_session`).
-    pub async fn served(&self, incoming: Incoming) -> (Option<String>, Result<Report, String>) {
+    pub async fn served(&self, incoming: Incoming) -> (Option<String>, Result<Report, SyncError>) {
         // The IP the dialler's packets came from: where it can be reached, whatever it bound to.
         let observed = match incoming.remote_addr() {
             IncomingAddr::Ip(a) => Some(a),
@@ -932,14 +991,14 @@ impl Node {
         let started = borg::learn::now_ms();
         let conn = match incoming.await {
             Ok(c) => c,
-            Err(e) => return (None, Err(format!("handshake: {e}"))),
+            Err(e) => return (None, Err(SyncError::Handshake(Box::new(e)))),
         };
         let peer = to_hex(conn.remote_id().as_bytes());
         (Some(peer), self.answer(&conn, observed, started).await)
     }
 
     /// The session `handle` serves on `conn`, once the handshake is done.
-    async fn answer(&self, conn: &Connection, observed: Option<SocketAddr>, started: i64) -> Result<Report, String> {
+    async fn answer(&self, conn: &Connection, observed: Option<SocketAddr>, started: i64) -> Result<Report, SyncError> {
         if !spoken(conn.alpn()) && conn.alpn() != JOIN_ALPN {
             let (name, home) = self.gate()?;
             let remote = authorise(conn, &members(&home)?, &name)?;
@@ -950,12 +1009,12 @@ impl Node {
             let (name, home) = (name.as_str(), home.as_path());
             let membership = members(home)?;
             let remote = authorise(conn, &membership, name)?;
-            let (mut tx, mut rx) = conn.accept_bi().await.map_err(|e| e.to_string())?;
-            let Msg::Hello { collective, listen, relay, borg } = recv(&mut rx).await? else { return Err("protocol: expected hello".into()) };
+            let (mut tx, mut rx) = conn.accept_bi().await?;
+            let Msg::Hello { collective, listen, relay, borg } = recv(&mut rx).await? else { return Err(SyncError::Expected("hello")) };
             if collective != name {
-                let reason = format!("this node serves collective {name:?}, not {collective:?}");
-                send(&mut tx, &Msg::Refused { reason: reason.clone() }).await?;
-                return Err(reason);
+                let refusal = SyncError::Serves { name: name.into(), theirs: collective.into() };
+                send(&mut tx, &Msg::Refused { reason: refusal.to_string() }).await?;
+                return Err(refusal);
             }
             heard(home, &remote, listen, relay, observed);
             send(&mut tx, &Msg::Hello { collective: name.into(), listen: self.listen(), relay: self.announced(), borg: self.borg() }).await?;
@@ -974,7 +1033,7 @@ impl Node {
             })
         };
         if let Err(e) = &result {
-            conn.close(1u32.into(), e.as_bytes());
+            conn.close(1u32.into(), e.to_string().as_bytes());
         }
         vectors::reindexed(&self.home, result).await
     }
@@ -992,12 +1051,12 @@ impl Node {
         rx: &mut RecvStream,
         mine: Membership,
         ask: &[String],
-    ) -> Result<Report, String> {
+    ) -> Result<Report, SyncError> {
         let Peer { key: remote, alpn } = peer;
         let home = self.home.as_path();
         let mut report = Report::default();
         let Msg::Membership { docs } = swap(dialler, tx, rx, Msg::Membership { docs: Membership::history(home) }).await? else {
-            return Err("protocol: expected membership".into());
+            return Err(SyncError::Expected("membership"));
         };
         let mine = {
             let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -1007,7 +1066,7 @@ impl Node {
             held
         };
         if mine.role_of(remote).is_none() {
-            return Err(format!("{remote} is no longer a member of {}", mine.collective));
+            return Err(SyncError::NoLongerMember { remote: remote.into(), collective: mine.collective.as_str().into() });
         }
         self.local().stamp()?;
 
@@ -1022,7 +1081,7 @@ impl Node {
 
         // A 0.3.0 peer's hive goals (3b): followed, nothing kept.
         let Msg::Goals { ids } = swap(dialler, tx, rx, Msg::Goals { ids: Vec::new() }).await? else {
-            return Err("protocol: expected goals".into());
+            return Err(SyncError::Expected("goals"));
         };
         for goal in legacy_goals(ids) {
             for log in 0..LEGACY_GOAL_LOGS {
@@ -1045,12 +1104,12 @@ impl Node {
             };
             self.gate()?;
             let Msg::Offer { hashes } = swap(dialler, tx, rx, Msg::Offer { hashes: offer.iter().map(|h| to_hex(h)).collect() }).await? else {
-                return Err("protocol: expected offer".into());
+                return Err(SyncError::Expected("offer"));
             };
             let offered: BTreeSet<Hash> = hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<_, _>>()?;
             let want: BTreeSet<Hash> = offered.into_iter().filter(|h| !held.contains(h)).collect();
             let Msg::Want { hashes } = swap(dialler, tx, rx, Msg::Want { hashes: want.iter().map(|h| to_hex(h)).collect() }).await? else {
-                return Err("protocol: expected want".into());
+                return Err(SyncError::Expected("want"));
             };
             let wanted: Vec<Hash> =
                 hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|h| offer.contains(h)).collect();
@@ -1058,7 +1117,7 @@ impl Node {
             report.replicated += give.len();
             self.gate()?; // again just before lines leave
             let Msg::Lines { lines: got } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else {
-                return Err("protocol: expected lines".into());
+                return Err(SyncError::Expected("lines"));
             };
             (got, want)
         }; // what was read is let go before the store grows, so the cache extends it in place
@@ -1067,7 +1126,7 @@ impl Node {
         // Excerpts by commit: any holder answers, whoever wrote them.
         let ask: Vec<String> = ask.iter().take(MAX_ASK).cloned().collect();
         let Msg::Ask { commits: theirs } = swap(dialler, tx, rx, Msg::Ask { commits: ask.clone() }).await? else {
-            return Err("protocol: expected ask".into());
+            return Err(SyncError::Expected("ask"));
         };
         let (got, want) = {
             let held = self.cache.log(&path);
@@ -1080,7 +1139,7 @@ impl Node {
             report.answered += give.len();
             self.gate()?; // again just before lines leave
             let Msg::Lines { lines: got } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else {
-                return Err("protocol: expected lines".into());
+                return Err(SyncError::Expected("lines"));
             };
             let want: BTreeSet<Hash> = got.iter().filter(|s| about(&ask, &s.line)).map(|s| lines::hash(&s.line)).filter(|h| !held.contains(h)).collect();
             (got, want)
@@ -1096,7 +1155,7 @@ impl Node {
         let live = Msg::Live { presence: live::outgoing(home, &self.me, now), directives: Directives };
         self.gate()?; // again just before anything leaves
         let Msg::Live { presence, .. } = swap(dialler, tx, rx, live).await? else {
-            return Err("protocol: expected live".into());
+            return Err(SyncError::Expected("live"));
         };
         let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
         report.presence += live::receive(home, &mine, &me, presence, now)?;
@@ -1118,7 +1177,7 @@ impl Node {
         mine: &Membership,
         v1: bool,
         report: &mut Report,
-    ) -> Result<(), String> {
+    ) -> Result<(), SyncError> {
         let (got, want) = {
             let set = offered_from(&self.cache, &self.home, path, mine, borg::learn::now_ms(), v1);
             self.gate()?; // read first, then gate: a line written after a switch to local is never sent
@@ -1126,7 +1185,7 @@ impl Node {
             loop {
                 let m = r.message();
                 let Msg::Round { round } = swap(dialler, tx, rx, Msg::Round { round: m.clone() }).await? else {
-                    return Err("protocol: expected a reconciliation round".into());
+                    return Err(SyncError::Expected("a reconciliation round"));
                 };
                 if r.absorb(&m, round)? {
                     break;
@@ -1137,7 +1196,7 @@ impl Node {
             report.sent += give.len();
             self.gate()?; // again just before lines leave
             let Msg::Lines { lines: got } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else {
-                return Err("protocol: expected lines".into());
+                return Err(SyncError::Expected("lines"));
             };
             (got, std::mem::take(&mut r.want))
         };
@@ -1150,7 +1209,7 @@ impl Node {
     /// answers the peer's first round with that round itself, which closes it with nothing to give
     /// either way. The dialler speaks first, so it reconciles the hashes this peer gave before (`legacy`)
     /// and remembers the ones it gives now: the peer sends each line once per process, not per session.
-    async fn skip(&self, dialler: bool, tx: &mut SendStream, rx: &mut RecvStream, log: (String, String, usize)) -> Result<(), String> {
+    async fn skip(&self, dialler: bool, tx: &mut SendStream, rx: &mut RecvStream, log: (String, String, usize)) -> Result<(), SyncError> {
         let mut want = BTreeSet::new();
         if dialler {
             let given = self.legacy.lock().unwrap_or_else(|e| e.into_inner()).get(&log).cloned().unwrap_or_default();
@@ -1159,7 +1218,7 @@ impl Node {
             loop {
                 let m = r.message();
                 let Msg::Round { round } = swap(true, tx, rx, Msg::Round { round: m.clone() }).await? else {
-                    return Err("protocol: expected a reconciliation round".into());
+                    return Err(SyncError::Expected("a reconciliation round"));
                 };
                 if r.absorb(&m, round)? {
                     break;
@@ -1168,12 +1227,12 @@ impl Node {
             want = r.want;
         } else {
             let Msg::Round { round } = recv(rx).await? else {
-                return Err("protocol: expected a reconciliation round".into());
+                return Err(SyncError::Expected("a reconciliation round"));
             };
             send(tx, &Msg::Round { round }).await?;
         }
         let Msg::Lines { lines: got } = swap(dialler, tx, rx, Msg::Lines { lines: Vec::new() }).await? else {
-            return Err("protocol: expected lines".into());
+            return Err(SyncError::Expected("lines"));
         };
         let got: Vec<Hash> = got.iter().map(|s| lines::hash(&s.line)).filter(|h| want.contains(h)).collect();
         if !got.is_empty() {
@@ -1191,7 +1250,7 @@ impl Node {
         m: &Membership,
         author: Option<&str>,
         report: &mut Report,
-    ) -> Result<(), String> {
+    ) -> Result<(), SyncError> {
         self.local().store_lines(path, got, want, m, author, report)
     }
 
@@ -1205,7 +1264,7 @@ impl Node {
         m: &Membership,
         now: i64,
         report: &mut Report,
-    ) -> Result<steer::Admitted, String> {
+    ) -> Result<steer::Admitted, SyncError> {
         self.local().store_messages(path, keep, decided, m, now, report)
     }
 }
@@ -1229,7 +1288,10 @@ pub struct Store<'a> {
 impl Store<'_> {
     /// Stamps the lines this node's hooks wrote since the last call as its own (origin.rs), and settles
     /// the logs they wrote to (`settled`). Returns how many lines it stamped.
-    pub fn stamp(&self) -> Result<usize, String> {
+    ///
+    /// # Errors
+    /// The store's write fence refused, or a log or the records cannot be written.
+    pub fn stamp(&self) -> Result<usize, SyncError> {
         let _w = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         // Fresh outcomes first, so they are stamped in the same step.
         borg::outcome::publish(self.home);
@@ -1245,6 +1307,9 @@ impl Store<'_> {
     /// Stores the lines that were asked for, whose origin verifies and is admitted (and, for
     /// replicas, is the peer itself), and that may travel under it (lines.rs `travels`): origin
     /// records first, so a line is never re-stamped as ours.
+    ///
+    /// # Errors
+    /// The store's write fence refused, or the records, the log or the admissions cannot be written.
     pub fn store_lines(
         &self,
         path: &Path,
@@ -1253,7 +1318,7 @@ impl Store<'_> {
         m: &Membership,
         author: Option<&str>,
         report: &mut Report,
-    ) -> Result<(), String> {
+    ) -> Result<(), SyncError> {
         let (file, now) = (log_name(path), borg::learn::now_ms());
         let mut keep: BTreeMap<Hash, Signed> = BTreeMap::new();
         for s in got {
@@ -1320,7 +1385,7 @@ impl Store<'_> {
         m: &Membership,
         now: i64,
         report: &mut Report,
-    ) -> Result<steer::Admitted, String> {
+    ) -> Result<steer::Admitted, SyncError> {
         let (read, first) = decided;
         if first.taken.is_empty() && first.body.is_none() {
             report.rejected += first.refused;
@@ -1350,7 +1415,7 @@ impl Store<'_> {
             let records: Vec<&Origin> = keep.iter().filter(|(h, _)| !known.contains(h)).map(|(_, s)| &s.origin).collect();
             drop(known);
             self.cache.record(self.home, records)?;
-            let io = |e: std::io::Error| format!("{}: {e}", path.display());
+            let io = |source: std::io::Error| SyncError::File { path: path.to_path_buf(), source };
             let before = borg::msg::mark_of(path);
             let talk = keep.values().any(|s| !matches!(LineRef::parse(&s.line), Some(LineRef::Seen(_) | LineRef::Handoff(_))));
             match &d.body {
@@ -1377,7 +1442,7 @@ impl Store<'_> {
             }
             report.received += keep.len();
             // After the write: a hook that sees the line before its admission shows it at its next call.
-            steer::admit(self.home, m, &self.me.public(), &new, now).map_err(|e| format!("admissions: {e}"))
+            steer::admit(self.home, m, &self.me.public(), &new, now).map_err(SyncError::Admissions)
         });
         if handoff {
             borg::handoff::merged(self.home);
@@ -1686,23 +1751,22 @@ pub fn replicas<'m>(h: &Hash, m: &'m Membership, author: &str) -> impl Iterator<
     keys.into_iter().take(REPLICAS).map(|(_, k)| k)
 }
 
-fn members(home: &Path) -> Result<Membership, String> {
-    Membership::load(home)?
-        .ok_or_else(|| format!("no membership in {}: `borg mesh init` (admin) or `borg mesh join <file>`", crate::membership::path(home).display()))
+fn members(home: &Path) -> Result<Membership, SyncError> {
+    Membership::load(home)?.ok_or_else(|| SyncError::NoMembership { path: crate::membership::path(home) })
 }
 
 /// The key iroh authenticated, if the membership lists it.
-fn authorise(conn: &Connection, membership: &Membership, name: &str) -> Result<String, String> {
+fn authorise(conn: &Connection, membership: &Membership, name: &str) -> Result<String, SyncError> {
     let remote = to_hex(conn.remote_id().as_bytes());
     match membership.role_of(&remote) {
         Some(_) => Ok(remote),
-        None => Err(format!("rejected {remote}: not a member of {name}")),
+        None => Err(SyncError::Rejected { remote: remote.into(), name: name.into() }),
     }
 }
 
 /// The dialler sends then reads; the listener reads (and could refuse) then sends. `m` is a `Msg`, or
 /// a `MsgRef` that writes the same bytes.
-async fn swap(dialler: bool, tx: &mut SendStream, rx: &mut RecvStream, m: impl Serialize) -> Result<Msg, String> {
+async fn swap(dialler: bool, tx: &mut SendStream, rx: &mut RecvStream, m: impl Serialize) -> Result<Msg, SyncError> {
     if dialler {
         send(tx, &m).await?;
         recv(rx).await
@@ -1713,25 +1777,167 @@ async fn swap(dialler: bool, tx: &mut SendStream, rx: &mut RecvStream, m: impl S
     }
 }
 
-async fn send(tx: &mut SendStream, m: &impl Serialize) -> Result<(), String> {
-    let body = serde_json::to_vec(m).map_err(|e| e.to_string())?;
-    tx.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(|e| format!("send: {e}"))?;
-    tx.write_all(&body).await.map_err(|e| format!("send: {e}"))
+async fn send(tx: &mut SendStream, m: &impl Serialize) -> Result<(), SyncError> {
+    let body = serde_json::to_vec(m).map_err(SyncError::Encode)?;
+    tx.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(SyncError::Send)?;
+    tx.write_all(&body).await.map_err(SyncError::Send)
 }
 
-async fn recv(rx: &mut RecvStream) -> Result<Msg, String> {
+async fn recv(rx: &mut RecvStream) -> Result<Msg, SyncError> {
     let mut len = [0u8; 4];
-    rx.read_exact(&mut len).await.map_err(|e| format!("receive: {e}"))?;
+    rx.read_exact(&mut len).await.map_err(SyncError::Receive)?;
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_FRAME {
-        return Err(format!("frame of {len} bytes exceeds {MAX_FRAME}"));
+        return Err(SyncError::Frame { len });
     }
     let mut body = vec![0u8; len];
-    rx.read_exact(&mut body).await.map_err(|e| format!("receive: {e}"))?;
-    match serde_json::from_slice(&body).map_err(|e| format!("protocol: {e}"))? {
-        Msg::Refused { reason } => Err(format!("refused by peer: {reason}")),
+    rx.read_exact(&mut body).await.map_err(SyncError::Receive)?;
+    match serde_json::from_slice(&body).map_err(SyncError::Protocol)? {
+        Msg::Refused { reason } => Err(SyncError::PeerRefused { reason }),
         m => Ok(m),
     }
+}
+
+/// Why a session, a dial or the gate failed: the line the daemon logs and `borg mesh` prints.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error("collective {name:?} is not in {}", config.display())]
+    NotListed { name: Box<str>, config: PathBuf },
+    #[error("store {} also belongs to local collective {local:?}: refusing to sync", home.display())]
+    SharedStore { home: PathBuf, local: Box<str> },
+    #[error("collective {name:?} is local: it never leaves this machine, refusing to sync")]
+    Local { name: Box<str> },
+    #[error("this repo belongs to no collective (off): nothing may sync")]
+    Off,
+    #[error("{dir} now routes to store {}, this node serves {}: restart it", now.display(), bound.display())]
+    Moved { dir: Box<str>, now: PathBuf, bound: PathBuf },
+    #[error("no membership in {}: `borg mesh init` (admin) or `borg mesh join <file>`", path.display())]
+    NoMembership { path: PathBuf },
+    #[error(transparent)]
+    Addr(#[from] AddrError),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error(transparent)]
+    Membership(#[from] MembershipError),
+    #[error(transparent)]
+    Quarantine(#[from] QuarantineError),
+    #[error(transparent)]
+    Origin(#[from] OriginError),
+    #[error(transparent)]
+    Cache(#[from] CacheError),
+    #[error(transparent)]
+    Recon(#[from] ReconError),
+    #[error(transparent)]
+    Hex(#[from] HexError),
+    #[error(transparent)]
+    Live(#[from] LiveError),
+    #[error(transparent)]
+    Peers(#[from] PeersError),
+    #[error(transparent)]
+    BindAddr(InvalidSocketAddr),
+    /// The address is held by another socket (`Node::bind_free` tries the next).
+    #[error("bind {at}: {source}")]
+    BindInUse {
+        at: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("bind {at}: {source}")]
+    Bind {
+        at: String,
+        #[source]
+        source: Box<BindError>,
+    },
+    #[error("no address to bind")]
+    NoAddress,
+    #[error("{key} is not a member of {name}: refusing to connect")]
+    NotMember { key: Box<str>, name: Box<str> },
+    #[error("connect {target}: {source}")]
+    Connect {
+        target: Box<str>,
+        #[source]
+        source: Box<ConnectWithOptsError>,
+    },
+    #[error("connect {target}: {source}")]
+    Connecting {
+        target: Box<str>,
+        #[source]
+        source: Box<ConnectingError>,
+    },
+    #[error("connect {target}: {source}")]
+    ConnectAdmin {
+        target: Box<str>,
+        #[source]
+        source: Box<ConnectError>,
+    },
+    /// The peer speaks another protocol: who has to upgrade (borg protocol.rs `Mismatch::line`).
+    #[error("{}", m.line(key))]
+    Mismatch { m: Box<borg::presence::Mismatch>, key: Box<str> },
+    #[error(transparent)]
+    Connection(#[from] ConnectionError),
+    #[error("handshake: {0}")]
+    Handshake(#[source] Box<ConnectingError>),
+    #[error("endpoint closed")]
+    Closed,
+    #[error("rejected {remote}: not a member of {name}")]
+    Rejected { remote: Box<str>, name: Box<str> },
+    #[error("{remote} is no longer a member of {collective}")]
+    NoLongerMember { remote: Box<str>, collective: Box<str> },
+    /// The peer sent another frame than the step expects.
+    #[error("protocol: expected {0}")]
+    Expected(&'static str),
+    #[error("peer answered for collective {theirs:?}, not {name:?}")]
+    Answered { theirs: Box<str>, name: Box<str> },
+    #[error("this node serves collective {name:?}, not {theirs:?}")]
+    Serves { name: Box<str>, theirs: Box<str> },
+    #[error("the ticket is for collective {ticket:?}, this node is {name:?}")]
+    TicketFor { ticket: Box<str>, name: Box<str> },
+    #[error("the admin's membership of {name} does not list this node ({me})")]
+    Unlisted { name: Box<str>, me: Box<str> },
+    #[error("joined {name}, but the first sync failed: {source}")]
+    FirstSync {
+        name: Box<str>,
+        #[source]
+        source: Box<SyncError>,
+    },
+    /// This node refused a joiner's invite (`Node::admit`); the joiner was told why.
+    #[error("join by {joiner}: {source}")]
+    JoinBy {
+        joiner: Box<str>,
+        #[source]
+        source: Box<InviteError>,
+    },
+    /// The peer refused, in its own words.
+    #[error("refused by peer: {reason}")]
+    PeerRefused { reason: String },
+    #[error("{}: {source}", path.display())]
+    File {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("admissions: {0}")]
+    Admissions(#[source] std::io::Error),
+    #[error(transparent)]
+    Encode(serde_json::Error),
+    #[error("send: {0}")]
+    Send(#[source] WriteError),
+    #[error("receive: {0}")]
+    Receive(#[source] ReadExactError),
+    #[error("frame of {len} bytes exceeds {MAX_FRAME}")]
+    Frame { len: usize },
+    #[error("protocol: {0}")]
+    Protocol(#[source] serde_json::Error),
+    /// A session or dial task of the daemon that did not finish (daemon.rs).
+    #[error("{what} task: {source}")]
+    Task {
+        what: &'static str,
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// A dial of the daemon that did not finish within its timeout (daemon.rs).
+    #[error("no answer within {0:?}")]
+    Timeout(Duration),
 }
 
 #[cfg(test)]
@@ -2830,7 +3036,7 @@ mod tests {
         };
         let old_ticket = old_bob.ticket();
         let (seen, synced) = tokio::join!(serve_old, alice.sync(&old_ticket));
-        let err = synced.unwrap_err();
+        let err = synced.unwrap_err().to_string();
         let ours = String::from_utf8_lossy(ALPN);
         let line = format!("peer {} speaks borg/mesh/5, this node {ours}: nothing syncs with it; upgrade it", &bob_key[..12]);
         assert_eq!(err, line);
@@ -2849,7 +3055,7 @@ mod tests {
             Ok::<String, String>(conn.closed().await.to_string())
         };
         let (served, dialled) = tokio::join!(alice.accept(), dial_old);
-        assert_eq!(served.unwrap_err(), line);
+        assert_eq!(served.unwrap_err().to_string(), line);
         assert!(dialled.unwrap().contains(&told));
         assert_eq!(borg::presence::mismatches(&a)[&bob_key].ours, ours);
         old_bob.close().await;
@@ -3025,7 +3231,7 @@ mod tests {
         let ticket = new_bob.ticket();
         let (agreed, synced) = tokio::join!(refuse, alice.sync(&ticket));
         assert_eq!(agreed.as_deref(), Some(ALPN), "the handshake agreed on this node's protocol");
-        assert_eq!(synced.unwrap_err(), line);
+        assert_eq!(synced.unwrap_err().to_string(), line);
         let m = &borg::presence::mismatches(&a)[&bob_key];
         assert_eq!((m.theirs.as_str(), m.ours.as_str()), (newer.as_str(), ours.as_str()));
         let shown = a.join("shown");
@@ -3044,7 +3250,7 @@ mod tests {
         };
         let (served, dialled) = tokio::join!(alice.accept(), dial_new);
         assert_eq!(dialled.unwrap(), ALPN);
-        assert_eq!(served.unwrap_err(), line);
+        assert_eq!(served.unwrap_err().to_string(), line);
         assert_eq!(borg::presence::mismatches(&a)[&bob_key].theirs, newer);
         // A close for any other reason records nothing.
         assert!(borg::presence::Mismatch::from_told("error", 1).is_none());
@@ -3109,13 +3315,13 @@ mod tests {
         let eve_node = Node::bind(&pe, LOCAL.parse().unwrap()).await.unwrap();
         let ticket = alice.ticket();
         let (served, synced) = tokio::join!(alice.accept(), eve_node.sync(&ticket));
-        assert!(served.unwrap_err().contains("not a member"), "alice turns eve away");
+        assert!(served.unwrap_err().to_string().contains("not a member"), "alice turns eve away");
         assert!(synced.is_err());
         assert!(!e.join("lessons.jsonl").exists(), "eve received nothing");
 
         // And a member never dials a key its membership does not list.
         let bob = Node::bind(&pb, LOCAL.parse().unwrap()).await.unwrap();
-        let err = bob.sync(&eve_node.ticket()).await.unwrap_err();
+        let err = bob.sync(&eve_node.ticket()).await.unwrap_err().to_string();
         assert!(err.contains("not a member") && err.contains("refusing to connect"), "{err}");
         for n in [alice, eve_node, bob] {
             n.close().await;
@@ -3128,10 +3334,10 @@ mod tests {
         write(&home(&pa), "lessons.jsonl", &[lesson("L1", 1, "private thought?")]);
         configure(&pa, "local");
         assert!(!collective::may_sync(&pa.route()));
-        let err = Node::bind(&pa, LOCAL.parse().unwrap()).await.err().expect("local must be refused");
+        let err = Node::bind(&pa, LOCAL.parse().unwrap()).await.err().map(|e| e.to_string()).expect("local must be refused");
         assert!(err.contains("is local") && err.contains("refusing to sync"), "{err}");
         let off = Place { dir: "/somewhere/else".into(), ..pa.clone() };
-        let err = Node::bind(&off, LOCAL.parse().unwrap()).await.err().expect("off must be refused");
+        let err = Node::bind(&off, LOCAL.parse().unwrap()).await.err().map(|e| e.to_string()).expect("off must be refused");
         assert!(err.contains("off"), "{err}");
         std::fs::write(&pa.config, "{ broken").unwrap();
         assert_eq!(pa.route(), Route::Off, "a broken config routes off");
@@ -3151,13 +3357,13 @@ mod tests {
         let ticket = alice.ticket();
         configure(&pa, "local");
         let (served, synced) = tokio::join!(alice.accept(), bob.sync(&ticket));
-        let err = served.unwrap_err();
+        let err = served.unwrap_err().to_string();
         assert!(err.contains("is local") && err.contains("refusing to sync"), "{err}");
         assert!(synced.is_err());
         assert!(!home(&pb).join("lessons.jsonl").exists(), "bob received nothing");
         // A dialling node is gated the same way.
         configure(&pb, "local");
-        assert!(bob.sync(&ticket).await.unwrap_err().contains("is local"));
+        assert!(bob.sync(&ticket).await.unwrap_err().to_string().contains("is local"));
         alice.close().await;
         bob.close().await;
     }
@@ -3673,41 +3879,43 @@ mod tests {
         }
     }
 
-    async fn send_raw(tx: &mut SendStream, v: &serde_json::Value) -> Result<(), String> {
-        let body = serde_json::to_vec(v).map_err(|e| e.to_string())?;
-        tx.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(|e| e.to_string())?;
-        tx.write_all(&body).await.map_err(|e| e.to_string())
+    async fn send_raw(tx: &mut SendStream, v: &serde_json::Value) -> Result<(), SyncError> {
+        let body = serde_json::to_vec(v).map_err(SyncError::Encode)?;
+        tx.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(SyncError::Send)?;
+        tx.write_all(&body).await.map_err(SyncError::Send)
     }
 
     /// What a 0.3.0 node said after the hello, step by step (base 188c262 `exchange`): its goal ids
     /// (a duplicate and an invalid one among them), a full reconciliation of each valid goal's logs,
     /// and `Live` with its hive beats and a signed directive. Returns the hive lines it gave and the
     /// presence it took in.
-    async fn old_exchange(n: &Node, dialler: bool, tx: &mut SendStream, rx: &mut RecvStream, goal: &OldGoal) -> Result<(usize, usize), String> {
+    async fn old_exchange(n: &Node, dialler: bool, tx: &mut SendStream, rx: &mut RecvStream, goal: &OldGoal) -> Result<(usize, usize), SyncError> {
         let home = n.home.as_path();
         let mine = members(home)?;
-        let Msg::Membership { .. } = swap(dialler, tx, rx, Msg::Membership { docs: Membership::history(home) }).await? else { return Err("membership".into()) };
+        let Msg::Membership { .. } = swap(dialler, tx, rx, Msg::Membership { docs: Membership::history(home) }).await? else {
+            return Err(SyncError::Expected("membership"));
+        };
         n.stamp()?;
         let mut report = Report::default();
         for file in OLD_SYNCED {
             n.reconcile(dialler, tx, rx, &home.join(file), &mine, false, &mut report).await?;
         }
         let ids = ["g1", "g1", "Bad Id"].map(String::from).to_vec();
-        let Msg::Goals { ids: theirs } = swap(dialler, tx, rx, Msg::Goals { ids }).await? else { return Err("goals".into()) };
+        let Msg::Goals { ids: theirs } = swap(dialler, tx, rx, Msg::Goals { ids }).await? else { return Err(SyncError::Expected("goals")) };
         assert!(theirs.is_empty(), "a new node names no goal");
         let mut gave = 0;
         for set in &goal.logs {
             let mut r = Recon::new(set);
             loop {
                 let m = r.message();
-                let Msg::Round { round } = swap(dialler, tx, rx, Msg::Round { round: m.clone() }).await? else { return Err("round".into()) };
+                let Msg::Round { round } = swap(dialler, tx, rx, Msg::Round { round: m.clone() }).await? else { return Err(SyncError::Expected("round")) };
                 if r.absorb(&m, round)? {
                     break;
                 }
             }
             let give = within_budget(r.give.iter().filter_map(|h| Some(SignedRef { line: set.get(h)?, origin: Cow::Borrowed(goal.origins.get(h)?) })));
             gave += give.len();
-            let Msg::Lines { lines } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else { return Err("lines".into()) };
+            let Msg::Lines { lines } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else { return Err(SyncError::Expected("lines")) };
             assert!(lines.is_empty(), "a new node gives no hive line");
         }
         for m in [
@@ -3732,14 +3940,18 @@ mod tests {
             send_raw(tx, &live).await?;
             theirs
         };
-        let Msg::Live { presence, .. } = theirs else { return Err("live".into()) };
+        let Msg::Live { presence, .. } = theirs else { return Err(SyncError::Expected("live")) };
         Ok((gave, live::receive(home, &mine, &n.me.public(), presence, now)?))
     }
 
-    async fn old_dial(n: &Node, target: &str, goal: &OldGoal) -> Result<(usize, usize), String> {
+    async fn old_dial(n: &Node, target: &str, goal: &OldGoal) -> Result<(usize, usize), SyncError> {
         let t = Target::parse(target)?;
-        let conn = n.endpoint.connect(t.endpoint_addr(&n.relay)?, LEGACY_ALPN).await.map_err(|e| e.to_string())?;
-        let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        let conn = n
+            .endpoint
+            .connect(t.endpoint_addr(&n.relay)?, LEGACY_ALPN)
+            .await
+            .map_err(|source| SyncError::ConnectAdmin { target: target.into(), source: Box::new(source) })?;
+        let (mut tx, mut rx) = conn.open_bi().await?;
         swap(true, &mut tx, &mut rx, Msg::Hello { collective: "work".into(), listen: None, relay: None, borg: None }).await?;
         let got = old_exchange(n, true, &mut tx, &mut rx, goal).await;
         let _ = tx.finish();
@@ -3747,10 +3959,10 @@ mod tests {
         got
     }
 
-    async fn old_serve(n: &Node, goal: &OldGoal) -> Result<(usize, usize), String> {
-        let conn = n.incoming().await.ok_or("closed")?.await.map_err(|e| e.to_string())?;
-        let (mut tx, mut rx) = conn.accept_bi().await.map_err(|e| e.to_string())?;
-        let Msg::Hello { .. } = recv(&mut rx).await? else { return Err("hello".into()) };
+    async fn old_serve(n: &Node, goal: &OldGoal) -> Result<(usize, usize), SyncError> {
+        let conn = n.incoming().await.ok_or(SyncError::Closed)?.await.map_err(|e| SyncError::Handshake(Box::new(e)))?;
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        let Msg::Hello { .. } = recv(&mut rx).await? else { return Err(SyncError::Expected("hello")) };
         send(&mut tx, &Msg::Hello { collective: "work".into(), listen: None, relay: None, borg: None }).await?;
         let got = old_exchange(n, false, &mut tx, &mut rx, goal).await;
         let _ = tx.finish();
@@ -3851,9 +4063,9 @@ mod tests {
         assert!(holds(&a, "lessons.jsonl", &early) && !holds(&a, "lessons.jsonl", &late));
 
         let (served, synced) = tokio::join!(bob.accept(), carol.sync(&tb));
-        assert!(served.unwrap_err().contains("not a member"), "bob turns carol away");
+        assert!(served.unwrap_err().to_string().contains("not a member"), "bob turns carol away");
         assert!(synced.is_err());
-        let err = bob.sync(&tc).await.unwrap_err();
+        let err = bob.sync(&tc).await.unwrap_err().to_string();
         assert!(err.contains("not a member") && err.contains("refusing to connect"), "{err}");
         for n in [alice, bob, carol] {
             n.close().await;
@@ -4420,7 +4632,7 @@ mod tests {
         let home = admin.home();
         let m = Membership::load(home).unwrap().unwrap();
         let invite = invite::issue(home, &admin.me, &m, role, ttl_ms, uses, borg::learn::now_ms()).unwrap();
-        Ticket::decode(&Ticket { invite, relay: admin.relay.clone(), hints: admin.hints() }.encode()).unwrap()
+        Ticket::decode(&Ticket { invite, relay: admin.relay.clone(), hints: admin.hints() }.encode().unwrap()).unwrap()
     }
 
     /// Bob and carol join alice's collective with tickets alone (no key exchanged by hand, no file
@@ -4445,14 +4657,14 @@ mod tests {
         assert!(peers::load(&home(&pa)).contains_key(&bob.public()), "alice knows bob, by key at least");
 
         let carol = Node::joining(&pc, LOCAL.parse().unwrap()).await.unwrap().quiet();
-        let err = carol.join(&one).await.unwrap_err();
+        let err = carol.join(&one).await.unwrap_err().to_string();
         assert!(err.contains("already used"), "{err}");
         assert!(Membership::load(&home(&pc)).unwrap().is_none() && !home(&pc).join("lessons.jsonl").exists(), "carol got nothing");
         assert!(bob.join(&one).await.is_ok(), "bob again (a lost answer): welcomed");
 
         let gone = ticket(&alice, "member", 1, 1);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        assert!(carol.join(&gone).await.unwrap_err().contains("expired"));
+        assert!(carol.join(&gone).await.unwrap_err().to_string().contains("expired"));
 
         let two = ticket(&alice, "observe", 60_000, 1);
         let (m, rep) = carol.join(&two).await.unwrap();

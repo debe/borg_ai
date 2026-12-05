@@ -40,7 +40,7 @@ use serde::Serialize;
 use crate::collective::{self, Config, Route};
 use crate::learn;
 use crate::notes::reasoning::{git_in, notes_of, stored_of};
-use crate::notes::{Excerpt, redact, regress};
+use crate::notes::{Excerpt, NotesError, redact, regress};
 
 mod linked;
 
@@ -72,24 +72,27 @@ pub enum Target {
 }
 
 /// `path`, `path:12` or `path:12-20` (a commit is told apart later, by what exists).
-pub fn parse_span(arg: &str) -> Result<(String, Option<(u32, u32)>), String> {
+///
+/// # Errors
+/// A line range that is no number, starts at 0 or ends before it starts.
+pub fn parse_span(arg: &str) -> Result<(String, Option<(u32, u32)>), WhyError> {
     let Some((path, range)) = arg.rsplit_once(':') else { return Ok((arg.to_string(), None)) };
     if path.is_empty() || range.is_empty() || !range.chars().all(|c| c.is_ascii_digit() || c == '-') {
         // Not a line range (`a:b` as a file name, `HEAD:path`): the whole argument.
         return Ok((arg.to_string(), None));
     }
-    let num = |s: &str| s.parse::<u32>().map_err(|_| format!("bad line range {range:?} in {arg:?}"));
+    let num = |s: &str| s.parse::<u32>().map_err(|_| WhyError::BadRange { range: range.into(), arg: arg.into() });
     let (a, b) = match range.split_once('-') {
         Some((a, b)) => (num(a)?, num(b)?),
         None => (num(range)?, num(range)?),
     };
     if a == 0 || b < a {
-        return Err(format!("bad line range {range:?} in {arg:?}: lines start at 1 and the end is not before the start"));
+        return Err(WhyError::RangeOrder { range: range.into(), arg: arg.into() });
     }
     Ok((path.to_string(), Some((a, b))))
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+fn git(dir: &Path, args: &[&str]) -> Result<String, NotesError> {
     git_in(dir, args, None).map(|o| String::from_utf8_lossy(&o).into_owned())
 }
 
@@ -227,26 +230,26 @@ struct Place {
 }
 
 /// The target as a file span in the cwd's collective, or a commit; `None` when the file routes off.
-fn target_of(cfg: Option<&Config>, base: &Path, cwd: &Path, route: &Route, target: &str) -> Result<Option<(Target, PathBuf, String)>, String> {
+fn target_of(cfg: Option<&Config>, base: &Path, cwd: &Path, route: &Route, target: &str) -> Result<Option<(Target, PathBuf, String)>, WhyError> {
     let (path, lines) = parse_span(target)?;
     let file = resolve(&cwd.join(&path));
     if file.is_file() {
         // The file itself may lie under an off path or in another collective than the cwd.
         return match collective::route(cfg, &file.to_string_lossy(), base) {
             Route::Off => Ok(None),
-            r if r != *route => Err(format!("{path} belongs to another collective than {}; run borg why from its repo", cwd.display())),
+            r if r != *route => Err(WhyError::OtherCollective { path, cwd: cwd.to_path_buf() }),
             _ => Ok(Some((Target::Span { path: path.clone(), lines }, file, path))),
         };
     }
     if lines.is_some() {
-        return Err(format!("{path}: no such file"));
+        return Err(WhyError::NoFile { path });
     }
     Ok(Some((Target::Commit(target.to_string()), file, path)))
 }
 
 /// The place `target` is read from `cwd`, or `None` when the cwd, the target or the repo they lie
 /// in routes off or elsewhere (module doc).
-fn place(cfg: Option<&Config>, base: &Path, cwd: &str, target: &str) -> Result<Option<Place>, String> {
+fn place(cfg: Option<&Config>, base: &Path, cwd: &str, target: &str) -> Result<Option<Place>, WhyError> {
     if cwd.trim().is_empty() {
         return Ok(None);
     }
@@ -258,7 +261,10 @@ fn place(cfg: Option<&Config>, base: &Path, cwd: &str, target: &str) -> Result<O
         Target::Span { .. } => file.parent().map_or_else(|| cwd.clone(), Path::to_path_buf),
         Target::Commit(_) => cwd.clone(),
     };
-    let repo = git(&dir, &["rev-parse", "--show-toplevel"]).map(|s| PathBuf::from(s.trim())).map_err(|_| format!("{} is not in a git repo", dir.display()))?;
+    let repo = match git(&dir, &["rev-parse", "--show-toplevel"]) {
+        Ok(s) => PathBuf::from(s.trim()),
+        Err(source) => return Err(WhyError::NotGit { dir, source: Box::new(source) }),
+    };
     // The repo itself must route where the cwd does: a symlinked directory or a submodule may put
     // the history git reads in an off or another collective's repo.
     let repo = resolve(&repo);
@@ -269,7 +275,7 @@ fn place(cfg: Option<&Config>, base: &Path, cwd: &str, target: &str) -> Result<O
 }
 
 /// The commits behind the target with their author time, and the span's lines not committed yet.
-fn commits_of(p: &Place) -> Result<(Vec<(String, i64)>, usize), String> {
+fn commits_of(p: &Place) -> Result<(Vec<(String, i64)>, usize), WhyError> {
     match &p.target {
         Target::Span { lines, .. } => {
             let name = p.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -278,22 +284,26 @@ fn commits_of(p: &Place) -> Result<(Vec<(String, i64)>, usize), String> {
                 args.push(format!("-L{a},{b}"));
             }
             args.extend(["--".into(), name]);
-            let out = git(&p.dir, &args.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|e| format!("git blame {}: {e}", p.path))?;
+            let out = git(&p.dir, &args.iter().map(String::as_str).collect::<Vec<_>>())
+                .map_err(|source| WhyError::Blame { path: p.path.as_str().into(), source: Box::new(source) })?;
             Ok(blamed(&out))
         }
         Target::Commit(c) => {
-            let sha = git(&p.repo, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{commit}}")])
-                .map_err(|_| format!("{c} is neither a file nor a commit in {}", p.repo.display()))?;
+            let sha = git(&p.repo, &["rev-parse", "--verify", "--quiet", &format!("{c}^{{commit}}")]).map_err(|source| WhyError::NotCommit {
+                commit: c.as_str().into(),
+                repo: p.repo.clone(),
+                source: Box::new(source),
+            })?;
             Ok((vec![(sha.trim().to_string(), 0)], 0))
         }
     }
 }
 
 /// One `git log` for the shown commits' headers: short sha, author, date and subject by commit.
-fn headers(repo: &Path, shas: &[String]) -> Result<HashMap<String, [String; 4]>, String> {
+fn headers(repo: &Path, shas: &[String]) -> Result<HashMap<String, [String; 4]>, WhyError> {
     let input: String = shas.iter().map(|s| format!("{s}\n")).collect();
     let log = git_in(repo, &["log", "--no-walk=unsorted", "--stdin", "--date=short", "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%s"], Some(input))
-        .map_err(|e| format!("git log: {e}"))?;
+        .map_err(|source| WhyError::Log(Box::new(source)))?;
     let mut info = HashMap::new();
     for l in String::from_utf8_lossy(&log).lines() {
         let f: Vec<&str> = l.splitn(5, '\x1f').collect();
@@ -306,7 +316,7 @@ fn headers(repo: &Path, shas: &[String]) -> Result<HashMap<String, [String; 4]>,
 
 /// Each shown commit with its reasoning (note, else store), the lessons learned from its episodes
 /// and its decision → fix links.
-fn describe(p: &Place, shas: &[String]) -> Result<Vec<Why>, String> {
+fn describe(p: &Place, shas: &[String]) -> Result<Vec<Why>, WhyError> {
     let mut info = headers(&p.repo, shas)?;
     let mut from_notes = notes_of(&p.repo, &p.name, shas);
     let missing: HashSet<&str> = shas.iter().map(String::as_str).filter(|s| !from_notes.contains_key(*s)).collect();
@@ -318,7 +328,7 @@ fn describe(p: &Place, shas: &[String]) -> Result<Vec<Why>, String> {
     let stored_links = regress::links_of(&p.home, &p.name, &shas.iter().map(String::as_str).collect::<HashSet<_>>());
     let mut commits = Vec::new();
     for sha in shas {
-        let Some([short, author, date, subject]) = info.remove(sha) else { return Err(format!("git log {sha}: unexpected output")) };
+        let Some([short, author, date, subject]) = info.remove(sha) else { return Err(WhyError::LogOutput { sha: sha.as_str().into() }) };
         let (excerpt, source) = match from_notes.remove(sha) {
             Some(e) => (Some(e), "note"),
             None => (from_store.remove(sha), "store"),
@@ -352,7 +362,7 @@ fn compact(w: &mut Why) {
 ///
 /// # Errors
 /// A bad line range, a missing file or commit, a file of another collective, or git failing.
-pub fn explain(cfg: Option<&Config>, base: &Path, cwd: &str, target: &str, full: bool) -> Result<Option<Report>, String> {
+pub fn explain(cfg: Option<&Config>, base: &Path, cwd: &str, target: &str, full: bool) -> Result<Option<Report>, WhyError> {
     let Some(p) = place(cfg, base, cwd, target)? else { return Ok(None) };
     let (mut shas, uncommitted) = commits_of(&p)?;
     // Newest first by author time (from the blame headers), and the cap before any per-commit work.
@@ -365,6 +375,45 @@ pub fn explain(cfg: Option<&Config>, base: &Path, cwd: &str, target: &str, full:
         commits.iter_mut().for_each(compact);
     }
     Ok(Some(Report { target: target.into(), collective: p.name, commits, more, uncommitted }))
+}
+
+/// Why `borg why` explains nothing: the text `main` prints after `borg why: `.
+#[derive(Debug, thiserror::Error)]
+pub enum WhyError {
+    #[error("bad line range {range:?} in {arg:?}")]
+    BadRange { range: Box<str>, arg: Box<str> },
+    #[error("bad line range {range:?} in {arg:?}: lines start at 1 and the end is not before the start")]
+    RangeOrder { range: Box<str>, arg: Box<str> },
+    #[error("{path} belongs to another collective than {}; run borg why from its repo", cwd.display())]
+    OtherCollective { path: String, cwd: PathBuf },
+    #[error("{path}: no such file")]
+    NoFile { path: String },
+    #[error("{} is not in a git repo", dir.display())]
+    NotGit {
+        dir: PathBuf,
+        #[source]
+        source: Box<NotesError>,
+    },
+    #[error("git blame {path}: {source}")]
+    Blame {
+        path: Box<str>,
+        #[source]
+        source: Box<NotesError>,
+    },
+    #[error("{commit} is neither a file nor a commit in {}", repo.display())]
+    NotCommit {
+        commit: Box<str>,
+        repo: PathBuf,
+        #[source]
+        source: Box<NotesError>,
+    },
+    #[error("git log: {0}")]
+    Log(#[source] Box<NotesError>),
+    #[error("git log {sha}: unexpected output")]
+    LogOutput { sha: Box<str> },
+    /// The report cannot be written as JSON (`--json`).
+    #[error("cannot write the report as JSON: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 /// The reasoning lines of a commit.
@@ -429,14 +478,12 @@ pub fn main(args: &[&str]) -> i32 {
     let cwd = dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default().display().to_string());
     // An invalid config routes everything off: nothing is shown.
     let Ok(cfg) = collective::load() else { return 0 };
-    match explain(cfg.as_ref(), &learn::home(), &cwd, &target, full) {
+    let shown = explain(cfg.as_ref(), &learn::home(), &cwd, &target, full)
+        .and_then(|r| r.map(|r| if json { serde_json::to_string(&r).map(|j| j + "\n").map_err(WhyError::from) } else { Ok(render(&r)) }).transpose());
+    match shown {
         Ok(None) => 0,
-        Ok(Some(r)) => {
-            if json {
-                println!("{}", serde_json::to_string(&r).unwrap());
-            } else {
-                print!("{}", render(&r));
-            }
+        Ok(Some(out)) => {
+            print!("{out}");
             0
         }
         Err(e) => {
@@ -521,7 +568,7 @@ mod tests {
 
     impl Fx {
         fn why(&self, cwd: &Path, target: &str, full: bool) -> Result<Option<Report>, String> {
-            explain(Some(&self.cfg), &self.base.join("store"), &cwd.to_string_lossy(), target, full)
+            explain(Some(&self.cfg), &self.base.join("store"), &cwd.to_string_lossy(), target, full).map_err(|e| e.to_string())
         }
         fn note(&self, repo: &Path, commit: &str, collective: &str, episodes: &[&str]) {
             let e = Excerpt {

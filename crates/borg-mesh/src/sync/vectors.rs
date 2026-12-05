@@ -3,13 +3,13 @@
 
 use std::path::Path;
 
-use super::Report;
+use super::{Report, SyncError};
 use crate::lines::SYNCED;
 
 /// A session's `result`, once the vector index holds the lessons it left in `home` (borg's
 /// `vectors::refresh`: fail-open, nothing without the model). Only a session that `changes_lessons`
 /// touches the index. On a blocking thread: embedding blocks, and the index runs its own runtime.
-pub async fn reindexed(home: &Path, result: Result<Report, String>) -> Result<Report, String> {
+pub async fn reindexed(home: &Path, result: Result<Report, SyncError>) -> Result<Report, SyncError> {
     if result.as_ref().is_ok_and(changes_lessons) {
         let lessons = home.join(SYNCED[0]);
         let _ = tokio::task::spawn_blocking(move || borg::vectors::refresh(&lessons)).await;

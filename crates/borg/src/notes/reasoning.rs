@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::notes::{self, Excerpt};
+use crate::notes::{self, Excerpt, NotesError};
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+fn git(dir: &Path, args: &[&str]) -> Result<String, NotesError> {
     git_in(dir, args, None).map(|o| String::from_utf8_lossy(&o).into_owned())
 }
 
@@ -16,7 +16,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 ///
 /// # Errors
 /// When git cannot run or fails (its stderr).
-pub fn git_in(dir: &Path, args: &[&str], input: Option<String>) -> Result<Vec<u8>, String> {
+pub fn git_in(dir: &Path, args: &[&str], input: Option<String>) -> Result<Vec<u8>, NotesError> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -25,7 +25,7 @@ pub fn git_in(dir: &Path, args: &[&str], input: Option<String>) -> Result<Vec<u8
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot run git: {e}"))?;
+        .map_err(NotesError::GitRun)?;
     let writer = match (input, child.stdin.take()) {
         (Some(text), Some(mut stdin)) => Some(std::thread::spawn(move || {
             use std::io::Write;
@@ -33,12 +33,12 @@ pub fn git_in(dir: &Path, args: &[&str], input: Option<String>) -> Result<Vec<u8
         })),
         _ => None,
     };
-    let o = child.wait_with_output().map_err(|e| format!("cannot run git: {e}"))?;
+    let o = child.wait_with_output().map_err(NotesError::GitRun)?;
     if let Some(w) = writer {
         let _ = w.join();
     }
     if !o.status.success() {
-        return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        return Err(NotesError::GitFailed { stderr: String::from_utf8_lossy(&o.stderr).trim().into() });
     }
     Ok(o.stdout)
 }

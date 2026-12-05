@@ -2,6 +2,9 @@
 //! end to end through the binary. The model is a fake `claude` on PATH that saves each prompt and predicts
 //! `Mdrain`, or answers with `answer.json` when a test writes one: no test makes a real model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use common::{answer, borg, context, prompts, setup, state, turn, turn_as};

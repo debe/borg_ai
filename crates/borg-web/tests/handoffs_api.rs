@@ -3,6 +3,9 @@
 //! the machines the presence holds; a machine without the clone, or on a borg without hand-offs, is no
 //! taker.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

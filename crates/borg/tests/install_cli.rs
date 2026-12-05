@@ -1,6 +1,9 @@
 //! `borg install|status|doctor --home` as a process: the environment it inherits must not reach
 //! outside the given HOME (install.rs `home_overrides`).
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

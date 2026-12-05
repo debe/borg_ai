@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use crate::collective::{self, Entry, Share};
 use crate::install::Change;
 
+use super::SetupError;
+
 /// The collectives the engineer chose.
 #[derive(Debug, Default)]
 pub struct Want {
@@ -28,29 +30,29 @@ pub struct Want {
 /// # Errors
 /// An unreadable or invalid existing config, a collective listed with the other `share`, or a result
 /// that would not load.
-pub fn change(path: &Path, want: &Want) -> Result<Option<Change>, String> {
-    let before = crate::install::change::read(path).map_err(|e| format!("{}: cannot read ({e})", path.display()))?;
+pub fn change(path: &Path, want: &Want) -> Result<Option<Change>, SetupError> {
+    let before = crate::install::change::read(path).map_err(|source| SetupError::ConfigRead { path: path.to_path_buf(), source })?;
     let mut doc = existing(path, before.as_deref(), &want.default)?;
-    let obj = doc.as_object_mut().ok_or(format!("{}: not a JSON object", path.display()))?;
+    let obj = doc.as_object_mut().ok_or_else(|| SetupError::ConfigNotObject { path: path.to_path_buf() })?;
     // A new config is always written: without one every repo would join the implicit `default` team
     // collective (collective.rs).
     if !(add(obj, want)? || before.is_none()) {
         return Ok(None);
     }
-    let after = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
-    validate(&after).map_err(|e| format!("the new {} would be invalid: {e}", path.display()))?;
+    let after = serde_json::to_string_pretty(&doc).map_err(SetupError::Render)? + "\n";
+    validate(path, &after)?;
     Ok(Some(Change { path: path.to_path_buf(), before, after: Some(after), through_links: true, backup: true }))
 }
 
 /// The config as it is (it must load: setup never rewrites a broken one), or a new one.
-fn existing(path: &Path, before: Option<&str>, default: &str) -> Result<Value, String> {
+fn existing(path: &Path, before: Option<&str>, default: &str) -> Result<Value, SetupError> {
     let Some(text) = before else { return Ok(json!({ "default": default, "collectives": [] })) };
-    collective::load_from(path).map_err(|e| format!("{e}: fix it first (`borg doctor`); setup never rewrites a broken config"))?;
-    serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))
+    collective::load_from(path).map_err(SetupError::ConfigBroken)?;
+    serde_json::from_str(text).map_err(|source| SetupError::ConfigJson { path: path.to_path_buf(), source })
 }
 
 /// Adds `want` to the config's object; whether anything was missing.
-fn add(obj: &mut Map<String, Value>, want: &Want) -> Result<bool, String> {
+fn add(obj: &mut Map<String, Value>, want: &Want) -> Result<bool, SetupError> {
     let mut changed = false;
     for e in &want.entries {
         changed |= merge(obj, e)?;
@@ -63,15 +65,15 @@ fn add(obj: &mut Map<String, Value>, want: &Want) -> Result<bool, String> {
     Ok(changed)
 }
 
-/// Whether `text` loads as a config every hook accepts.
-fn validate(text: &str) -> Result<(), String> {
-    let cfg: collective::Config = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    cfg.check()
+/// Whether `text`, the config to be written at `path`, loads as a config every hook accepts.
+fn validate(path: &Path, text: &str) -> Result<(), SetupError> {
+    let cfg: collective::Config = serde_json::from_str(text).map_err(|source| SetupError::NewJson { path: path.to_path_buf(), source })?;
+    cfg.check().map_err(|source| SetupError::NewInvalid { path: path.to_path_buf(), source })
 }
 
 /// `e` added to the config's collectives, or its missing paths to the entry of that name ([`agrees`]).
-fn merge(obj: &mut Map<String, Value>, e: &Entry) -> Result<bool, String> {
-    let list = obj.entry("collectives").or_insert(json!([])).as_array_mut().ok_or("collectives is not a list")?;
+fn merge(obj: &mut Map<String, Value>, e: &Entry) -> Result<bool, SetupError> {
+    let list = obj.entry("collectives").or_insert(json!([])).as_array_mut().ok_or(SetupError::CollectivesNotList)?;
     let Some(have) = list.iter_mut().find(|c| c["name"] == e.name.as_str()) else {
         list.push(to_json(e));
         return Ok(true);
@@ -94,16 +96,16 @@ fn to_json(e: &Entry) -> Value {
 /// An error when the listed entry `have` says otherwise than `e`: the other `share` (setup never turns
 /// a local collective into a synced one), or another relay or mode than the one asked for (setup never
 /// rewrites one; the default asked for keeps what is listed).
-fn agrees(have: &Value, e: &Entry) -> Result<(), String> {
+fn agrees(have: &Value, e: &Entry) -> Result<(), SetupError> {
     let share: Share = have.get("share").and_then(|s| serde_json::from_value(s.clone()).ok()).unwrap_or_default();
     if share != e.share {
-        return Err(format!("collective {:?} is already listed with \"share\": {share:?}: choose another name", e.name));
+        return Err(SetupError::OtherShare { name: e.name.clone(), share });
     }
     for (key, asked) in [("relay", &e.relay), ("mode", &e.mode)] {
         let listed = have.get(key).and_then(Value::as_str);
         if let Some(a) = asked.as_deref().filter(|a| listed != Some(*a)) {
             let listed = listed.unwrap_or("the default");
-            return Err(format!("collective {:?} is already listed with {key} {listed}, not {a}: change it in collectives.json first", e.name));
+            return Err(SetupError::OtherSetting { name: e.name.clone(), key, listed: listed.to_string(), asked: a.to_string() });
         }
     }
     Ok(())
@@ -128,10 +130,10 @@ fn home() -> PathBuf {
 ///
 /// # Errors
 /// When `p` is not a directory.
-pub fn dir(p: &str) -> Result<String, String> {
-    let full = std::path::absolute(collective::expand(p)).map_err(|e| format!("{p}: {e}"))?;
+pub fn dir(p: &str) -> Result<String, SetupError> {
+    let full = std::path::absolute(collective::expand(p)).map_err(|source| SetupError::Dir { path: p.to_string(), source })?;
     if !full.is_dir() {
-        return Err(format!("{p}: not a directory"));
+        return Err(SetupError::NotADir { path: p.to_string() });
     }
     Ok(match full.strip_prefix(home()) {
         Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
@@ -199,17 +201,17 @@ mod tests {
         let mut relay = entry("work", &["/w"], Share::Team);
         relay.relay = Some("disabled".into());
         let asked = Want { entries: vec![relay], ..Want::default() };
-        assert!(change(&path, &asked).unwrap_err().contains("relay the default, not disabled"), "never dropped silently");
+        assert!(change(&path, &asked).unwrap_err().to_string().contains("relay the default, not disabled"), "never dropped silently");
         let local = Want { entries: vec![entry("work", &["/x"], Share::Local)], ..Want::default() };
-        assert!(change(&path, &local).unwrap_err().contains("already listed"), "a team collective never turns local, nor back");
+        assert!(change(&path, &local).unwrap_err().to_string().contains("already listed"), "a team collective never turns local, nor back");
         std::fs::write(&path, "{broken").unwrap();
-        assert!(change(&path, &want).unwrap_err().contains("fix it first"));
+        assert!(change(&path, &want).unwrap_err().to_string().contains("fix it first"));
     }
 
     #[test]
     fn an_invalid_result_is_refused() {
         let path = tmp("invalid");
         let want = Want { entries: vec![entry("t", &["/t"], Share::Team)], personal: Some("t".into()), default: "off".into(), ..Want::default() };
-        assert!(change(&path, &want).unwrap_err().contains("would be invalid"));
+        assert!(change(&path, &want).unwrap_err().to_string().contains("would be invalid"));
     }
 }

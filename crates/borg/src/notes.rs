@@ -63,8 +63,9 @@ const MAX_COMMITS: usize = 20;
 
 const REDACTED: &str = "[REDACTED]";
 
-/// (pattern, replacement): applied in order.
-static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+/// (pattern, replacement): applied in order. A redactor: `None` when any pattern fails to build, and
+/// then `redacted` blanks the whole text and `has_secret` says yes, so a secret is never passed through.
+static SECRETS: LazyLock<Option<Vec<(Regex, &'static str)>>> = LazyLock::new(|| {
     [
         // PEM private keys, also when cut off before their END line.
         (r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)", "[REDACTED PRIVATE KEY]"),
@@ -98,7 +99,7 @@ static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"(?m)^(\s*(?:export\s+)?[A-Z][A-Z0-9_]*\s*=\s*)\S.*$", "$1[REDACTED]"),
     ]
     .into_iter()
-    .map(|(p, r)| (Regex::new(p).expect("secret pattern"), r))
+    .map(|(p, r)| Regex::new(p).ok().map(|re| (re, r)))
     .collect()
 });
 
@@ -109,14 +110,20 @@ const NAMED: usize = 2;
 /// Whether `text` holds a secret `SECRETS` knows by its shape (a private key, a provider token, a
 /// credential in a URL or an auth header); with `named` also one assigned to a secret-named key. The
 /// unlabelled-token guess (`looks_random`) is left out: in a file it mostly hits lock files and
-/// fixtures, which then would be missing from a hand-off's snapshot (handoff/git.rs).
+/// fixtures, which then would be missing from a hand-off's snapshot (handoff/git.rs). Patterns that
+/// did not build know every text for a secret: nothing passes unchecked.
 pub(crate) fn has_secret(text: &str, named: bool) -> bool {
-    let n = if named { SECRETS.len() } else { SECRETS.len() - NAMED };
-    SECRETS[..n].iter().any(|(re, _)| re.is_match(text))
+    has_secret_by(SECRETS.as_deref(), text, named)
 }
 
-/// Candidates for an unlabelled random token (checked by `looks_random`).
-static TOKENISH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_=-]{32,}").unwrap());
+fn has_secret_by(secrets: Option<&[(Regex, &'static str)]>, text: &str, named: bool) -> bool {
+    let Some(secrets) = secrets else { return true };
+    let n = if named { secrets.len() } else { secrets.len().saturating_sub(NAMED) };
+    secrets.iter().take(n).any(|(re, _)| re.is_match(text))
+}
+
+/// Candidates for an unlabelled random token (checked by `looks_random`). A redactor, as `SECRETS`.
+static TOKENISH: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_=-]{32,}").ok());
 
 /// A long run of mixed case and digits that is not a path or an identifier: some `/`-free part of
 /// at least 24 characters with upper, lower and at least two digits; or, since base64 secrets
@@ -138,18 +145,26 @@ pub fn redact(text: &str) -> String {
 }
 
 /// `redact`, borrowing `text` when nothing in it is a secret: a pattern that matches nothing copies
-/// nothing, so a clean text (most of them) is never copied.
+/// nothing, so a clean text (most of them) is never copied. Patterns that did not build redact a
+/// non-empty text whole.
 pub fn redacted(text: &str) -> Cow<'_, str> {
+    redacted_by(SECRETS.as_deref(), TOKENISH.as_ref(), text)
+}
+
+fn redacted_by<'a>(secrets: Option<&[(Regex, &'static str)]>, tokenish: Option<&Regex>, text: &'a str) -> Cow<'a, str> {
+    let (Some(secrets), Some(tokenish)) = (secrets, tokenish) else {
+        return if text.is_empty() { Cow::Borrowed(text) } else { Cow::Borrowed(REDACTED) };
+    };
     let mut out = Cow::Borrowed(text);
-    for (re, with) in SECRETS.iter() {
+    for (re, with) in secrets {
         if let Cow::Owned(s) = re.replace_all(&out, *with) {
             out = Cow::Owned(s);
         }
     }
-    if !TOKENISH.find_iter(&out).any(|m| looks_random(m.as_str())) {
+    if !tokenish.find_iter(&out).any(|m| looks_random(m.as_str())) {
         return out;
     }
-    Cow::Owned(TOKENISH.replace_all(&out, |c: &Captures| if looks_random(&c[0]) { REDACTED.to_string() } else { c[0].to_string() }).into_owned())
+    Cow::Owned(tokenish.replace_all(&out, |c: &Captures| if looks_random(&c[0]) { REDACTED.to_string() } else { c[0].to_string() }).into_owned())
 }
 
 /// The per-session scratch directory (as the hook uses it).
@@ -389,7 +404,10 @@ pub(crate) fn has_note(repo: &Path, commit: &str) -> bool {
 }
 
 /// Writes `e` as the borg note of its commit (replacing an older borg note). Never pushes.
-pub fn write_note(repo: &Path, e: &Excerpt) -> Result<(), String> {
+///
+/// # Errors
+/// git cannot run, or refuses the note (its stderr).
+pub fn write_note(repo: &Path, e: &Excerpt) -> Result<(), NotesError> {
     use std::io::Write;
     let mut child = Command::new("git")
         .arg("-C")
@@ -399,11 +417,11 @@ pub fn write_note(repo: &Path, e: &Excerpt) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("git notes: {err}"))?;
-    child.stdin.take().ok_or("git notes: no stdin")?.write_all(e.note().as_bytes()).map_err(|err| format!("git notes: {err}"))?;
-    let out = child.wait_with_output().map_err(|err| format!("git notes: {err}"))?;
+        .map_err(NotesError::Notes)?;
+    child.stdin.take().ok_or(NotesError::NoStdin)?.write_all(e.note().as_bytes()).map_err(NotesError::Notes)?;
+    let out = child.wait_with_output().map_err(NotesError::Notes)?;
     if !out.status.success() {
-        return Err(format!("git notes add {}: {}", e.commit, String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(NotesError::NotesAdd { commit: e.commit.as_str().into(), stderr: String::from_utf8_lossy(&out.stderr).trim().into() });
     }
     Ok(())
 }
@@ -422,7 +440,7 @@ pub struct Attached {
 ///
 /// # Errors
 /// A note git would not write, or a store that cannot be appended to.
-pub fn attach(l: &Landed, force: bool) -> Result<Attached, String> {
+pub fn attach(l: &Landed, force: bool) -> Result<Attached, NotesError> {
     let collective::Route::Collective { name: within, .. } = l.route else { return Ok(Attached::default()) };
     let may_sync = collective::may_sync(l.route);
     let name = l.repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -436,7 +454,7 @@ pub fn attach(l: &Landed, force: bool) -> Result<Attached, String> {
             (e.fixed_by, e.fixes) = (old.fixed_by, old.fixes);
         }
         write_note(l.repo, &e)?;
-        if may_sync && append_reasoning(l.store, &e).map_err(|err| format!("{}: {err}", l.store.display()))? {
+        if may_sync && append_reasoning(l.store, &e).map_err(at_store(l.store))? {
             done.replicated += 1;
         }
         done.notes.push(c.clone());
@@ -544,7 +562,7 @@ pub fn main(args: &[&str], after: Option<After>) -> i32 {
         };
     }
     // A panic in what runs after attach must not keep `--then-learn` from starting learning.
-    let ran = std::panic::catch_unwind(|| run(args, after)).unwrap_or_else(|_| Err("internal error; the notes written so far are kept".into()));
+    let ran = std::panic::catch_unwind(|| run(args, after)).unwrap_or(Err(NotesError::Internal));
     let code = match ran {
         Ok(msg) => {
             println!("{msg}");
@@ -572,34 +590,34 @@ struct Place {
 }
 
 /// The place of `--dir` (else the cwd), with `--store` in place of the collective's home.
-fn place(dir: Option<&str>, store: Option<&str>) -> Result<Place, String> {
+fn place(dir: Option<&str>, store: Option<&str>) -> Result<Place, NotesError> {
     let cwd = dir.map(str::to_string).unwrap_or_else(|| std::env::current_dir().unwrap_or_default().display().to_string());
     // The gate is the config as it is now: the share decides replication whatever the caller says.
-    let cfg = collective::load().map_err(|e| format!("invalid config, nothing is attached: {e}"))?;
+    let cfg = collective::load().map_err(|e| NotesError::Config(Box::new(e)))?;
     let route = collective::route(cfg.as_ref(), &cwd, &learn::home());
     let collective::Route::Collective { home, .. } = &route else {
-        return Err(format!("{cwd} belongs to no collective (off): nothing is attached"));
+        return Err(NotesError::Off { cwd });
     };
     let store = store.map_or_else(|| home.clone(), PathBuf::from);
     let dir = std::env::var_os("BORG_STATE").map_or_else(|| store.join("state"), PathBuf::from);
-    let repo = git(Path::new(&cwd), &["rev-parse", "--show-toplevel"]).ok_or(format!("{cwd} is not in a git repo"))?;
+    let Some(repo) = git(Path::new(&cwd), &["rev-parse", "--show-toplevel"]) else { return Err(NotesError::NotGit { cwd }) };
     Ok(Place { route, store, dir, repo })
 }
 
 /// The session named (`--session`), else the latest one that started in the repo, and its start.
-fn session_of(named: Option<&str>, p: &Place) -> Result<(String, Option<Start>), String> {
+fn session_of(named: Option<&str>, p: &Place) -> Result<(String, Option<Start>), NotesError> {
     match named {
         Some(s) => Ok((s.to_string(), std::fs::read_to_string(state(&p.dir, s, "head")).ok().and_then(|t| serde_json::from_str::<Start>(&t).ok()))),
-        None => latest_session(&p.dir, &p.repo).map(|(s, st)| (s, Some(st))).ok_or_else(|| "no drone session started in this repo; pass --session ID".into()),
+        None => latest_session(&p.dir, &p.repo).map(|(s, st)| (s, Some(st))).ok_or(NotesError::NoSession),
     }
 }
 
 /// The commit named, else the session's landed commits.
-fn commits_of(named: Option<&str>, start: Option<&Start>, p: &Place, session: &str) -> Result<Vec<String>, String> {
+fn commits_of(named: Option<&str>, start: Option<&Start>, p: &Place, session: &str) -> Result<Vec<String>, NotesError> {
     match (named, start) {
-        (Some(c), _) => Ok(vec![git(Path::new(&p.repo), &["rev-parse", "--verify", &format!("{c}^{{commit}}")]).ok_or(format!("{c} is not a commit"))?]),
+        (Some(c), _) => Ok(vec![git(Path::new(&p.repo), &["rev-parse", "--verify", &format!("{c}^{{commit}}")]).ok_or_else(|| not_commit(c))?]),
         (None, Some(st)) if st.repo == p.repo => Ok(landed(Path::new(&p.repo), st, &windows(&p.dir, session, st))),
-        _ => Err("the session did not start in this repo; name a commit".into()),
+        _ => Err(NotesError::NotStarted),
     }
 }
 
@@ -613,10 +631,10 @@ fn message(done: &Attached, route: &collective::Route, then: &str) -> String {
     format!("{} note(s) in {NOTES_REF} (not pushed); {queued}{then}", done.notes.len())
 }
 
-fn run(args: &[&str], after: Option<After>) -> Result<String, String> {
+fn run(args: &[&str], after: Option<After>) -> Result<String, NotesError> {
     let flag = |f: &str| args.iter().position(|a| *a == f).and_then(|i| args.get(i + 1)).copied();
     if args.first() != Some(&"attach") {
-        return Err(USAGE.into());
+        return Err(NotesError::Usage(USAGE));
     }
     let commit = args.get(1).filter(|a| !a.starts_with("--")).copied();
     let p = place(flag("--dir"), flag("--store"))?;
@@ -630,9 +648,114 @@ fn run(args: &[&str], after: Option<After>) -> Result<String, String> {
     Ok(message(&done, &p.route, &then))
 }
 
+/// Why a notes run (attach, fetch's write side, the decision → fix links) failed. One enum for notes.rs
+/// and its submodules (restore.rs, reasoning.rs, regress*.rs): they share git and the store.
+#[derive(Debug, thiserror::Error)]
+pub enum NotesError {
+    /// The arguments do not parse: the usage to print.
+    #[error("{0}")]
+    Usage(&'static str),
+    /// A panic in what ran after attach (`main` catches it).
+    #[error("internal error; the notes written so far are kept")]
+    Internal,
+    /// The collectives config cannot be read: nothing is attached.
+    #[error("invalid config, nothing is attached: {0}")]
+    Config(#[source] Box<collective::ConfigError>),
+    #[error("{cwd} belongs to no collective (off): nothing is attached")]
+    Off { cwd: String },
+    #[error("{cwd} is not in a git repo")]
+    NotGit { cwd: String },
+    #[error("no drone session started in this repo; pass --session ID")]
+    NoSession,
+    /// `borg notes attach` without a commit, for a session that started elsewhere.
+    #[error("the session did not start in this repo; name a commit")]
+    NotStarted,
+    /// `borg regress` for a session that started elsewhere.
+    #[error("the session did not start in this repo")]
+    StartedElsewhere,
+    #[error("{commit} is not a commit")]
+    NotCommit { commit: Box<str> },
+    #[error("{range} is not a commit range here")]
+    NotRange { range: Box<str> },
+    /// `git notes` cannot run, or its stdin cannot be written.
+    #[error("git notes: {0}")]
+    Notes(#[source] std::io::Error),
+    #[error("git notes: no stdin")]
+    NoStdin,
+    /// git refused the note.
+    #[error("git notes add {commit}: {stderr}")]
+    NotesAdd { commit: Box<str>, stderr: Box<str> },
+    /// git cannot run (reasoning.rs `git_in`).
+    #[error("cannot run git: {0}")]
+    GitRun(#[source] std::io::Error),
+    /// git ran and failed: its stderr.
+    #[error("{stderr}")]
+    GitFailed { stderr: Box<str> },
+    /// The store cannot be appended to (a fence refusal included: `std::io::ErrorKind::ResourceBusy`).
+    #[error("{}: {source}", store.display())]
+    Store {
+        store: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+const _: () = assert!(std::mem::size_of::<NotesError>() <= 40);
+
+/// `NotesError::Store` for a failed write to `store`.
+pub(crate) fn at_store(store: &Path) -> impl FnOnce(std::io::Error) -> NotesError + '_ {
+    move |source| NotesError::Store { store: store.to_path_buf(), source }
+}
+
+/// `NotesError::NotCommit` for `commit`.
+pub(crate) fn not_commit(commit: &str) -> NotesError {
+    NotesError::NotCommit { commit: commit.into() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        assert!(SECRETS.as_ref().is_some_and(|s| s.len() > NAMED));
+        assert!(TOKENISH.is_some());
+    }
+
+    #[test]
+    fn redactors_that_did_not_build_redact_everything() {
+        let secrets = SECRETS.as_deref();
+        assert_eq!(redacted_by(None, TOKENISH.as_ref(), "a harmless text"), REDACTED);
+        assert_eq!(redacted_by(secrets, None, "a harmless text"), REDACTED);
+        assert_eq!(redacted_by(None, None, ""), "");
+        assert_eq!(redacted_by(secrets, TOKENISH.as_ref(), "a harmless text"), "a harmless text");
+        assert!(has_secret_by(None, "a harmless text", false));
+        assert!(!has_secret_by(secrets, "a harmless text", true));
+    }
+
+    #[test]
+    fn errors_keep_their_text() {
+        assert_eq!(not_commit("abc").to_string(), "abc is not a commit");
+        assert_eq!(NotesError::Off { cwd: "/x".into() }.to_string(), "/x belongs to no collective (off): nothing is attached");
+        let bad = collective::ConfigError::Io { path: PathBuf::from("/c.json"), source: std::io::Error::other("bad") };
+        assert_eq!(NotesError::Config(Box::new(bad)).to_string(), "invalid config, nothing is attached: /c.json: bad");
+        let busy = at_store(Path::new("/s"))(std::io::Error::other("full"));
+        assert_eq!(busy.to_string(), "/s: full");
+        assert_eq!(NotesError::NoSession.to_string(), "no drone session started in this repo; pass --session ID");
+    }
+
+    #[test]
+    fn a_note_git_refuses_is_an_error_with_its_stderr() {
+        let dir = std::env::temp_dir().join(format!("borg-notes-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = Excerpt { commit: "0123456789abcdef0123456789abcdef01234567".into(), ..Excerpt::default() };
+        let err = write_note(&dir, &e).unwrap_err();
+        assert!(matches!(err, NotesError::NotesAdd { .. }), "{err:?}");
+        assert!(err.to_string().starts_with("git notes add 0123456789abcdef0123456789abcdef01234567: "), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_secret_is_known_by_its_shape_and_by_its_name_only_when_asked() {
@@ -649,10 +772,10 @@ mod tests {
     /// `redact` as it was: a copy of the text per pattern.
     fn old_redact(text: &str) -> String {
         let mut out = text.to_string();
-        for (re, with) in SECRETS.iter() {
+        for (re, with) in SECRETS.as_deref().unwrap() {
             out = re.replace_all(&out, *with).into_owned();
         }
-        TOKENISH.replace_all(&out, |c: &Captures| if looks_random(&c[0]) { REDACTED.to_string() } else { c[0].to_string() }).into_owned()
+        TOKENISH.as_ref().unwrap().replace_all(&out, |c: &Captures| if looks_random(&c[0]) { REDACTED.to_string() } else { c[0].to_string() }).into_owned()
     }
 
     /// Oracle: `redacted` returns what the old `redact` did on every text of a real store's logs and at

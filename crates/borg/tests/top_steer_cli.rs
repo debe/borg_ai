@@ -2,6 +2,9 @@
 //! `borg top` lists the drones, a tell and a steer are shown once, a pause refuses tools until it is
 //! resumed and only under an admitted role, and an off repo is left without a single file.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

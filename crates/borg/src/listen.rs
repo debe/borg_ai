@@ -280,7 +280,7 @@ fn save(home: &Path, r: &Record) -> std::io::Result<()> {
     std::fs::create_dir_all(dir(home))?;
     let target = file(home, &r.session, "json");
     let tmp = dir(home).join(format!(".{}.{}.tmp", safe(&r.session), std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(r).map_err(std::io::Error::other)?)?;
+    std::fs::write(&tmp, serde_json::to_vec(r).map_err(std::io::Error::from)?)?;
     std::fs::rename(&tmp, &target).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -1484,7 +1484,7 @@ fn binder() -> Option<String> {
 ///
 /// # Errors
 /// Several and none has a hook record here.
-fn caller(drones: &[top::Drone], by_pid: bool) -> Result<Option<(String, &'static str)>, String> {
+fn caller(drones: &[top::Drone], by_pid: bool) -> Result<Option<(String, &'static str)>, msg::MsgError> {
     let pids = if by_pid { harness::env_pids() } else { Vec::new() };
     msg::pick(harness::env_sessions(), &pids, drones)
 }

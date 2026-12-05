@@ -6,6 +6,9 @@
 //! before) gives what arrived after it, though its writer wrote it earlier, and the machines of the whole
 //! window. An unknown collective is a 404.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

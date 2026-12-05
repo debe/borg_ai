@@ -1111,74 +1111,166 @@ fn expire(t: i64, window: &mut usize, open: &mut Vec<(i64, &str)>) {
 }
 
 /// Why a message was not sent.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SendError {
+    #[error("a message needs its text")]
     Empty,
-    /// The recipient names no one (the reason).
-    Address(String),
+    /// The recipient names no one, or more than one (`Unaddressed`).
+    #[error(transparent)]
+    Address(Box<Unaddressed>),
     /// The recipient names no drone, session or sender here (top.rs `Miss::Nobody`), or a node nothing
     /// here names: a tell or ask tries the word as an engineer (`person`).
-    Nobody(String),
+    #[error(transparent)]
+    Nobody(Box<Nobody>),
     /// A field `well_formed` refuses: every reader would drop the line.
+    #[error("a sender or recipient holds characters a message cannot carry, or --re names no message id")]
     Malformed,
     /// The sender's window to this recipient is full (`window_for`): `outstanding` of its messages there
     /// are unread, as many as `window` allows (under `pace` `Floor`), and the floor admits the next one
     /// in `wait` ms (`FLOOR_MS`). Also a message stamped before one already admitted that it would push
     /// out (a clock that stepped back, a send that took the lock later). `to` as a command names it
     /// (`Address::name`).
-    Window {
-        to: String,
-        outstanding: usize,
-        window: usize,
-        pace: Pace,
-        wait: Option<i64>,
-    },
+    #[error("{}", window_line(.to, *.outstanding, *.window, *.pace, *.wait))]
+    Window { to: String, outstanding: usize, window: usize, pace: Pace, wait: Option<i64> },
     /// The sender's `unread` messages to this recipient fill what the log keeps of its node's messages
     /// (`MEMBER_BYTES`): this one would push the oldest out before it is shown. `to` as a command names it.
-    Share {
-        to: String,
-        unread: usize,
-    },
+    #[error(
+        "{unread} unread by {to} fill this machine's share of the log: this one would push the oldest out before it is shown; send again once it is shown one or answers"
+    )]
+    Share { to: String, unread: usize },
     /// A steer for another node from a node the held membership does not let steer (`steer_right`).
+    #[error("{why}: a {kind} for another node counts there only from an admin or steer member")]
     Steer {
         kind: Kind,
+        #[source]
         why: NoSteer,
     },
     /// The recipient's node reads message lines only up to format `v` (`presence::reads`, from its last
     /// session with this node), older than this message's: it would never be shown there, and as no one
     /// there acknowledges it, it would hold the sender's window (`window_for`) for `TTL_MS`. `to` as a
     /// command names it.
-    Reads {
-        to: String,
-        v: u8,
-    },
-    Io(std::io::Error),
+    #[error("{}", reads_line(.to, *.v))]
+    Reads { to: String, v: u8 },
+    #[error("cannot write the messages: {0}")]
+    Io(#[from] std::io::Error),
+    /// The calling session cannot be told (`caller`).
+    #[error("{0}")]
+    Caller(#[source] MsgError),
+}
+
+impl From<Unaddressed> for SendError {
+    fn from(u: Unaddressed) -> Self {
+        SendError::Address(Box::new(u))
+    }
+}
+
+impl From<Nobody> for SendError {
+    fn from(n: Nobody) -> Self {
+        SendError::Nobody(Box::new(n))
+    }
+}
+
+/// A full window's line (`SendError::Window`).
+fn window_line(to: &str, outstanding: usize, window: usize, pace: Pace, wait: Option<i64>) -> String {
+    match (pace, wait) {
+        (Pace::Rate, Some(w)) => format!(
+            "{to}'s node has acknowledged no message from this machine yet, as a node on 0.5.0 never does: one message to it per {}; send again in {}",
+            ago(FLOOR_MS),
+            ago(w)
+        ),
+        _ => {
+            let shown = if is_engineer(to) { "the engineer reads one (`borg inbox`)" } else { "it is shown one" };
+            let or = wait.filter(|w| *w > 0).map_or_else(String::new, |w| format!(", or in {}", ago(w)));
+            format!("{outstanding} unread by {to}: it may have {window} unread at once; send again once {shown} or answers{or}")
+        }
+    }
+}
+
+/// The line of a recipient's node that reads message lines only up to format `v` (`SendError::Reads`).
+fn reads_line(to: &str, v: u8) -> String {
+    match v {
+        0 => format!("{to} is on a node whose borg (0.3) syncs no messages: upgrade that node to reach it"),
+        _ => format!("{to} is on a node whose borg (0.4 or 0.5) reads at most {V1_TEXT} characters: send it a shorter text, or upgrade that node"),
+    }
+}
+
+/// A recipient that names no one a message can go to, or more than one. The Display is the line
+/// `borg tell` prints.
+#[derive(Debug, thiserror::Error)]
+pub enum Unaddressed {
+    /// `to` parses as no address.
+    #[error("{to:?} names no session: give a session, a drone, local, collective (or all) or engineer")]
+    Unparsed { to: String },
+    /// A `kind` that may not go to `to` (`Kind::may_address`).
+    #[error("a {kind} goes to a session, a drone, local or collective, not {to}")]
+    NotFor { kind: Kind, to: String },
+    /// `local@node` for another node than this one.
+    #[error("{target:?}: local reaches this machine's sessions only; give collective, or <session>@{node}")]
+    LocalElsewhere { target: String, node: String },
+    /// The word names more than one drone, or a number past them (top.rs `resolve`).
+    #[error(transparent)]
+    Drone(top::Miss),
+    /// A sender that sent from `nodes` nodes.
+    #[error("{target:?} sent from {nodes} nodes: give <session>@<node>, or --re the message you answer")]
+    SentFrom { target: String, nodes: usize },
+    /// `who` names more than one engineer: their names.
+    #[error("{who:?} names {} engineers: {}; give more of the name, or the email", .named.len(), .named.join(", "))]
+    Engineers { who: String, named: Vec<String> },
+    /// Engineer `name` has no session in the states `phrase` names (`but` this one); `resumed`: the
+    /// others `--state any` reaches; `inbox`: how to leave it in their inbox.
+    #[error("{name} has no {phrase} session{but}{resumed}{inbox}")]
+    NoSession { name: String, phrase: String, but: &'static str, resumed: String, inbox: String },
+    /// No session of engineer `name` in the states `phrase` names matches `--on` `on`; `looked`: the
+    /// ones it looked at, one per line; `resumed` as in `NoSession`.
+    #[error("no {phrase} session of {name} matches --on {on:?}; theirs:{looked}{resumed}")]
+    NoneOn { name: String, phrase: String, on: String, looked: String, resumed: String },
+}
+
+/// A recipient that names no one here: a tell or ask tries the word as an engineer (`person`). The
+/// Display is the line `borg tell` prints.
+#[derive(Debug, thiserror::Error)]
+pub enum Nobody {
+    /// No drone, session or sender (top.rs `Miss::Nobody`).
+    #[error(transparent)]
+    Drone(top::Miss),
+    /// `<session>@node` for a node nothing here names.
+    #[error("{target:?}: no drone or message here names node {node}")]
+    Node { target: String, node: String },
+    /// No engineer `who`; `live`: the engineers with live sessions (or none).
+    #[error("no drone, session or engineer {who:?}; engineers with live sessions: {live} (an `engineers` alias names one, docs/configuration.md)")]
+    Engineer { who: String, live: String },
 }
 
 /// Why this node's steer would not count on another node: borg-mesh steer.rs `check` on its own key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum NoSteer {
     /// No `<store>/mesh/membership.json`: no team, so no other node to steer.
+    #[error("this node holds no membership to steer it with")]
     NoMembership,
     /// A member whose role may not steer (`member`, `observe`).
+    #[error("this node's role {0} may not steer")]
     Role(String),
+    #[error("this node is revoked")]
     Revoked,
     /// The membership does not list this node's key.
+    #[error("the membership does not list this node")]
     Unknown,
-    /// The membership could not be read (the reason).
-    Unreadable(String),
+    /// The membership at `path` could not be read or parsed.
+    #[error("cannot read the membership: {}: {source}", path.display())]
+    Unreadable {
+        path: Box<Path>,
+        #[source]
+        source: Unreadable,
+    },
 }
 
-impl fmt::Display for NoSteer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            NoSteer::NoMembership => f.write_str("this node holds no membership to steer it with"),
-            NoSteer::Role(r) => write!(f, "this node's role {r} may not steer"),
-            NoSteer::Revoked => f.write_str("this node is revoked"),
-            NoSteer::Unknown => f.write_str("the membership does not list this node"),
-            NoSteer::Unreadable(e) => write!(f, "cannot read the membership: {e}"),
-        }
-    }
+/// Why the membership could not be read (`NoSteer::Unreadable`).
+#[derive(Debug, thiserror::Error)]
+pub enum Unreadable {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 /// The fields of borg-mesh membership.rs `Membership` a steer's sender needs.
@@ -1214,52 +1306,16 @@ pub fn steer_right(home: &Path, me: &str) -> Result<steer::Role, NoSteer> {
     let text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NoSteer::NoMembership),
-        Err(e) => return Err(NoSteer::Unreadable(format!("{}: {e}", p.display()))),
+        Err(e) => return Err(NoSteer::Unreadable { path: p.into_boxed_path(), source: e.into() }),
     };
-    let held: Held = serde_json::from_str(&text).map_err(|e| NoSteer::Unreadable(format!("{}: {e}", p.display())))?;
+    let held: Held = match serde_json::from_str(&text) {
+        Ok(h) => h,
+        Err(e) => return Err(NoSteer::Unreadable { path: p.into_boxed_path(), source: e.into() }),
+    };
     match held.members.iter().find(|k| k.key == me) {
         Some(k) => steer::Role::of_member(&k.role).ok_or_else(|| NoSteer::Role(k.role.clone())),
         None if held.revoked.iter().any(|k| k.key == me) => Err(NoSteer::Revoked),
         None => Err(NoSteer::Unknown),
-    }
-}
-
-impl fmt::Display for SendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SendError::Empty => write!(f, "a message needs its text"),
-            SendError::Address(why) | SendError::Nobody(why) => write!(f, "{why}"),
-            SendError::Malformed => write!(f, "a sender or recipient holds characters a message cannot carry, or --re names no message id"),
-            SendError::Window { to, pace: Pace::Rate, wait: Some(w), .. } => write!(
-                f,
-                "{to}'s node has acknowledged no message from this machine yet, as a node on 0.5.0 never does: one message to it per {}; send again in {}",
-                ago(FLOOR_MS),
-                ago(*w)
-            ),
-            SendError::Window { to, outstanding, window, wait, .. } => {
-                let shown = if is_engineer(to) { "the engineer reads one (`borg inbox`)" } else { "it is shown one" };
-                let or = wait.filter(|w| *w > 0).map_or_else(String::new, |w| format!(", or in {}", ago(w)));
-                write!(f, "{outstanding} unread by {to}: it may have {window} unread at once; send again once {shown} or answers{or}")
-            }
-            SendError::Share { to, unread } => write!(
-                f,
-                "{unread} unread by {to} fill this machine's share of the log: this one would push the oldest out before it is shown; send again once it is shown one or answers"
-            ),
-            SendError::Steer { kind, why } => write!(f, "{why}: a {kind} for another node counts there only from an admin or steer member"),
-            SendError::Reads { to, v: 0 } => write!(f, "{to} is on a node whose borg (0.3) syncs no messages: upgrade that node to reach it"),
-            SendError::Reads { to, .. } => {
-                write!(f, "{to} is on a node whose borg (0.4 or 0.5) reads at most {V1_TEXT} characters: send it a shorter text, or upgrade that node")
-            }
-            SendError::Io(e) => write!(f, "cannot write the messages: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for SendError {}
-
-impl From<std::io::Error> for SendError {
-    fn from(e: std::io::Error) -> Self {
-        SendError::Io(e)
     }
 }
 
@@ -1310,10 +1366,8 @@ pub fn send(home: &Path, m: Message, now: i64) -> Result<Message, SendError> {
         return Err(SendError::Empty);
     }
     let to = match Address::parse(&m.to) {
-        None => return Err(SendError::Address(format!("{:?} names no session: give a session, a drone, local, collective (or all) or engineer", m.to))),
-        Some(a) if !m.kind.may_address(&a) => {
-            return Err(SendError::Address(format!("a {} goes to a session, a drone, local or collective, not {}", m.kind, a.name())));
-        }
+        None => return Err(Unaddressed::Unparsed { to: m.to.clone() }.into()),
+        Some(a) if !m.kind.may_address(&a) => return Err(Unaddressed::NotFor { kind: m.kind, to: a.name() }.into()),
         Some(a) => a,
     };
     if !m.well_formed() {
@@ -1411,7 +1465,7 @@ fn write_decided(p: &Path, m: &Message, to: &Address, now: i64, (first, decided)
     crate::live::locked(p, || {
         let text = text_of(p)?;
         let paced = if text == first { decided } else { paced(&text, m, to) }?;
-        let line = serde_json::to_string(m).map_err(std::io::Error::other)?;
+        let line = serde_json::to_string(m).map_err(std::io::Error::from)?;
         let (kept, cut) = bound(text.lines().chain([line.as_str()]), now);
         if let Some((outstanding, ids)) = paced.filter(|_| cut > 0) {
             let kept: HashSet<&str> = kept.iter().copied().collect();
@@ -1501,7 +1555,7 @@ pub fn ack(home: &Path, by: &str, ids: &[&str], now: i64) -> std::io::Result<()>
         let mut cut = 0;
         for s in &seen {
             let text = text_of(&p)?;
-            cut += append_bounded(&p, &text, &serde_json::to_string(s).map_err(std::io::Error::other)?, now)?;
+            cut += append_bounded(&p, &text, &serde_json::to_string(s).map_err(std::io::Error::from)?, now)?;
         }
         Ok(cut)
     })?;
@@ -1519,7 +1573,7 @@ pub(crate) fn announce(home: &Path, line: &HandoffLine, now: i64) -> std::io::Re
     if !line.well_formed() {
         return Err(std::io::Error::other("not a well-formed hand-off line"));
     }
-    let text = serde_json::to_string(line).map_err(std::io::Error::other)?;
+    let text = serde_json::to_string(line).map_err(std::io::Error::from)?;
     std::fs::create_dir_all(home)?;
     let p = path(home);
     let cut = crate::live::locked(&p, || append_bounded(&p, &text_of(&p)?, &text, now))?;
@@ -2153,22 +2207,22 @@ struct Args<'a> {
 }
 
 /// Flags anywhere, words in order; after `--` every word is a word.
-fn parse<'a>(args: &[&'a str]) -> Result<Args<'a>, String> {
+fn parse<'a>(args: &[&'a str]) -> Result<Args<'a>, MsgError> {
     let mut a = Args::default();
     let mut it = args.iter().copied();
     while let Some(w) = it.next() {
         match w {
             "--re" | "--from" | "--dir" | "--show" | "--on" => {
-                let v = it.next().ok_or_else(|| format!("{w} needs a value"))?;
-                *match w {
-                    "--re" => &mut a.re,
-                    "--from" => &mut a.from,
-                    "--show" => &mut a.show,
-                    "--on" => &mut a.on,
-                    _ => &mut a.dir,
-                } = Some(v);
+                let (flag, slot) = match w {
+                    "--re" => ("--re", &mut a.re),
+                    "--from" => ("--from", &mut a.from),
+                    "--show" => ("--show", &mut a.show),
+                    "--on" => ("--on", &mut a.on),
+                    _ => ("--dir", &mut a.dir),
+                };
+                *slot = Some(it.next().ok_or(MsgError::NeedsValue(flag))?);
             }
-            "--state" => a.state = Some(states(it.next().ok_or("--state needs a value")?)?),
+            "--state" => a.state = Some(states(it.next().ok_or(MsgError::NeedsValue("--state"))?)?),
             "--all" => a.all = true,
             "--json" => a.json = true,
             "--" => a.words.extend(it.by_ref()),
@@ -2206,12 +2260,19 @@ pub fn is_node_key(s: &str) -> bool {
 ///
 /// # Errors
 /// More than one candidate and no presence here to tell them apart.
-pub(crate) fn caller(drones: &[top::Drone]) -> Result<Option<(String, &'static str)>, String> {
+pub(crate) fn caller(drones: &[top::Drone]) -> Result<Option<(String, &'static str)>, MsgError> {
     pick(harness::env_sessions(), &harness::env_pids(), drones)
 }
 
 /// `caller` given the session variables `c` and the harness pids `pids`.
-pub(crate) fn pick(mut c: Vec<(String, &'static str)>, pids: &[(u32, &'static str)], drones: &[top::Drone]) -> Result<Option<(String, &'static str)>, String> {
+///
+/// # Errors
+/// `MsgError::Callers` with the candidates: more than one and none has a hook record here.
+pub(crate) fn pick(
+    mut c: Vec<(String, &'static str)>,
+    pids: &[(u32, &'static str)],
+    drones: &[top::Drone],
+) -> Result<Option<(String, &'static str)>, MsgError> {
     for &(pid, h) in pids {
         let own = drones.iter().filter(|d| d.node.is_empty() && d.p.harness == h && d.p.pid == Some(pid)).max_by_key(|d| d.p.ms);
         if let Some(d) = own {
@@ -2225,10 +2286,7 @@ pub(crate) fn pick(mut c: Vec<(String, &'static str)>, pids: &[(u32, &'static st
     let best = c.iter().filter_map(|(s, _)| touched(s)).max();
     match best {
         Some(ms) => Ok(c.into_iter().find(|(s, _)| touched(s) == Some(ms))),
-        None => Err(format!(
-            "this shell names {} sessions and none has a hook record here: pass --from <session>",
-            c.iter().map(|(s, h)| format!("{h} {s}")).collect::<Vec<_>>().join(", ")
-        )),
+        None => Err(MsgError::Callers(c)),
     }
 }
 
@@ -2240,7 +2298,7 @@ pub fn sender(home: &Path, drones: &[top::Drone], from: Option<&str>, cwd: &str)
     let node = node(home);
     let session = match from {
         Some(s) => Some((s.to_string(), None)),
-        None => caller(drones).map_err(SendError::Address)?.map(|(s, h)| (s, Some(h))),
+        None => caller(drones).map_err(SendError::Caller)?.map(|(s, h)| (s, Some(h))),
     };
     if let Some((by, h)) = session {
         let d = drones.iter().find(|d| d.node.is_empty() && d.p.session == by);
@@ -2289,11 +2347,11 @@ fn address<'a>(drones: &'a [top::Drone], msgs: &'a [Message], here: &'a str, raw
         Some(a @ Address::Engineer { .. }) => return Ok(a),
         Some(Address::Local { node }) if node == here => return Ok(this()),
         Some(Address::Local { node }) => {
-            return Err(SendError::Address(format!("{t:?}: local reaches this machine's sessions only; give collective, or <session>@{node}")));
+            return Err(Unaddressed::LocalElsewhere { target: t.to_string(), node: node.to_string() }.into());
         }
         Some(Address::Session { id, node: Some(n) }) => {
             let known = n == here || drones.iter().any(|d| d.node == n) || msgs.iter().any(|m| m.node == n);
-            return if known { Ok(at(id, n)) } else { Err(SendError::Nobody(format!("{t:?}: no drone or message here names node {n}"))) };
+            return if known { Ok(at(id, n)) } else { Err(Nobody::Node { target: t.to_string(), node: n.to_string() }.into()) };
         }
         _ => {}
     }
@@ -2306,11 +2364,14 @@ fn address<'a>(drones: &'a [top::Drone], msgs: &'a [Message], here: &'a str, raw
         Ok(None) => Ok(Address::All),
         r => match sent.into_iter().collect::<Vec<_>>().as_slice() {
             [n] => Ok(at(t, n)),
-            [] => Err(match r {
-                Err(top::Miss::Nobody(why)) => SendError::Nobody(why),
-                r => SendError::Address(r.err().map(String::from).unwrap_or_default()),
-            }),
-            ns => Err(SendError::Address(format!("{t:?} sent from {} nodes: give <session>@<node>, or --re the message you answer", ns.len()))),
+            [] => match r {
+                // Not reached: the first arm took a drone with no sender.
+                Ok(Some(d)) => Ok(drone_at(d, here)),
+                Ok(None) => Ok(Address::All),
+                Err(m @ top::Miss::Nobody { .. }) => Err(Nobody::Drone(m).into()),
+                Err(m) => Err(Unaddressed::Drone(m).into()),
+            },
+            ns => Err(Unaddressed::SentFrom { target: t.to_string(), nodes: ns.len() }.into()),
         },
     }
 }
@@ -2325,7 +2386,7 @@ const ANY: [State; 4] = [State::Working, State::Waiting, State::Idle, State::End
 ///
 /// # Errors
 /// A word that names none of them, or no word.
-fn states(v: &str) -> Result<Vec<State>, String> {
+fn states(v: &str) -> Result<Vec<State>, MsgError> {
     let mut out: Vec<State> = Vec::new();
     for w in v.split(',').map(str::trim).filter(|w| !w.is_empty()) {
         let named: &[State] = if w.eq_ignore_ascii_case("live") {
@@ -2334,7 +2395,7 @@ fn states(v: &str) -> Result<Vec<State>, String> {
             &ANY
         } else {
             let one = ANY.iter().find(|s| s.name().eq_ignore_ascii_case(w));
-            std::slice::from_ref(one.ok_or_else(|| format!("--state {w:?}: give working, waiting, idle, ended, live or any, comma-separated"))?)
+            std::slice::from_ref(one.ok_or_else(|| MsgError::UnknownState(w.into()))?)
         };
         for s in named {
             if !out.contains(s) {
@@ -2343,7 +2404,7 @@ fn states(v: &str) -> Result<Vec<State>, String> {
         }
     }
     if out.is_empty() {
-        return Err("--state needs a state: working, waiting, idle, ended, live or any".into());
+        return Err(MsgError::NoState);
     }
     Ok(out)
 }
@@ -2445,13 +2506,11 @@ fn person<'a>(drones: &'a [top::Drone], names: &Book, aliases: &Aliases, who: &s
             let mut live: Vec<&str> = people.iter().filter(|p| p.drones.iter().any(|d| d.state != State::Ended)).map(|p| p.name.as_str()).collect();
             live.sort_unstable();
             let live = if live.is_empty() { "none".to_string() } else { live.join(", ") };
-            return Err(SendError::Nobody(format!(
-                "no drone, session or engineer {who:?}; engineers with live sessions: {live} (an `engineers` alias names one, docs/configuration.md)"
-            )));
+            return Err(Nobody::Engineer { who: who.to_string(), live }.into());
         }
         more => {
-            let named: Vec<&str> = more.iter().map(|p| p.name.as_str()).collect();
-            return Err(SendError::Address(format!("{who:?} names {} engineers: {}; give more of the name, or the email", more.len(), named.join(", "))));
+            let named: Vec<String> = more.iter().map(|p| p.name.clone()).collect();
+            return Err(Unaddressed::Engineers { who: who.to_string(), named }.into());
         }
     };
     let me = |d: &top::Drone| d.node.is_empty() && r.me == Some(d.p.session.as_str());
@@ -2498,10 +2557,10 @@ fn person<'a>(drones: &'a [top::Drone], names: &Book, aliases: &Aliases, who: &s
             .iter()
             .find(|e| e.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@+".contains(c)))
             .map_or_else(String::new, |e| format!(";\n  `borg tell {ENGINEER}:{e}` leaves it in their inbox"));
-        return Err(SendError::Address(format!("{name} has no {phrase} session{but}{resumed}{inbox}")));
+        return Err(Unaddressed::NoSession { name: name.clone(), phrase, but, resumed, inbox }.into());
     }
-    let looked: Vec<String> = looked.iter().map(|d| format!("\n  {}", listed(d, r.now))).collect();
-    Err(SendError::Address(format!("no {phrase} session of {name} matches --on {:?}; theirs:{}{resumed}", r.on.unwrap_or_default(), looked.concat())))
+    let looked: String = looked.iter().map(|d| format!("\n  {}", listed(d, r.now))).collect();
+    Err(Unaddressed::NoneOn { name: name.clone(), phrase, on: r.on.unwrap_or_default().to_string(), looked, resumed }.into())
 }
 
 /// `borg tell|ask|pause|resume|inbox …`.
@@ -2611,7 +2670,7 @@ fn tell_person(
     kind: Kind,
     a: &Args,
     (drones, names): (&[top::Drone], &Book),
-    (who, text, miss): (&str, &str, &str),
+    (who, text, miss): (&str, &str, &Nobody),
     (here, cwd, now): (&str, &str, i64),
 ) -> i32 {
     if text.is_empty() {
@@ -2670,7 +2729,7 @@ fn here_only(home: &Path, m: &Message) -> Option<NoSteer> {
     if !m.kind.privileged() || Address::parse(&m.to) != Some(Address::All) {
         return None;
     }
-    steer_right(home, &m.node).err().filter(|why| *why != NoSteer::NoMembership)
+    steer_right(home, &m.node).err().filter(|why| !matches!(why, NoSteer::NoMembership))
 }
 
 /// Whether `m`, a resume for this node's sessions (`local@<node>`), leaves a collective pause in force
@@ -2843,6 +2902,27 @@ fn read_state(m: &Message, to: Option<&Vec<String>>, local: bool) -> String {
         _ if local => "unread".into(),
         _ => "sent".into(),
     }
+}
+
+/// Why `borg tell|ask|pause|resume|inbox` cannot read its command line, or the calling session cannot
+/// be told (`caller`).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MsgError {
+    #[error("{0} needs a value")]
+    NeedsValue(&'static str),
+    /// A `--state` word that names no state.
+    #[error("--state {0:?}: give working, waiting, idle, ended, live or any, comma-separated")]
+    UnknownState(Box<str>),
+    #[error("--state needs a state: working, waiting, idle, ended, live or any")]
+    NoState,
+    /// The shell names these sessions (session, harness) and none has a hook record here.
+    #[error("this shell names {} sessions and none has a hook record here: pass --from <session>", callers_listed(.0))]
+    Callers(Vec<(String, &'static str)>),
+}
+
+/// The sessions of `MsgError::Callers` as its text lists them: `<harness> <session>`, comma-separated.
+fn callers_listed(c: &[(String, &'static str)]) -> String {
+    c.iter().map(|(s, h)| format!("{h} {s}")).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
@@ -3545,26 +3625,29 @@ mod tests {
             Err(SendError::Steer { why, .. }) => Some(why),
             _ => None,
         };
-        assert_eq!(refused(Kind::Pause, 1_000), Some(NoSteer::NoMembership));
+        assert!(matches!(refused(Kind::Pause, 1_000), Some(NoSteer::NoMembership)));
         let held = |role: &str, revoked: &str| {
             let doc = json!({"members": [{"key": me, "role": role}], "revoked": [{"key": revoked, "at_ms": 0}]});
             std::fs::write(membership_path(&home), doc.to_string()).expect("membership");
         };
         held("member", &peer);
-        assert_eq!(refused(Kind::Veto, 1_100), Some(NoSteer::Role("member".into())));
+        assert!(matches!(refused(Kind::Veto, 1_100), Some(NoSteer::Role(r)) if r == "member"));
         assert!(read(&home).is_empty() && steer::read_admitted(&home).is_empty(), "nothing written, nothing admitted");
         send(&home, steer_from(&me, Kind::Pause, &format!("s1@{me}"), "", 1_200), 1_200).expect("this node's session");
         let all = send(&home, steer_from(&me, Kind::Pause, ALL, "", 1_300), 1_300).expect("all reaches this node");
-        assert_eq!(here_only(&home, &all), Some(NoSteer::Role("member".into())), "and says it holds only here");
+        assert!(matches!(here_only(&home, &all), Some(NoSteer::Role(r)) if r == "member"), "and says it holds only here");
         std::fs::write(membership_path(&home), json!({"members": [], "revoked": [{"key": me, "at_ms": 0}]}).to_string()).expect("revoked");
-        assert_eq!(refused(Kind::Resume, 1_400), Some(NoSteer::Revoked));
+        assert!(matches!(refused(Kind::Resume, 1_400), Some(NoSteer::Revoked)));
         std::fs::write(membership_path(&home), json!({"members": [], "revoked": []}).to_string()).expect("unlisted");
-        assert_eq!(refused(Kind::Pause, 1_450), Some(NoSteer::Unknown));
+        assert!(matches!(refused(Kind::Pause, 1_450), Some(NoSteer::Unknown)));
         held("steer", &peer);
         send(&home, steer_from(&me, Kind::Resume, &there, "", 1_500), 1_500).expect("a steer member steers there");
-        assert_eq!(here_only(&home, &all), None);
+        assert!(here_only(&home, &all).is_none());
         std::fs::write(membership_path(&home), "{").expect("garbled");
-        assert!(matches!(refused(Kind::Pause, 1_600), Some(NoSteer::Unreadable(_))));
+        let garbled = refused(Kind::Pause, 1_600);
+        assert!(matches!(&garbled, Some(NoSteer::Unreadable { path, source: Unreadable::Json(_) }) if **path == *membership_path(&home)), "{garbled:?}");
+        let text = garbled.map(|w| w.to_string()).unwrap_or_default();
+        assert!(text.starts_with(&format!("cannot read the membership: {}: EOF while parsing", membership_path(&home).display())), "{text}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -4173,7 +4256,12 @@ mod tests {
         assert_eq!(pick(vec![("c1".into(), "claude")], &[(42, "opencode")], &ds), Ok(Some(("oc1".into(), "opencode"))), "opencode inside Claude Code");
         assert_eq!(pick(Vec::new(), &[(42, "opencode")], &ds), Ok(Some(("oc1".into(), "opencode"))), "opencode alone");
         assert_eq!(pick(Vec::new(), &[(7, "opencode")], &ds), Ok(None), "another opencode process: a terminal");
-        assert!(pick(vars(), &[], &[]).is_err(), "nothing tells them apart: --from");
+        let none = pick(vars(), &[], &[]).unwrap_err();
+        assert!(matches!(&none, MsgError::Callers(c) if c.len() == 2), "nothing tells them apart: --from");
+        assert!(
+            none.to_string().starts_with("this shell names ") && none.to_string().ends_with(" sessions and none has a hook record here: pass --from <session>"),
+            "{none}"
+        );
         assert_eq!(pick(vec![("c1".into(), "claude")], &[], &[]), Ok(Some(("c1".into(), "claude"))));
     }
 
@@ -4489,8 +4577,12 @@ mod tests {
         assert_eq!(to("waiting"), Ok(vec!["q"]));
         assert_eq!(to("Ended"), Ok(vec!["e"]));
         assert_eq!(to("idle, working"), Ok(vec!["w", "i"]));
-        assert!(states("asleep").unwrap_err().contains("give working, waiting, idle, ended, live or any"));
-        assert!(states(",").is_err());
+        assert!(states("asleep").unwrap_err().to_string().contains("give working, waiting, idle, ended, live or any"));
+        assert_eq!(states(",").unwrap_err(), MsgError::NoState);
+        assert_eq!(states(",").unwrap_err().to_string(), "--state needs a state: working, waiting, idle, ended, live or any");
+        assert_eq!(states("asleep").unwrap_err().to_string(), "--state \"asleep\": give working, waiting, idle, ended, live or any, comma-separated");
+        assert_eq!(parse(&["bob", "--on"]).err().map(|e| e.to_string()).as_deref(), Some("--on needs a value"));
+        assert_eq!(parse(&["bob", "--state"]).err(), Some(MsgError::NeedsValue("--state")));
         let ended = [of("e", "bob.builder@x", Ended, 4)];
         let err = sessions(person(&ended, &book(), &Aliases::default(), "bob", &reach(&LIVE, None, None))).unwrap_err();
         assert!(err.starts_with("Bob Builder has no live session;\n  1 other: #4 ended 0s ago, app"), "{err}");

@@ -29,13 +29,23 @@ struct Map {
 fn map() -> &'static Map {
     static M: OnceLock<Map> = OnceLock::new();
     M.get_or_init(|| {
-        let v = user_map()
-            .unwrap_or_else(|| if cfg!(test) { serde_json::from_str(include_str!("../data/systems.json")).expect("data/systems.json") } else { Value::Null });
+        let v = user_map().unwrap_or_else(default_map);
         let list =
             |x: &Value| -> Vec<String> { x.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_lowercase)).collect()).unwrap_or_default() };
         let obj = |k: &str| v[k].as_object().cloned().unwrap_or_default().into_iter();
         Map { systems: obj("systems").map(|(k, x)| (k, list(&x))).collect(), repos: obj("repos").map(|(k, x)| (k.to_lowercase(), list(&x))).collect() }
     })
+}
+
+/// Without a user map: none in production, data/systems.json in unit tests.
+#[cfg(not(test))]
+fn default_map() -> Value {
+    Value::Null
+}
+
+#[cfg(test)]
+fn default_map() -> Value {
+    serde_json::from_str(include_str!("../data/systems.json")).expect("data/systems.json")
 }
 
 /// The user's own map: `$BORG_SYSTEMS`, else `systems.json` next to the collectives config. Absent or

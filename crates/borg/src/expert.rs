@@ -27,6 +27,7 @@
 //! Python) the label is required. Sections headed "unreleased", or undated above dated releases,
 //! are printed as "unreleased (in progress at <short>)", never as a newer release.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -97,7 +98,7 @@ impl Answer {
     }
 }
 
-static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{4,40}$").unwrap());
+static HEX: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{4,40}$").ok());
 
 /// `borg debug expert <repo> --at <commit> [--version <v>] [--q <text>]` (the question on stdin without
 /// `--q`).
@@ -129,7 +130,10 @@ pub fn main(repo: &str, rest: &[&str]) -> i32 {
 
 /// Ask the expert repo at `at` (any commit-ish), for a consumer pinned at `version`. With a
 /// `ceiling`, `at` must be a hex hash naming the ceiling or one of its ancestors.
-pub fn ask(repo: &Path, at: &str, version: Option<&str>, query: &str, ceiling: Option<&str>) -> Result<Answer, String> {
+///
+/// # Errors
+/// As [`Indexed::open`].
+pub fn ask(repo: &Path, at: &str, version: Option<&str>, query: &str, ceiling: Option<&str>) -> Result<Answer, ExpertError> {
     Ok(Indexed::open(repo, at, version, ceiling)?.answer(query))
 }
 
@@ -148,22 +152,27 @@ pub struct Indexed {
 
 impl Indexed {
     /// See [`ask`].
-    pub fn open(repo: &Path, at: &str, version: Option<&str>, ceiling: Option<&str>) -> Result<Indexed, String> {
+    ///
+    /// # Errors
+    /// git failing or naming no commit, `at` not a hash at or below the `ceiling`, an unreadable
+    /// `version`, or one the changelog's several artifact lines make ambiguous.
+    pub fn open(repo: &Path, at: &str, version: Option<&str>, ceiling: Option<&str>) -> Result<Indexed, ExpertError> {
         let top = toplevel(repo);
         let commit = resolve(&top, at)?;
         if let Some(ceiling) = ceiling {
-            if !HEX.is_match(at) {
-                return Err(format!("--at {at:?} must be a commit hash while a ceiling is set"));
+            if !HEX.as_ref().is_some_and(|r| r.is_match(at)) {
+                return Err(ExpertError::NotHash { at: at.into() });
             }
             let ceiling = resolve(&top, ceiling)?;
             if !is_ancestor(&top, &commit, &ceiling)? {
-                return Err(format!("--at {at} is not at or before the ceiling {}", &ceiling[..ceiling.len().min(12)]));
+                let short = ceiling.get(..12).unwrap_or(&ceiling);
+                return Err(ExpertError::AboveCeiling { at: at.into(), ceiling: short.into() });
             }
         }
         let short = git(&top, &["rev-parse", "--short", &commit])?.trim().to_string();
         let name = top.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "repo".into());
         let pin = match version {
-            Some(v) => Some(Pin::parse(v).ok_or_else(|| format!("cannot read version {v:?}"))?),
+            Some(v) => Some(Pin::parse(v).ok_or_else(|| ExpertError::BadVersion { version: v.into() })?),
             None => None,
         };
         let claims = index(&top, &commit, pin.as_ref())?;
@@ -189,7 +198,7 @@ impl Indexed {
     pub fn api(&self) -> Api {
         let mut named = BTreeSet::new();
         for c in &self.claims {
-            for t in IDENT.find_iter(&c.text).chain(IDENT.find_iter(&c.index)) {
+            for t in IDENT.iter().flat_map(|r| r.find_iter(&c.text).chain(r.find_iter(&c.index))) {
                 if is_api(t.as_str()) {
                     named.insert(t.as_str().to_string());
                 }
@@ -211,7 +220,7 @@ impl Api {
     /// Whether `sentence` uses this API: it names one of its types, or two distinct members (one
     /// member name alone, `getState` or `close_all`, is too likely the consumer's own).
     pub fn used_in(&self, sentence: &str) -> bool {
-        let words: BTreeSet<&str> = IDENT.find_iter(sentence).map(|m| m.as_str()).collect();
+        let words: BTreeSet<&str> = IDENT.iter().flat_map(|r| r.find_iter(sentence)).map(|m| m.as_str()).collect();
         words.iter().any(|w| self.types.contains(*w)) || words.iter().filter(|w| self.members.contains(**w)).count() >= 2
     }
 
@@ -220,8 +229,12 @@ impl Api {
     /// `CompletableFuture`, even where the expert redeclares it). Only the identifiers `plan` uses
     /// are looked up, so this stays cheap.
     pub fn without_declared_in(mut self, dir: &Path, plan: &str) -> Api {
-        let used: BTreeSet<String> =
-            IDENT.find_iter(plan).map(|m| m.as_str().to_string()).filter(|w| self.types.contains(w) || self.members.contains(w)).collect();
+        let used: BTreeSet<String> = IDENT
+            .iter()
+            .flat_map(|r| r.find_iter(plan))
+            .map(|m| m.as_str().to_string())
+            .filter(|w| self.types.contains(w) || self.members.contains(w))
+            .collect();
         if used.is_empty() || dir.as_os_str().is_empty() {
             return self;
         }
@@ -260,16 +273,15 @@ const CODE: [&str; 13] = ["*.java", "*.kt", "*.scala", "*.ts", "*.tsx", "*.js", 
 /// Every keyword `TYPE_DECL` and `MEMBER_DECL` start at (POSIX ERE, for git grep).
 const DECL_WORDS: &str = "(class|interface|enum|record|struct|trait|object|type|protocol|structure|inductive|fn|fun|func|def|function|theorem|lemma|export|public|protected)[[:space:]]";
 
-static TYPE_DECL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:class|interface|enum|record|struct|trait|object|type|protocol|structure|inductive)\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-});
-static MEMBER_DECL: LazyLock<Regex> = LazyLock::new(|| {
+static TYPE_DECL: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b(?:class|interface|enum|record|struct|trait|object|type|protocol|structure|inductive)\s+([A-Za-z_][A-Za-z0-9_]*)").ok());
+static MEMBER_DECL: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\b(?:fn|fun|func|def|function|theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_]*)",
         r"|\bexport\s+(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)",
         r"|\b(?:public|protected)\b[^=;(){}]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
     ))
-    .unwrap()
+    .ok()
 });
 
 /// Which of `names` the code of `top` declares: at `rev`, or in the tracked work tree when None.
@@ -296,10 +308,10 @@ fn declarations(top: &Path, rev: Option<&str>, names: &BTreeSet<String>) -> Api 
     args.extend(CODE);
     let Ok(out) = git(top, &args) else { return api };
     for line in out.lines() {
-        for c in TYPE_DECL.captures_iter(line).filter(|c| names.contains(&c[1])) {
+        for c in TYPE_DECL.iter().flat_map(|r| r.captures_iter(line)).filter(|c| names.contains(&c[1])) {
             api.types.insert(c[1].to_string());
         }
-        for c in MEMBER_DECL.captures_iter(line) {
+        for c in MEMBER_DECL.iter().flat_map(|r| r.captures_iter(line)) {
             if let Some(m) = c.get(1).or(c.get(2)).or(c.get(3)).filter(|m| names.contains(m.as_str())) {
                 api.members.insert(m.as_str().to_string());
             }
@@ -310,7 +322,7 @@ fn declarations(top: &Path, rev: Option<&str>, names: &BTreeSet<String>) -> Api 
     api
 }
 
-static IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").unwrap());
+static IDENT: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").ok());
 
 /// An identifier that can only be code: camelCase / PascalCase with an inner capital, or snake_case.
 fn is_api(t: &str) -> bool {
@@ -370,14 +382,17 @@ fn toplevel(repo: &Path) -> PathBuf {
     git(repo, &["rev-parse", "--show-toplevel"]).map(|t| PathBuf::from(t.trim())).unwrap_or_else(|_| repo.to_path_buf())
 }
 
-fn resolve(repo: &Path, rev: &str) -> Result<String, String> {
+fn resolve(repo: &Path, rev: &str) -> Result<String, ExpertError> {
     Ok(git(repo, &["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")])?.trim().to_string())
 }
 
 /// All claims of the repo at `commit`. The pin is resolved once against the changelog (its line
 /// made explicit) and then used everywhere: release claims carry `newer` relative to it; spec, doc
 /// and proof claims whose stated range excludes it, or whose requirement arrived later, are dropped.
-pub fn index(repo: &Path, commit: &str, pin: Option<&Pin>) -> Result<Vec<Claim>, String> {
+///
+/// # Errors
+/// git failing on the commit or one of its files, or a pin the changelog makes ambiguous.
+pub fn index(repo: &Path, commit: &str, pin: Option<&Pin>) -> Result<Vec<Claim>, ExpertError> {
     let paths = git(repo, &["ls-tree", "-r", "--full-tree", "--name-only", commit])?;
     let short = git(repo, &["rev-parse", "--short", commit])?.trim().to_string();
     let show = |path: &str| git(repo, &["show", &format!("{commit}:{path}")]);
@@ -487,22 +502,47 @@ fn git_cmd(repo: &Path) -> Command {
     cmd
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let out = git_cmd(repo).args(args).output().map_err(|e| format!("git: {e}"))?;
+fn git(repo: &Path, args: &[&str]) -> Result<String, ExpertError> {
+    let out = git_cmd(repo).args(args).output().map_err(ExpertError::Spawn)?;
     if !out.status.success() {
-        return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(ExpertError::Git { args: args.join(" ").into(), stderr: String::from_utf8_lossy(&out.stderr).trim().into() });
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Whether `a` is `b` or an ancestor of it.
-fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool, String> {
-    let out = git_cmd(repo).args(["merge-base", "--is-ancestor", a, b]).output().map_err(|e| format!("git: {e}"))?;
+fn is_ancestor(repo: &Path, a: &str, b: &str) -> Result<bool, ExpertError> {
+    let out = git_cmd(repo).args(["merge-base", "--is-ancestor", a, b]).output().map_err(ExpertError::Spawn)?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(format!("git merge-base --is-ancestor: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        _ => Err(ExpertError::Git { args: "merge-base --is-ancestor".into(), stderr: String::from_utf8_lossy(&out.stderr).trim().into() }),
     }
+}
+
+/// Why the expert repo answers nothing: the text after `borg debug expert: `.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpertError {
+    /// git cannot run.
+    #[error("git: {0}")]
+    Spawn(#[source] std::io::Error),
+    /// git ran and failed: what it was asked (`args`, space-joined) and its stderr.
+    #[error("git {args}: {stderr}")]
+    Git { args: Box<str>, stderr: Box<str> },
+    #[error("--at {at:?} must be a commit hash while a ceiling is set")]
+    NotHash { at: Box<str> },
+    /// `at` is no ancestor of the ceiling (its first 12 characters).
+    #[error("--at {at} is not at or before the ceiling {ceiling}")]
+    AboveCeiling { at: Box<str>, ceiling: Box<str> },
+    #[error("cannot read version {version:?}")]
+    BadVersion { version: Box<str> },
+    /// An unlabelled pin while the changelog's releases name several artifact `lines`.
+    #[error(
+        "version {ver} names no artifact line, and the changelog has several: {}; pin as e.g. \"{} {ver}\"",
+        lines.join(", "),
+        lines.first().map_or("", String::as_str)
+    )]
+    AmbiguousPin { ver: Box<str>, lines: Vec<String> },
 }
 
 // ---------------------------------------------------------------- versions
@@ -543,11 +583,11 @@ pub struct Pin {
     pub ver: Ver,
 }
 
-static PIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:([a-z][a-z+#]*)[\s@:/=]+)?v?(\d+(?:\.\d+){0,3})\s*$").unwrap());
+static PIN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:([a-z][a-z+#]*)[\s@:/=]+)?v?(\d+(?:\.\d+){0,3})\s*$").ok());
 
 impl Pin {
     pub fn parse(s: &str) -> Option<Pin> {
-        let c = PIN.captures(s)?;
+        let c = PIN.as_ref()?.captures(s)?;
         Some(Pin { label: c.get(1).map(|l| l.as_str().to_lowercase()), ver: Ver::parse(&c[2])? })
     }
 }
@@ -560,13 +600,12 @@ fn same_line(label: Option<&str>, pin: &Pin) -> bool {
     }
 }
 
-static SINCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(since|as of|added in|introduced in|until|before|removed in)\s+(?:([a-z][a-z+#]*)\s+)?v?(\d+\.\d+(?:\.\d+)?)\b").unwrap()
-});
+static SINCE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(since|as of|added in|introduced in|until|before|removed in)\s+(?:([a-z][a-z+#]*)\s+)?v?(\d+\.\d+(?:\.\d+)?)\b").ok());
 
 /// Whether every "since vX" / "until vY" the text states admits the pinned version.
 fn in_range(text: &str, pin: &Pin) -> bool {
-    SINCE.captures_iter(text).all(|c| {
+    SINCE.iter().flat_map(|r| r.captures_iter(text)).all(|c| {
         let Some(v) = Ver::parse(&c[3]) else { return true };
         if !same_line(c.get(2).map(|m| m.as_str()), pin) {
             return true;
@@ -580,8 +619,9 @@ fn in_range(text: &str, pin: &Pin) -> bool {
 
 // ---------------------------------------------------------------- sources
 
-static REQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{2,6}\s+\[?([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+)\]?\s*[:.\u{2014}\u{2013}-]\s*(.+?)\s*$").unwrap());
-static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*#*\s*$").unwrap());
+static REQ: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^#{2,6}\s+\[?([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+)\]?\s*[:.\u{2014}\u{2013}-]\s*(.+?)\s*$").ok());
+static HEADING: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*#*\s*$").ok());
 
 /// Requirement headings and their text up to the next heading or rule; the priority line is dropped.
 fn spec_claims(path: &str, text: &str) -> Vec<Claim> {
@@ -603,7 +643,7 @@ fn spec_claims(path: &str, text: &str) -> Vec<Claim> {
         }
     };
     for line in text.lines() {
-        if let Some(c) = REQ.captures(line) {
+        if let Some(c) = REQ.as_ref().and_then(|r| r.captures(line)) {
             flush(&mut cur, &mut out);
             cur = Some((c[1].to_string(), plain(&c[2]), Vec::new()));
         } else if line.starts_with('#') || line.trim() == "---" {
@@ -616,11 +656,11 @@ fn spec_claims(path: &str, text: &str) -> Vec<Claim> {
     out
 }
 
-static RELEASE_PART: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:\b([A-Za-z][A-Za-z+#]*)\s+)?\[?v?(\d+\.\d+(?:\.\d+)?)\]?(?:\s*\(([A-Za-z][A-Za-z+#]*)\))?").unwrap());
-static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}").unwrap());
+static RELEASE_PART: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?:\b([A-Za-z][A-Za-z+#]*)\s+)?\[?v?(\d+\.\d+(?:\.\d+)?)\]?(?:\s*\(([A-Za-z][A-Za-z+#]*)\))?").ok());
+static DATE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\d{4}-\d{2}-\d{2}").ok());
 /// A requirement id cited in a change, `[CORE-002]` or `VER-024`.
-static REQ_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+\b").unwrap());
+static REQ_ID: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+\b").ok());
 
 #[derive(Debug)]
 struct Release<'a> {
@@ -640,10 +680,12 @@ fn parse_releases(text: &str) -> Vec<Release<'_>> {
     for line in text.lines() {
         if let Some(h) = line.strip_prefix("## ") {
             let h = h.trim();
-            let date = DATE.find(h).map(|m| m.as_str().to_string());
-            let head = DATE.find(h).map_or(h, |m| &h[..m.start()]);
+            let date = DATE.as_ref().and_then(|r| r.find(h));
+            let head = date.map_or(h, |m| &h[..m.start()]);
+            let date = date.map(|m| m.as_str().to_string());
             let parts: Vec<(Option<String>, Ver)> = RELEASE_PART
-                .captures_iter(head)
+                .iter()
+                .flat_map(|r| r.captures_iter(head))
                 .filter_map(|c| {
                     let label = c.get(1).or(c.get(3)).map(|l| l.as_str().to_lowercase()).filter(|l| !["v", "version", "unreleased"].contains(&l.as_str()));
                     Some((label, Ver::parse(&c[2])?))
@@ -668,7 +710,7 @@ fn parse_releases(text: &str) -> Vec<Release<'_>> {
 
 /// Make the pin's artifact line explicit. An unlabelled pin takes the changelog's only line; when
 /// the released sections name several lines (or labelled and unlabelled ones), the pin is ambiguous.
-fn resolve_pin(pin: &Pin, releases: &[Release]) -> Result<Pin, String> {
+fn resolve_pin(pin: &Pin, releases: &[Release]) -> Result<Pin, ExpertError> {
     if pin.label.is_some() {
         return Ok(pin.clone());
     }
@@ -679,17 +721,11 @@ fn resolve_pin(pin: &Pin, releases: &[Release]) -> Result<Pin, String> {
         0 => Ok(pin.clone()),
         1 if !unlabelled => Ok(Pin { label: labels.first().map(|l| l.to_string()), ver: pin.ver.clone() }),
         _ => {
-            let mut found: Vec<&str> = labels.into_iter().collect();
+            let mut lines: Vec<String> = labels.into_iter().map(str::to_string).collect();
             if unlabelled {
-                found.push("(unlabelled)");
+                lines.push("(unlabelled)".into());
             }
-            Err(format!(
-                "version {} names no artifact line, and the changelog has several: {}; pin as e.g. \"{} {}\"",
-                ver_str(&pin.ver),
-                found.join(", "),
-                found[0],
-                ver_str(&pin.ver)
-            ))
+            Err(ExpertError::AmbiguousPin { ver: ver_str(&pin.ver).into(), lines })
         }
     }
 }
@@ -756,7 +792,7 @@ fn late_reqs<'a>(releases: &'a [Release], newer: &[bool]) -> BTreeSet<&'a str> {
     let mut first: HashMap<&str, bool> = HashMap::new();
     for (r, &newer) in releases.iter().zip(newer) {
         for line in &r.body {
-            for m in REQ_ID.find_iter(line) {
+            for m in REQ_ID.iter().flat_map(|r| r.find_iter(line)) {
                 first.insert(m.as_str(), newer || r.unreleased);
             }
         }
@@ -867,7 +903,7 @@ fn doc_claims(path: &str, text: &str) -> Vec<Claim> {
         if fence {
             continue;
         }
-        if let Some(c) = HEADING.captures(line) {
+        if let Some(c) = HEADING.as_ref().and_then(|r| r.captures(line)) {
             flush(&mut cur, &mut out);
             cur = Some((plain(&c[2]), Vec::new()));
         } else if let Some((_, body)) = cur.as_mut() {
@@ -880,13 +916,19 @@ fn doc_claims(path: &str, text: &str) -> Vec<Claim> {
 
 // ---------------------------------------------------------------- text
 
-static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").unwrap());
-static HTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+static LINK: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]*\)").ok());
+static HTML: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"<[^>]+>").ok());
 
 /// Markdown to plain text: links to their text, emphasis and tags removed, whitespace collapsed.
 fn plain(s: &str) -> String {
-    let s = LINK.replace_all(s, "$1");
-    let s = HTML.replace_all(&s, "");
+    let s = match LINK.as_ref() {
+        Some(r) => r.replace_all(s, "$1"),
+        None => Cow::Borrowed(s),
+    };
+    let s = match HTML.as_ref() {
+        Some(r) => Cow::Owned(r.replace_all(&s, "").into_owned()),
+        None => s,
+    };
     s.replace("**", "").replace("__", "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -972,6 +1014,21 @@ fn capitalise(s: &str) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn literals_build() {
+        for re in [&HEX, &TYPE_DECL, &MEMBER_DECL, &IDENT, &PIN, &SINCE, &REQ, &HEADING, &RELEASE_PART, &DATE, &REQ_ID, &LINK, &HTML] {
+            assert!(re.is_some());
+        }
+    }
+
+    #[test]
+    fn errors_keep_their_text() {
+        let ambiguous = ExpertError::AmbiguousPin { ver: "10.0".into(), lines: vec!["java".into(), "rust".into()] };
+        assert_eq!(ambiguous.to_string(), "version 10.0 names no artifact line, and the changelog has several: java, rust; pin as e.g. \"java 10.0\"");
+        assert_eq!(ExpertError::Git { args: "rev-parse x".into(), stderr: "bad".into() }.to_string(), "git rev-parse x: bad");
+        assert_eq!(ExpertError::NotHash { at: "main".into() }.to_string(), "--at \"main\" must be a commit hash while a ceiling is set");
+    }
 
     struct Fixture(PathBuf);
     impl Drop for Fixture {
@@ -1283,12 +1340,12 @@ public final class PetriNet {\n  private final HashMap<String, Long> timeoutMs =
         assert_eq!(resolve_pin(&Pin::parse("1.0.0").unwrap(), &one).unwrap().label.as_deref(), Some("java"));
         // flowlib at 739e671 / d2db2e8: labelled Rust and Python sections over unlabelled ones.
         let mixed = parse_releases("## Unreleased\n\n## 2.8.0 (Python) — 2026-06-01\n\n## 3.0.0 (Rust) / 2.7.0 (Python) — 2026-06-01\n\n## 2.6.0\n");
-        let e = resolve_pin(&Pin::parse("2.6.0").unwrap(), &mixed).unwrap_err();
+        let e = resolve_pin(&Pin::parse("2.6.0").unwrap(), &mixed).unwrap_err().to_string();
         assert!(e.contains("python, rust, (unlabelled)"), "{e}");
         assert_eq!(resolve_pin(&Pin::parse("python 2.6.0").unwrap(), &mixed).unwrap().label.as_deref(), Some("python"));
         // The fixture's Java + Rust changelog: an unlabelled pin is an error, not a guess.
         let (f, _, c2) = fixture();
-        let e = ask(&f.0, &c2, Some("1.0.0"), "snapshot", None).unwrap_err();
+        let e = ask(&f.0, &c2, Some("1.0.0"), "snapshot", None).unwrap_err().to_string();
         assert!(e.contains("java, rust"), "{e}");
         // The resolved line reaches in_range: a single-line Java changelog ignores "since rust 2.0".
         let spec = "# S\n\n#### CORE-009: Rust-only thing\n\nAvailable since rust 2.0 everywhere.\n";
@@ -1302,10 +1359,10 @@ public final class PetriNet {\n  private final HashMap<String, Long> timeoutMs =
         let q = "snapshot";
         assert!(ask(&f.0, &c1, None, q, Some(&c2)).is_ok());
         assert!(ask(&f.0, &c2[..10], None, q, Some(&c2)).is_ok());
-        let e = ask(&f.0, &c2, None, q, Some(&c1)).unwrap_err();
+        let e = ask(&f.0, &c2, None, q, Some(&c1)).unwrap_err().to_string();
         assert!(e.contains("not at or before the ceiling"), "{e}");
         // Symbolic refs are refused under a ceiling, even when they resolve below it.
-        assert!(ask(&f.0, "HEAD~1", None, q, Some(&c2)).unwrap_err().contains("must be a commit hash"));
+        assert!(ask(&f.0, "HEAD~1", None, q, Some(&c2)).unwrap_err().to_string().contains("must be a commit hash"));
         assert!(ask(&f.0, "HEAD", None, q, None).is_ok());
     }
 

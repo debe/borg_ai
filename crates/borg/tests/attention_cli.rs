@@ -2,6 +2,9 @@
 //! not a fixed rule: the prior cut without outcomes, the conformal cut once checks are labelled.
 //! No model call is real (the fake `claude` of common/mod.rs).
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use common::*;

@@ -7,6 +7,9 @@
 //! stays standing. `borg debug recall` and `borg debug prefilter` read the lessons as a drone gets them.
 //! The model is the fake `claude` of tests/common: 0 tokens.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::path::Path;

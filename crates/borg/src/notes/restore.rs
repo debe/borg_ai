@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use crate::notes::links::{self, Link};
-use crate::notes::{Excerpt, git, has_note, note_of, write_note};
+use crate::notes::{Excerpt, NotesError, git, has_note, not_commit, note_of, write_note};
 
 /// The commits to ask the mesh about: the named ones (any form git resolves), or else the last 200
 /// on HEAD, noted ones too: a teammate's later fix of a decision noted here links to it (the mesh
@@ -13,9 +13,9 @@ use crate::notes::{Excerpt, git, has_note, note_of, write_note};
 ///
 /// # Errors
 /// A named commit git cannot resolve.
-pub fn wanted(repo: &Path, named: &[&str]) -> Result<Vec<String>, String> {
+pub fn wanted(repo: &Path, named: &[&str]) -> Result<Vec<String>, NotesError> {
     if !named.is_empty() {
-        return named.iter().map(|c| git(repo, &["rev-parse", "--verify", &format!("{c}^{{commit}}")]).ok_or(format!("{c} is not a commit"))).collect();
+        return named.iter().map(|c| git(repo, &["rev-parse", "--verify", &format!("{c}^{{commit}}")]).ok_or_else(|| not_commit(c))).collect();
     }
     Ok(git(repo, &["rev-list", "--max-count=200", "HEAD"]).unwrap_or_default().lines().map(str::to_string).collect())
 }
@@ -26,7 +26,7 @@ fn adopt(e: &mut Excerpt, records: &[Link]) -> bool {
 }
 
 /// Writes the link records naming `commit` into its existing borg note; whether it changed.
-fn relink(repo: &Path, commit: &str, records: &[Link]) -> Result<bool, String> {
+fn relink(repo: &Path, commit: &str, records: &[Link]) -> Result<bool, NotesError> {
     let Some(mut e) = note_of(repo, commit) else { return Ok(false) };
     if !adopt(&mut e, records) {
         return Ok(false);
@@ -50,7 +50,7 @@ fn link_sides(commits: &[String], records: &[Link]) -> Vec<String> {
 
 /// The excerpts of `text` (reasoning.jsonl) for `commits` written as borg notes with their links,
 /// where the commit exists and has no borg note yet.
-fn restore_excerpts(repo: &Path, text: &str, records: &[Link], commits: &[String]) -> Result<Vec<String>, String> {
+fn restore_excerpts(repo: &Path, text: &str, records: &[Link], commits: &[String]) -> Result<Vec<String>, NotesError> {
     let mut done: Vec<String> = Vec::new();
     for mut e in text.lines().filter_map(|l| serde_json::from_str::<Excerpt>(l).ok()) {
         if e.kind != "reasoning" || !commits.contains(&e.commit) || done.contains(&e.commit) {
@@ -73,7 +73,7 @@ fn restore_excerpts(repo: &Path, text: &str, records: &[Link], commits: &[String
 ///
 /// # Errors
 /// A note git would not write.
-pub fn restore(repo: &Path, store: &Path, commits: &[String]) -> Result<Vec<String>, String> {
+pub fn restore(repo: &Path, store: &Path, commits: &[String]) -> Result<Vec<String>, NotesError> {
     let text = std::fs::read_to_string(store.join("reasoning.jsonl")).unwrap_or_default();
     let records = links::records(&text);
     let mut done = restore_excerpts(repo, &text, &records, commits)?;

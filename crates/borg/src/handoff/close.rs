@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::wal::{Halt, Op, Step, Verb, Who};
-use super::{Claimer, Ctx, Decided, Refs, Target, git, label, log, short, wal};
+use super::{Claimer, Ctx, Decided, HandoffError, MayNotClose, Refs, RemoteFailed, Target, git, label, log, short, wal};
 use crate::{msg, notes, presence, stats};
 
 /// The fields of borg-mesh membership.rs `Membership` the switch needs.
@@ -63,7 +63,7 @@ pub(crate) fn switched_off(home: &Path) -> Option<String> {
 /// Whether `me` may close `h` (`what`: abort, or finish it as done): its offering engineer or session,
 /// the claimer when `claimer` names one, or a member the held membership makes admin or steer; else
 /// why not.
-fn may_close(ctx: &Ctx, h: &log::HandOff, claimer: Option<&log::Event>, what: &str) -> Result<(), String> {
+fn may_close(ctx: &Ctx, h: &log::HandOff, claimer: Option<&log::Event>, what: &'static str) -> Result<(), HandoffError> {
     let me = &ctx.me;
     let o = &h.offer;
     let owner = (!me.engineer.is_empty() && o.engineer.eq_ignore_ascii_case(&me.engineer)) || (o.node == me.node && o.session == me.session);
@@ -76,15 +76,15 @@ fn may_close(ctx: &Ctx, h: &log::HandOff, claimer: Option<&log::Event>, what: &s
         Ok(_) => Ok(()),
         Err(why) => {
             let who = if claimer.is_some() { "the offering engineer, whoever took it," } else { "the offering engineer" };
-            Err(format!("only {who} or a member with the admin or steer role may {what} {}; {why}", o.id))
+            Err(HandoffError::MayNotClose(Box::new(MayNotClose { who, what, id: o.id.to_string(), why })))
         }
     }
 }
 
 /// The reason an abort gives: one line, redacted, cut as a note is (presence.rs `first_line`).
-fn reason(why: Option<&str>) -> Result<String, String> {
+fn reason(why: Option<&str>) -> Result<String, HandoffError> {
     match why.map(str::trim) {
-        Some(w) if w.contains('\n') => Err("--why is one line".into()),
+        Some(w) if w.contains('\n') => Err(HandoffError::WhyLines),
         Some(w) => Ok(notes::redact(&presence::first_line(w))),
         None => Ok(String::new()),
     }
@@ -98,7 +98,7 @@ pub(super) fn abort(ctx: &Ctx, id: &str, why: Option<&str>) -> i32 {
     }
     let why = match reason(why) {
         Ok(w) => w,
-        Err(e) => return super::usage(&e),
+        Err(e) => return super::usage(e),
     };
     super::recover(ctx, Some(id));
     log::derive(&ctx.home, ctx.now);
@@ -162,10 +162,9 @@ fn abort_steps(ctx: &Ctx, h: &log::HandOff, why: &str) -> Result<String, Halt> {
     let id = h.id();
     let arb = &h.offer.repos[0];
     let offering = super::offered_from(&ctx.home, h).map(PathBuf::from).filter(|r| r.is_dir());
-    let super::Reach { root, remote, url } =
-        super::reach(ctx, id, arb, offering.as_deref(), super::Holds::Arbiter, super::Look::Proven).map_err(Halt::Failed)?;
+    let super::Reach { root, remote, url } = super::reach(ctx, id, arb, offering.as_deref(), super::Holds::Arbiter, super::Look::Proven)?;
     let op = Op::begin(&ctx.home, id).map_err(Halt::Io)?;
-    let held = git::ls_remote_all(&root, &url, id).map_err(|e| Halt::Failed(format!("cannot reach {remote} ({e}): nothing aborted")))?;
+    let held = git::ls_remote_all(&root, &url, id).map_err(|source| RemoteFailed::AbortUnreachable { remote: remote.clone(), source })?;
     let leaf = |l: &str| held.iter().find(|(k, _)| k == l).map(|(_, v)| v.clone());
     let (taken, aborted) = (leaf("taken"), leaf("abort"));
     if held.is_empty() {
@@ -190,8 +189,7 @@ fn abort_steps(ctx: &Ctx, h: &log::HandOff, why: &str) -> Result<String, Halt> {
     let refs = Refs::of(id);
     let (parent, brief, leaf) = match &after {
         None => {
-            git::fetch(&root, &url, &[&refs.state, &refs.brief])
-                .map_err(|e| Halt::Failed(format!("cannot fetch the offer from {remote} ({e}): nothing aborted")))?;
+            git::fetch(&root, &url, &[&refs.state, &refs.brief]).map_err(|source| RemoteFailed::AbortFetch { remote: remote.clone(), source })?;
             (git::rev_parse(&root, &refs.state).unwrap_or_default(), git::rev_parse(&root, &refs.brief).unwrap_or_default(), "taken")
         }
         Some(v) => (v.clone(), super::claimer(&root, &url, id, v).map(|c| c.brief).unwrap_or_default(), "abort"),
@@ -231,7 +229,10 @@ fn abort_steps(ctx: &Ctx, h: &log::HandOff, why: &str) -> Result<String, Halt> {
             super::fence::refresh(&ctx.home);
             super::end(&op, why)
         }
-        Decided::Missing => super::end(&op, format!("{remote} refused the abort ({}): nothing aborted", pushed.err().unwrap_or_default())),
+        Decided::Missing => match pushed {
+            Err(e) => super::end(&op, format!("{remote} refused the abort ({e}): nothing aborted")),
+            Ok(()) => super::end(&op, format!("{remote} refused the abort (): nothing aborted")),
+        },
     }
 }
 
@@ -350,8 +351,11 @@ fn clear(ctx: &Ctx, h: &log::HandOff, op: &Op, leaves: &[&str]) -> Result<Vec<St
             left.push(notes::redact(&r.remote));
             continue;
         };
-        let held = git::ls_remote_all(&root, &url, id)
-            .map_err(|e| Halt::Failed(format!("cannot reach {remote} of {} ({e}): run it again once it answers", r.name)))?;
+        let held = git::ls_remote_all(&root, &url, id).map_err(|source| RemoteFailed::ClearUnreachable {
+            remote: remote.clone(),
+            repo: r.name.to_string(),
+            source,
+        })?;
         let refs: Vec<(String, String)> = held
             .into_iter()
             .filter(|(leaf, _)| leaves.is_empty() || leaves.contains(&leaf.as_str()))
@@ -359,7 +363,7 @@ fn clear(ctx: &Ctx, h: &log::HandOff, op: &Op, leaves: &[&str]) -> Result<Vec<St
             .collect();
         if !refs.is_empty() {
             let moves: Vec<(&str, &str, &str)> = refs.iter().map(|(r, s)| ("", r.as_str(), s.as_str())).collect();
-            git::leased(&root, &url, &moves).map_err(|e| Halt::Failed(format!("{remote} of {} refused deleting the hand-off refs ({e})", r.name)))?;
+            git::leased(&root, &url, &moves).map_err(|source| RemoteFailed::ClearRefused { remote: remote.clone(), repo: r.name.to_string(), source })?;
         }
         op.log(Step::Cleared { repo: i })?;
     }

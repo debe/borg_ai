@@ -442,12 +442,16 @@ pub fn evaluate(outcomes: &[Outcome]) -> Report {
         .iter()
         .map(|k| {
             let of = rows.iter().filter(|r| r.knob == k.name);
-            let mut best = of.clone().find(|r| r.value == k.current).expect("the grid holds the current value");
-            for r in of {
-                if r.est.value.unwrap_or(f64::NEG_INFINITY) > best.est.value.unwrap_or(f64::NEG_INFINITY) {
-                    best = r;
-                }
-            }
+            let value = |r: &Row| r.est.value.unwrap_or(f64::NEG_INFINITY);
+            // The current value's row (the grid holds it) stays best unless another is strictly better.
+            let current_row = of.clone().find(|r| r.value == k.current);
+            // `>` as the old loop compared: a NaN estimate never replaces the best, nor is it replaced.
+            let best = of.fold(current_row, |best, r| match best {
+                Some(b) if value(r) > value(b) => Some(r),
+                None => Some(r),
+                b => b,
+            });
+            let Some(best) = best else { return Pick { knob: k.name, current: k.current, best: k.current, clears: false } };
             let clears = best.value != k.current && current.value.is_some_and(|c| best.est.value.is_some() && best.est.lo > c);
             Pick { knob: k.name, current: k.current, best: best.value, clears }
         })

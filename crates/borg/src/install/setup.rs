@@ -53,7 +53,7 @@ pub struct Opts {
 
 impl Opts {
     /// Sets `flag` from the arguments after it; how many of them it took.
-    fn set(&mut self, flag: &str, rest: &[&str]) -> Result<usize, String> {
+    fn set(&mut self, flag: &str, rest: &[&str]) -> Result<usize, SetupError> {
         let values: Vec<String> = rest.iter().take_while(|a| !a.starts_with("--")).map(|a| (*a).to_string()).collect();
         match flag {
             "--yes" | "-y" => self.yes = true,
@@ -61,8 +61,8 @@ impl Opts {
             "--private" => self.private = Some(values.clone()),
             "--paths" => self.paths.clone_from(&values),
             _ => {
-                let slot = self.value(flag).ok_or(format!("unknown flag {flag}"))?;
-                *slot = Some(values.first().ok_or(format!("{flag} needs a value"))?.clone());
+                let slot = self.value(flag).ok_or_else(|| SetupError::UnknownFlag { flag: flag.to_string() })?;
+                *slot = Some(values.first().ok_or_else(|| SetupError::NeedsValue { flag: flag.to_string() })?.clone());
                 return Ok(1);
             }
         }
@@ -81,34 +81,34 @@ impl Opts {
     }
 
     /// Flags that only make sense together.
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), SetupError> {
         if self.team.is_some() && self.join.is_some() {
-            return Err("--team founds a collective, --join joins one: not both".into());
+            return Err(SetupError::TeamAndJoin);
         }
         if !self.paths.is_empty() && self.team.is_none() && self.join.is_none() {
-            return Err("--paths names a team collective's repos: with --team or --join".into());
+            return Err(SetupError::PathsAlone);
         }
         if self.yes && self.team.is_some() && self.paths.is_empty() {
-            return Err("--yes --team NAME needs --paths DIR...: a team collective without repo directories routes no repo".into());
+            return Err(SetupError::TeamWithoutPaths);
         }
         self.values()
     }
 
     /// The values: a relay only for a founded collective, an http(s) one; a ticket that looks like one.
-    fn values(&self) -> Result<(), String> {
+    fn values(&self) -> Result<(), SetupError> {
         if self.relay.is_some() && self.team.is_none() {
-            return Err("--relay is the founded collective's (--team); a joiner gets it from the ticket".into());
+            return Err(SetupError::RelayWithoutTeam);
         }
         self.join.as_deref().map_or(Ok(()), collectives::ticket)?;
         self.relay.as_deref().map_or(Ok(None), collectives::relay_value).map(drop)
     }
 }
 
-fn parse(args: &[&str]) -> Result<Opts, String> {
+fn parse(args: &[&str]) -> Result<Opts, SetupError> {
     let mut o = Opts::default();
     let mut i = 0;
     while let Some(flag) = args.get(i) {
-        i += 1 + o.set(flag, &args[i + 1..])?;
+        i += 1 + o.set(flag, args.get(i + 1..).unwrap_or_default())?;
     }
     o.check()?;
     Ok(o)
@@ -159,7 +159,7 @@ struct Plan {
     services_change: bool,
 }
 
-fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, String> {
+fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, SetupError> {
     let t = o.home.as_deref().map_or_else(Targets::from_env, |h| Targets::under(Path::new(h)));
     ask.heading("1. What is here");
     let found = detect(&t);
@@ -220,7 +220,10 @@ fn detect(t: &Targets) -> Vec<&'static dyn Harness> {
         println!("{:<9} {cli}; {}", h.name(), install::wiring(h, t));
     }
     let spec = std::env::var("BORG_PREDICT_MODEL").ok();
-    println!("{}", runner::availability(spec.as_deref(), &runner::on_path).unwrap_or_else(|e| e));
+    match runner::availability(spec.as_deref(), &runner::on_path) {
+        Ok(m) => println!("{m}"),
+        Err(e) => println!("{e}"),
+    }
     let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
     match learn::engineer(&cwd) {
         e if e.is_empty() => println!("git: no user.email; lessons will name no author (git config --global user.email ...)"),
@@ -237,7 +240,7 @@ fn detect(t: &Targets) -> Vec<&'static dyn Harness> {
 
 /// The harnesses to wire: `--harness` (an unknown name is an error), else the answer (asked again after
 /// an unknown one), by default the installed ones.
-fn harnesses(o: &Opts, ask: &mut Prompt, found: &[&'static dyn Harness]) -> Result<Vec<&'static dyn Harness>, String> {
+fn harnesses(o: &Opts, ask: &mut Prompt, found: &[&'static dyn Harness]) -> Result<Vec<&'static dyn Harness>, SetupError> {
     if let Some(h) = &o.harness {
         println!("wire borg into: {h}");
         return pick(h);
@@ -253,21 +256,28 @@ fn harnesses(o: &Opts, ask: &mut Prompt, found: &[&'static dyn Harness]) -> Resu
 }
 
 /// The harnesses an answer names (`all`, names, `-`), each once.
-fn pick(answer: &str) -> Result<Vec<&'static dyn Harness>, String> {
+fn pick(answer: &str) -> Result<Vec<&'static dyn Harness>, SetupError> {
     let mut out: Vec<&'static dyn Harness> = Vec::new();
     for w in prompt::split(answer) {
-        let hs: Vec<_> = if w == "all" { harness::visible().collect() } else { vec![harness::by_name(&w).ok_or(format!("unknown harness {w:?}"))?] };
+        let hs: Vec<_> = if w == "all" {
+            harness::visible().collect()
+        } else {
+            match harness::by_name(&w) {
+                Some(h) => vec![h],
+                None => return Err(SetupError::UnknownHarness { name: w }),
+            }
+        };
         out.extend(hs.into_iter().filter(|h| !out.iter().any(|o| o.name() == h.name())).collect::<Vec<_>>());
     }
     Ok(out)
 }
 
 /// Step 3: each harness's install plan (hooks or adapter, and the skill); its notes printed now.
-fn wiring(hs: &[&'static dyn Harness], t: &Targets) -> Result<Vec<Wire>, String> {
+fn wiring(hs: &[&'static dyn Harness], t: &Targets) -> Result<Vec<Wire>, SetupError> {
     let bin = install::bin();
     let mut out = Vec::new();
     for &h in hs {
-        let (changes, notes) = install::plan(Action::Install, h, t, &bin).map_err(|e| format!("{}: {e}", h.name()))?;
+        let (changes, notes) = install::plan(Action::Install, h, t, &bin).map_err(|source| SetupError::Wiring { harness: h.name(), source })?;
         for n in &notes {
             println!("{}: {n}", h.name());
         }
@@ -339,6 +349,88 @@ fn verify(o: &Opts, warns: &[String], mesh: Option<&Mesh>, services: bool) -> i3
     code
 }
 
+/// Why `borg setup` stops: a flag, an answer, the config it would extend, or a harness's wiring.
+/// Nothing is written once one is found (the plan comes first). The Display is the text `borg setup`
+/// prints.
+#[derive(Debug, thiserror::Error)]
+pub enum SetupError {
+    #[error("unknown flag {flag}")]
+    UnknownFlag { flag: String },
+    #[error("{flag} needs a value")]
+    NeedsValue { flag: String },
+    #[error("--team founds a collective, --join joins one: not both")]
+    TeamAndJoin,
+    #[error("--paths names a team collective's repos: with --team or --join")]
+    PathsAlone,
+    #[error("--yes --team NAME needs --paths DIR...: a team collective without repo directories routes no repo")]
+    TeamWithoutPaths,
+    #[error("--relay is the founded collective's (--team); a joiner gets it from the ticket")]
+    RelayWithoutTeam,
+    #[error("{ticket:?} is not a mesh ticket: they start with BORG1 (`borg mesh invite` prints one)")]
+    Ticket { ticket: String },
+    #[error("relay {relay:?}: an http(s) URL of an iroh-relay, disabled, or default")]
+    Relay { relay: String },
+    #[error("unknown harness {name:?}")]
+    UnknownHarness { name: String },
+    /// A harness's install plan failed.
+    #[error("{harness}: {source}")]
+    Wiring {
+        harness: &'static str,
+        #[source]
+        source: install::InstallError,
+    },
+    /// The existing collectives config cannot be read.
+    #[error("{}: cannot read ({source})", path.display())]
+    ConfigRead {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The existing collectives config does not load: setup never rewrites a broken one.
+    #[error("{0}: fix it first (`borg doctor`); setup never rewrites a broken config")]
+    ConfigBroken(#[source] collective::ConfigError),
+    #[error("{}: {source}", path.display())]
+    ConfigJson {
+        path: std::path::PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{}: not a JSON object", path.display())]
+    ConfigNotObject { path: std::path::PathBuf },
+    #[error("collectives is not a list")]
+    CollectivesNotList,
+    #[error("collective {name:?} is already listed with \"share\": {share:?}: choose another name")]
+    OtherShare { name: String, share: collective::Share },
+    #[error("collective {name:?} is already listed with {key} {listed}, not {asked}: change it in collectives.json first")]
+    OtherSetting { name: String, key: &'static str, listed: String, asked: String },
+    /// The config setup would write cannot be rendered.
+    #[error(transparent)]
+    Render(serde_json::Error),
+    /// The config setup would write does not parse back.
+    #[error("the new {} would be invalid: {source}", path.display())]
+    NewJson {
+        path: std::path::PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The config setup would write fails `Config::check`.
+    #[error("the new {} would be invalid: {source}", path.display())]
+    NewInvalid {
+        path: std::path::PathBuf,
+        #[source]
+        source: collective::ConfigError,
+    },
+    /// A repo directory cannot be made absolute.
+    #[error("{path}: {source}")]
+    Dir {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path}: not a directory")]
+    NotADir { path: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,10 +445,10 @@ mod tests {
         assert!(parse(&["--paths", "~/w"]).is_err());
         assert!(parse(&["--join", "BORG1X", "--relay", "disabled"]).is_err());
         assert!(parse(&["--team", "a", "--relay", "relay.corp"]).is_err());
-        assert!(parse(&["--yes", "--team", "a"]).unwrap_err().contains("--paths"), "--yes founds no team without repos");
-        assert!(parse(&["--join", "notaticket"]).unwrap_err().contains("BORG1"));
-        assert!(parse(&["--team"]).unwrap_err().contains("needs a value"));
-        assert!(parse(&["--bogus"]).unwrap_err().contains("unknown flag"));
+        assert!(parse(&["--yes", "--team", "a"]).unwrap_err().to_string().contains("--paths"), "--yes founds no team without repos");
+        assert!(parse(&["--join", "notaticket"]).unwrap_err().to_string().contains("BORG1"));
+        assert!(parse(&["--team"]).unwrap_err().to_string().contains("needs a value"));
+        assert!(parse(&["--bogus"]).unwrap_err().to_string().contains("unknown flag"));
     }
 
     #[test]

@@ -14,7 +14,8 @@ use std::net::SocketAddr;
 
 use iroh::{EndpointAddr, PublicKey, RelayMode, RelayUrl};
 
-use crate::from_hex;
+use crate::identity::IdentityError;
+use crate::{HexError, from_hex};
 
 pub const ENV: &str = "BORG_RELAY";
 
@@ -30,12 +31,19 @@ pub enum Relay {
 
 impl Relay {
     /// `BORG_RELAY` if set, else the collective's setting, else `default`.
-    pub fn choose(configured: Option<&str>) -> Result<Relay, String> {
+    ///
+    /// # Errors
+    /// The setting is no relay setting (`parse`).
+    pub fn choose(configured: Option<&str>) -> Result<Relay, AddrError> {
         let env = std::env::var(ENV).ok().filter(|v| !v.trim().is_empty());
         Relay::parse(env.as_deref().or(configured).unwrap_or("default"))
     }
 
-    pub fn parse(s: &str) -> Result<Relay, String> {
+    /// `default`, `disabled` or comma-separated relay URLs.
+    ///
+    /// # Errors
+    /// A URL that is no http(s) URL.
+    pub fn parse(s: &str) -> Result<Relay, AddrError> {
         match s.trim() {
             "" | "default" | "n0" => Ok(Relay::Default),
             "disabled" | "off" | "none" => Ok(Relay::Disabled),
@@ -61,15 +69,15 @@ impl Relay {
     }
 }
 
-fn relay_url(u: &str) -> Result<RelayUrl, String> {
+fn relay_url(u: &str) -> Result<RelayUrl, AddrError> {
     if !(u.starts_with("https://") || u.starts_with("http://")) {
-        return Err(format!("relay {u:?}: expected \"default\", \"disabled\" or an http(s) URL"));
+        return Err(AddrError::NotRelay { url: u.into() });
     }
-    u.parse().map_err(|e| format!("relay {u:?}: {e}"))
+    u.parse().map_err(|source| AddrError::RelayUrl { url: u.into(), source })
 }
 
 /// One hint: a direct address or a relay URL. `None` for something nobody could dial.
-fn hint(h: &str) -> Option<Result<Hint, String>> {
+fn hint(h: &str) -> Option<Result<Hint, AddrError>> {
     let h = h.trim();
     if h.is_empty() {
         return None;
@@ -78,9 +86,9 @@ fn hint(h: &str) -> Option<Result<Hint, String>> {
         return Some(relay_url(h).map(Hint::Relay));
     }
     Some(match h.parse::<SocketAddr>() {
-        Ok(a) if a.ip().is_unspecified() || a.port() == 0 => Err(format!("{h}: not an address a peer can dial")),
+        Ok(a) if a.ip().is_unspecified() || a.port() == 0 => Err(AddrError::Undialable { hint: h.into() }),
         Ok(a) => Ok(Hint::Direct(a)),
-        Err(e) => Err(format!("bad address {h}: {e}")),
+        Err(source) => Err(AddrError::Address { hint: h.into(), source }),
     })
 }
 
@@ -100,7 +108,10 @@ impl std::fmt::Display for Hint {
 }
 
 /// Parses comma-separated hints; an empty string is no hint.
-pub fn hints(s: &str) -> Result<Vec<Hint>, String> {
+///
+/// # Errors
+/// A hint that is neither a dialable `ip:port` nor an http(s) URL.
+pub fn hints(s: &str) -> Result<Vec<Hint>, AddrError> {
     s.split(',').filter_map(hint).collect()
 }
 
@@ -117,19 +128,29 @@ pub struct Target {
 
 impl Target {
     /// `<key>`, `<key>@<ip:port>` or `<key>@<hint>,<hint>...`.
-    pub fn parse(s: &str) -> Result<Target, String> {
+    ///
+    /// # Errors
+    /// The key is no key, or a hint does not parse (`hints`).
+    pub fn parse(s: &str) -> Result<Target, AddrError> {
         let (key, rest) = s.split_once('@').unwrap_or((s, ""));
         crate::identity::check_key(key)?;
         Ok(Target { key: key.into(), hints: hints(rest)? })
     }
 
-    pub fn id(&self) -> Result<PublicKey, String> {
-        PublicKey::from_bytes(&from_hex::<32>(&self.key)?).map_err(|e| e.to_string())
+    /// The key as iroh names the node.
+    ///
+    /// # Errors
+    /// The key is no hex of 32 bytes, or no ed25519 point.
+    pub fn id(&self) -> Result<PublicKey, AddrError> {
+        PublicKey::from_bytes(&from_hex::<32>(&self.key)?).map_err(AddrError::PublicKey)
     }
 
     /// The iroh address: the key, the hints, and the relays a self-hosted setting names (members of
     /// one company share them). Refused when relays are off and no direct address is known.
-    pub fn endpoint_addr(&self, relay: &Relay) -> Result<EndpointAddr, String> {
+    ///
+    /// # Errors
+    /// The key is no key (`id`), or relays are disabled and no direct address is known.
+    pub fn endpoint_addr(&self, relay: &Relay) -> Result<EndpointAddr, AddrError> {
         let mut a = EndpointAddr::new(self.id()?);
         for h in &self.hints {
             a = match h {
@@ -144,7 +165,7 @@ impl Target {
             }
         }
         if *relay == Relay::Disabled && a.ip_addrs().next().is_none() {
-            return Err(format!("no direct address for {}: relays are disabled, give <key>@<ip:port>", self.key));
+            return Err(AddrError::NoDirect { key: self.key.as_str().into() });
         }
         Ok(a)
     }
@@ -154,6 +175,35 @@ impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.hints.is_empty() { write!(f, "{}", self.key) } else { write!(f, "{}@{}", self.key, join_hints(&self.hints)) }
     }
+}
+
+/// Why a relay setting, a hint or a dial target does not parse.
+#[derive(Debug, thiserror::Error)]
+pub enum AddrError {
+    #[error("relay {url:?}: expected \"default\", \"disabled\" or an http(s) URL")]
+    NotRelay { url: Box<str> },
+    #[error("relay {url:?}: {source}")]
+    RelayUrl {
+        url: Box<str>,
+        #[source]
+        source: iroh::RelayUrlParseError,
+    },
+    #[error("{hint}: not an address a peer can dial")]
+    Undialable { hint: Box<str> },
+    #[error("bad address {hint}: {source}")]
+    Address {
+        hint: Box<str>,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    #[error("no direct address for {key}: relays are disabled, give <key>@<ip:port>")]
+    NoDirect { key: Box<str> },
+    #[error(transparent)]
+    Key(#[from] IdentityError),
+    #[error(transparent)]
+    Hex(#[from] HexError),
+    #[error(transparent)]
+    PublicKey(iroh::KeyParsingError),
 }
 
 #[cfg(test)]
@@ -180,7 +230,7 @@ mod tests {
         let t = Target::parse(KEY).unwrap();
         assert!(t.hints.is_empty());
         assert!(t.endpoint_addr(&Relay::Default).is_ok(), "the key alone: address lookup finds it");
-        assert!(t.endpoint_addr(&Relay::Disabled).unwrap_err().contains("relays are disabled"));
+        assert!(t.endpoint_addr(&Relay::Disabled).unwrap_err().to_string().contains("relays are disabled"));
         let old = Target::parse(&format!("{KEY}@10.0.0.5:7878")).unwrap();
         assert_eq!(old.hints, vec![Hint::Direct("10.0.0.5:7878".parse().unwrap())]);
         assert_eq!(old.to_string(), format!("{KEY}@10.0.0.5:7878"));
@@ -188,6 +238,10 @@ mod tests {
         let a = both.endpoint_addr(&Relay::Default).unwrap();
         assert_eq!((a.ip_addrs().count(), a.relay_urls().count()), (1, 1));
         assert_eq!(Target::parse(&both.to_string()).unwrap(), both);
+        assert_eq!(Target::parse(&format!("{KEY}@0.0.0.0:7")).unwrap_err().to_string(), "0.0.0.0:7: not an address a peer can dial");
+        assert_eq!(Relay::parse("ftp://x").unwrap_err().to_string(), "relay \"ftp://x\": expected \"default\", \"disabled\" or an http(s) URL");
+        let none = Target { key: KEY.into(), hints: Vec::new() }.endpoint_addr(&Relay::Disabled).unwrap_err();
+        assert_eq!(none.to_string(), format!("no direct address for {KEY}: relays are disabled, give <key>@<ip:port>"));
         assert!(Target::parse(&format!("{KEY}@0.0.0.0:7878")).is_err());
         assert!(Target::parse("nokey@10.0.0.5:1").is_err());
     }

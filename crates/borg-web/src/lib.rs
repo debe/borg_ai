@@ -69,7 +69,11 @@ struct Pick {
 }
 
 /// Every collective on this machine, and the one `dir` routes to (else the first).
-pub fn minds(dir: &str) -> Result<(Vec<Mind>, String), String> {
+///
+/// # Errors
+///
+/// The collective config exists but cannot be read or parsed (`collective::load`).
+pub fn minds(dir: &str) -> Result<(Vec<Mind>, String), collective::ConfigError> {
     let cfg = collective::load()?;
     let base = learn::home();
     let minds: Vec<Mind> = install::collectives(cfg.as_ref(), &base)

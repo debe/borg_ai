@@ -2,6 +2,9 @@
 //! collective's store as BORG_HOME) records the session's strong review → fix findings as episodes,
 //! unless `BORG_REVIEW_FIX=off`, from the runs of the drone's harness (`BORG_HARNESS`). No test makes a model call (BORG_LEARN_MODEL=off, fake `claude` on PATH).
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::path::Path;

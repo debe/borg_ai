@@ -18,7 +18,7 @@
 use std::path::Path;
 
 use super::wal::{Halt, Op, Step};
-use super::{BRIEF_FILE, Ctx, Refs, STATE_FILE, git, log, wal};
+use super::{BRIEF_FILE, Ctx, Refs, RemoteFailed, STATE_FILE, git, log, wal};
 
 /// Refreshes the open offer `h` of the session `ctx` runs as, when one of its repos moved; says
 /// nothing (it runs in the background) unless the remote put it back after a take.
@@ -106,7 +106,7 @@ fn steps(ctx: &Ctx, id: &str, op: &Op, o: &super::Offered, now: &[Now]) -> Resul
     let meta = super::metadata(ctx, id, plans, &snaps);
     let files: [(&str, &[u8]); 2] = [(BRIEF_FILE, &brief_text), (STATE_FILE, &meta)];
     // On the arbiter's state as the remote will hold it: its new one when it moved, else the published one.
-    let brief = git::brief_commit(arb, &now[0].snap.state, &files, &format!("borg hand-off {id}: the brief\n")).map_err(Halt::Failed)?;
+    let brief = git::brief_commit(arb, &now[0].snap.state, &files, &format!("borg hand-off {id}: the brief\n"))?;
     op.log(Step::Brief { sha: brief.as_str().into() })?;
     // The arbiter last: until its state and brief move, a take sees the offer as it was.
     let mut order: Vec<usize> = moved.iter().copied().filter(|&i| i != 0).collect();
@@ -162,8 +162,7 @@ fn restore(ctx: &Ctx, id: &str, op: &Op) -> Result<(), Halt> {
     let refs = Refs::of(id);
     let brief = mine.iter().find_map(|s| if let Step::Brief { sha } = s { Some(sha.to_string()) } else { None });
     let (arb, url) = (Path::new(plans[0].root.as_ref()), plans[0].url.as_ref());
-    let held =
-        git::ls_remote(arb, url, &refs.taken).map_err(|e| Halt::Failed(format!("cannot ask {} yet ({e}): put back once it answers", plans[0].remote)))?;
+    let held = git::ls_remote(arb, url, &refs.taken).map_err(|source| RemoteFailed::RestoreUnreachable { remote: plans[0].remote.to_string(), source })?;
     // What each ref goes back to: the claim's (its states, its parent for an older claim; its brief).
     let claimed = held.as_deref().and_then(|v| {
         let c = super::claimer(arb, url, id, v)?;
@@ -178,7 +177,7 @@ fn restore(ctx: &Ctx, id: &str, op: &Op) -> Result<(), Halt> {
             continue;
         }
         let root = Path::new(p.root.as_ref());
-        let held = git::ls_remote_all(root, &p.url, id).map_err(|e| Halt::Failed(format!("cannot ask {} yet ({e}): put back once it answers", p.remote)))?;
+        let held = git::ls_remote_all(root, &p.url, id).map_err(|source| RemoteFailed::RestoreUnreachable { remote: p.remote.to_string(), source })?;
         let at = |leaf: &str| held.iter().find(|(l, _)| l == leaf).map(|(_, v)| v.clone());
         let new = mine.iter().find_map(|s| match s {
             Step::Snapshot { repo, state, .. } if *repo == i => Some(state.to_string()),
@@ -200,7 +199,7 @@ fn restore(ctx: &Ctx, id: &str, op: &Op) -> Result<(), Halt> {
         }
         if !moves.is_empty() {
             let m: Vec<(&str, &str, &str)> = moves.iter().map(|(s, d, e)| (s.as_str(), d.as_str(), e.as_str())).collect();
-            git::leased(root, &p.url, &m).map_err(|e| Halt::Failed(format!("cannot put back the refresh of {} ({e})", p.name)))?;
+            git::leased(root, &p.url, &m).map_err(|source| RemoteFailed::RestoreRefused { repo: p.name.to_string(), source })?;
         }
         op.log(Step::Restored { repo: i })?;
     }
@@ -223,7 +222,7 @@ pub(super) fn recover(ctx: &Ctx, id: &str, op: &Op) -> Result<String, Halt> {
     let restored = mine.iter().any(|s| matches!(s, Step::Restored { .. }));
     let arb = &plans[0];
     let held = git::ls_remote(Path::new(arb.root.as_ref()), &arb.url, &git::remote_ref(id, "taken"))
-        .map_err(|e| Halt::Failed(format!("cannot ask {} yet ({e}): finished once it answers", arb.remote)))?;
+        .map_err(|source| RemoteFailed::RecoverUnreachable { remote: arb.remote.to_string(), source })?;
     if held.is_none() && read_back && began.contains(&0) && !restored {
         super::publish(ctx, id, op)?;
         return Ok("published the refresh (every repo it pushed reads back)".into());

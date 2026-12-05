@@ -3,6 +3,9 @@
 //! [`M1_DEFERRED`] aside), and `harness::ALL` is the one table of harness names (M2). Every harness module
 //! is in it, and docs/harnesses.md names every answer key only an adapter gets.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 
 use regex::Regex;

@@ -217,12 +217,15 @@ fn verdict(text: &str) -> &'static str {
 /// Gives `l` (the latest version in the store `home`) the reach `to`: personal for `me` alone (kept in
 /// this store's [`PERSONAL_FILE`], the team version withdrawn), a new version for repo, nothing for the
 /// team. A lesson that is not provably `me`'s alone (`only`) is never re-sorted: an error, nothing written.
-pub fn apply_one(home: &Path, l: &Lesson, to: &str, me: &str) -> Result<(), String> {
+///
+/// # Errors
+/// A lesson not `me`'s alone, or a store that cannot be written.
+pub fn apply_one(home: &Path, l: &Lesson, to: &str, me: &str) -> Result<(), ReachError> {
     match to {
-        PERSONAL | REPO if !only(&l.engineers, me) => Err(format!("{} is not yours alone (another engineer or none recorded): it stays with the team", l.id)),
+        PERSONAL | REPO if !only(&l.engineers, me) => Err(ReachError::NotYours { id: l.id.as_str().into() }),
         PERSONAL => write(home, &Placed::Personal { lesson: Box::new(Lesson { reach: PERSONAL.into(), ..l.clone() }), withdraw: Some(Box::new(tombstone(l))) })
-            .map_err(|e| e.to_string()),
-        REPO => append_jsonl(&home.join("lessons.jsonl"), &Lesson { version: l.version + 1, reach: REPO.into(), ..l.clone() }).map_err(|e| e.to_string()),
+            .map_err(at(home)),
+        REPO => append_jsonl(&home.join("lessons.jsonl"), &Lesson { version: l.version + 1, reach: REPO.into(), ..l.clone() }).map_err(at(home)),
         _ => Ok(()),
     }
 }
@@ -234,10 +237,13 @@ fn me() -> String {
 
 /// Applies the answer to a reach question (queen.rs `answer`), as the engineer working here. Under the
 /// store's write fence from the read of the lesson to its new lines (as `apply`).
-pub fn answer(store: &Path, e: &crate::queen::Entry, text: &str) -> Result<(), String> {
-    let _fence = crate::fence::around(&store.join("lessons.jsonl")).map_err(|e| e.to_string())?;
-    let id = e.evidence.first().and_then(|x| x.strip_prefix("lesson ")).ok_or("this question names no lesson")?;
-    let l = crate::learn::lessons(&store.join("lessons.jsonl")).into_iter().find(|l| l.id == id).ok_or(format!("lesson {id} is not in this collective"))?;
+///
+/// # Errors
+/// The fence not taken, a question naming no lesson of this store, or `apply_one`'s.
+pub fn answer(store: &Path, e: &crate::queen::Entry, text: &str) -> Result<(), ReachError> {
+    let _fence = crate::fence::around(&store.join("lessons.jsonl"))?;
+    let id = e.evidence.first().and_then(|x| x.strip_prefix("lesson ")).ok_or(ReachError::NoLesson)?;
+    let l = crate::learn::lessons(&store.join("lessons.jsonl")).into_iter().find(|l| l.id == id).ok_or_else(|| ReachError::Missing { id: id.into() })?;
     apply_one(store, &l, verdict(text), &me())
 }
 
@@ -343,11 +349,14 @@ pub struct Applied {
 /// Applies a plan to the store `home` as `me`: confident personal verdicts become personal, confident
 /// repo verdicts are scoped, unsure ones become queen questions; team verdicts change nothing. A lesson
 /// that is no `candidate` (now) is skipped, whatever the plan says.
-pub fn apply(home: &Path, plan: &[Verdict], me: &str, now: i64) -> Result<Applied, String> {
+///
+/// # Errors
+/// The fence not taken, or a lesson or queen question that cannot be written.
+pub fn apply(home: &Path, plan: &[Verdict], me: &str, now: i64) -> Result<Applied, ReachError> {
     // The store's write fence (fence.rs) from the read of the lessons to the last line written from
     // them (new versions, personal copies, queen questions quoting them): an erase never runs between,
     // so no lesson it erases comes back.
-    let _fence = crate::fence::around(&home.join("lessons.jsonl")).map_err(|e| e.to_string())?;
+    let _fence = crate::fence::around(&home.join("lessons.jsonl"))?;
     let lessons = crate::learn::lessons(&home.join("lessons.jsonl"));
     let mut done = Applied::default();
     for v in plan {
@@ -370,7 +379,7 @@ pub fn apply(home: &Path, plan: &[Verdict], me: &str, now: i64) -> Result<Applie
                     _ => TEAM_OPTION.to_string(),
                 };
                 let e = crate::queen::Entry {
-                    id: format!("q{}", &key[..8]),
+                    id: format!("q{}", key.get(..8).unwrap_or(&key)),
                     decision_key: key,
                     kind: crate::queen::Kind::Reach,
                     question: format!("Who should hear this lesson? \"{}\"", crate::stats::excerpt(&l.question, crate::queen::QUOTE_CHARS)),
@@ -390,13 +399,38 @@ pub fn apply(home: &Path, plan: &[Verdict], me: &str, now: i64) -> Result<Applie
                     dismissed_ms: None,
                     payload: None,
                 };
-                if crate::queen::seed(home, &e).map_err(|e| e.to_string())? {
+                if crate::queen::seed(home, &e).map_err(at(home))? {
                     done.asked += 1;
                 }
             }
         }
     }
     Ok(done)
+}
+
+/// Why a reach was not applied. The text is the cause's own: `borg reach: <it>`.
+#[derive(Debug, thiserror::Error)]
+pub enum ReachError {
+    #[error("{id} is not yours alone (another engineer or none recorded): it stays with the team")]
+    NotYours { id: Box<str> },
+    #[error("this question names no lesson")]
+    NoLesson,
+    #[error("lesson {id} is not in this collective")]
+    Missing { id: Box<str> },
+    #[error(transparent)]
+    Fence(#[from] crate::fence::FenceError),
+    /// A write to the store `home` failed (a fence refusal included).
+    #[error("{source}")]
+    Write {
+        home: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// `ReachError::Write` for a failed write to the store `home`.
+fn at(home: &Path) -> impl FnOnce(std::io::Error) -> ReachError + '_ {
+    move |source| ReachError::Write { home: home.to_path_buf(), source }
 }
 
 /// `borg reach [--plan FILE] [--apply] [--jobs N]`: the cleanup of a store's lessons by reach (module doc).

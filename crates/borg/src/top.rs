@@ -247,7 +247,10 @@ pub fn acknowledge(home: &Path, cwd: &str, shown: &[&Message], done: &mut HashSe
 /// the messages read on every node. A shell naming sessions `caller` cannot tell apart is a session's
 /// too. Every collective's drones count, not only those of the one acknowledged in: opencode's shell
 /// names its session only through the drone of its pid, which may be another collective's.
-pub fn engineer_looks<'a>(caller: impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, String>, mut drones: impl Iterator<Item = &'a [Drone]>) -> bool {
+pub fn engineer_looks<'a>(
+    caller: impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, msg::MsgError>,
+    mut drones: impl Iterator<Item = &'a [Drone]>,
+) -> bool {
     drones.all(|ds| matches!(caller(ds), Ok(None)))
 }
 
@@ -377,50 +380,40 @@ pub fn resolve<'a>(drones: &'a [Drone], target: &str) -> Result<Option<&'a Drone
     match labelled.as_slice() {
         [d] => return Ok(Some(d)),
         [] => {}
-        more => return Err(Miss::Other(format!("{target:?} names {} drones: give the number (`borg top`)", more.len()))),
+        more => return Err(Miss::Labels { target: target.into(), n: more.len() }),
     }
     let first = t.split_whitespace().next().unwrap_or_default();
     let number = first.parse::<usize>().ok().or_else(|| NUMBERS.iter().position(|w| w.eq_ignore_ascii_case(first)).map(|i| i + 1));
     if let Some(n) = number {
-        return drones
-            .iter()
-            .find(|d| d.number == n)
-            .map(Some)
-            .ok_or_else(|| Miss::Other(format!("no drone {target}: there are {} (`borg top`)", drones.len())));
+        return drones.iter().find(|d| d.number == n).map(Some).ok_or_else(|| Miss::Number { target: target.into(), n: drones.len() });
     }
     let hits: Vec<&Drone> = drones.iter().filter(|d| d.p.session == t || (t.len() >= 4 && d.p.session.starts_with(t))).collect();
     if hits.is_empty() {
-        return Err(Miss::Nobody(format!("no drone or session {target:?} (`borg top`)")));
+        return Err(Miss::Nobody { target: target.into() });
     }
-    pick(hits, target).map_err(Miss::Other)
+    pick(hits, target)
 }
 
-/// Why `resolve` names no drone, with the reason to print.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why `resolve` names no drone; `target` is the word as given.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Miss {
     /// No label, number or session matches: the word may name someone else (msg.rs `person`).
-    Nobody(String),
-    /// More than one drone matches, or a number past the drones.
-    Other(String),
-}
-
-impl std::fmt::Display for Miss {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Miss::Nobody(why) | Miss::Other(why) => f.write_str(why),
-        }
-    }
-}
-
-impl From<Miss> for String {
-    fn from(m: Miss) -> String {
-        m.to_string()
-    }
+    #[error("no drone or session {target:?} (`borg top`)")]
+    Nobody { target: Box<str> },
+    /// `n` drones show the label.
+    #[error("{target:?} names {n} drones: give the number (`borg top`)")]
+    Labels { target: Box<str>, n: usize },
+    /// A number past the `n` drones.
+    #[error("no drone {target}: there are {n} (`borg top`)")]
+    Number { target: Box<str>, n: usize },
+    /// An id or prefix that matches `n` sessions, none of them preferred (`pick`).
+    #[error("{target:?} names {n} sessions: give the number or more of the session id (`borg top`)")]
+    Sessions { target: Box<str>, n: usize },
 }
 
 /// The one of `hits` (sessions an id or prefix matches) that `target` names: live over ended, then this
 /// machine's over a member's.
-fn pick<'a>(mut hits: Vec<&'a Drone>, target: &str) -> Result<Option<&'a Drone>, String> {
+fn pick<'a>(mut hits: Vec<&'a Drone>, target: &str) -> Result<Option<&'a Drone>, Miss> {
     if hits.iter().any(|d| d.state != State::Ended) {
         hits.retain(|d| d.state != State::Ended);
     }
@@ -429,7 +422,7 @@ fn pick<'a>(mut hits: Vec<&'a Drone>, target: &str) -> Result<Option<&'a Drone>,
     }
     match hits.as_slice() {
         [d] => Ok(Some(d)),
-        _ => Err(format!("{target:?} names {} sessions: give the number or more of the session id (`borg top`)", hits.len())),
+        _ => Err(Miss::Sessions { target: target.into(), n: hits.len() }),
     }
 }
 
@@ -1350,7 +1343,7 @@ pub fn version_line<'a>(stores: impl IntoIterator<Item = &'a Path>, checked: Opt
 }
 
 /// The collectives to show: the one `dir` routes to, or every one on this machine.
-fn routes(dir: Option<&str>) -> Result<Vec<Route>, String> {
+fn routes(dir: Option<&str>) -> Result<Vec<Route>, TopError> {
     let cfg = collective::load()?;
     let base = learn::home();
     Ok(match dir {
@@ -1361,7 +1354,10 @@ fn routes(dir: Option<&str>) -> Result<Vec<Route>, String> {
 
 /// Every collective to show with its drones, and the line on borg itself over them (`version_line`,
 /// over every collective `dir` routes to, shown or not) (top_live.rs).
-pub fn gather(dir: Option<&str>, now: i64) -> Result<(Vec<crate::top_live::Coll>, Option<String>), String> {
+///
+/// # Errors
+/// `TopError::Config` when the collectives config cannot be read.
+pub fn gather(dir: Option<&str>, now: i64) -> Result<(Vec<crate::top_live::Coll>, Option<String>), TopError> {
     let mut out = Vec::new();
     let routes = routes(dir)?;
     let stores: Vec<&Path> = routes
@@ -1395,7 +1391,7 @@ pub fn gather(dir: Option<&str>, now: i64) -> Result<(Vec<crate::top_live::Coll>
 }
 
 /// The printed screen, with the line on borg itself first (`version_line`; not in `--json`).
-fn screen(dir: Option<&str>, json_out: bool, now: i64) -> Result<String, String> {
+fn screen(dir: Option<&str>, json_out: bool, now: i64) -> Result<String, TopError> {
     let routes = routes(dir)?;
     let text = screen_of(&routes, dir.is_some(), &engineer_dir(dir), msg::caller, json_out, now);
     let stores = routes.iter().filter_map(|r| match r {
@@ -1416,7 +1412,7 @@ fn screen_of(
     routes: &[Route],
     one: bool,
     cwd: &str,
-    caller: impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, String>,
+    caller: impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, msg::MsgError>,
     json_out: bool,
     now: i64,
 ) -> String {
@@ -1496,6 +1492,13 @@ pub fn main(args: &[&str]) -> i32 {
 fn usage(why: &str) -> i32 {
     eprintln!("borg top: {why}\nusage: borg top [--once] [--json] [--dir DIR]");
     2
+}
+
+/// Why `borg top` shows nothing: the collectives config cannot be read.
+#[derive(Debug, thiserror::Error)]
+pub enum TopError {
+    #[error(transparent)]
+    Config(#[from] collective::ConfigError),
 }
 
 #[cfg(test)]
@@ -2374,7 +2377,10 @@ corp (team): 3 drone(s), 2 active, 1 remote
 
     /// The calling session msg.rs `caller` tells from a shell whose session variables are `sessions` and
     /// harness pids `pids` (its own `pick`), whatever the shell running the tests sets.
-    fn shell(sessions: Vec<(String, &'static str)>, pids: Vec<(u32, &'static str)>) -> impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, String> {
+    fn shell(
+        sessions: Vec<(String, &'static str)>,
+        pids: Vec<(u32, &'static str)>,
+    ) -> impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, msg::MsgError> {
         move |ds| msg::pick(sessions.clone(), &pids, ds)
     }
 
@@ -2719,6 +2725,14 @@ corp (team): 3 drone(s), 2 active, 1 remote
         assert!(resolve(&ds, "all").unwrap().is_none());
         assert!(resolve(&ds, "Four").is_err());
         assert!(resolve(&ds, "zzzz").is_err());
+        // The misses keep the text borg printed when they were strings.
+        assert_eq!(resolve(&ds, "Four").unwrap_err().to_string(), "no drone Four: there are 3 (`borg top`)");
+        assert_eq!(resolve(&ds, "zzzz").unwrap_err(), Miss::Nobody { target: "zzzz".into() });
+        assert_eq!(resolve(&ds, "zzzz").unwrap_err().to_string(), "no drone or session \"zzzz\" (`borg top`)");
+        assert_eq!(
+            Miss::Sessions { target: "ab\"c".into(), n: 2 }.to_string(),
+            "\"ab\\\"c\" names 2 sessions: give the number or more of the session id (`borg top`)"
+        );
         assert!(resolve(&ds, "aa").is_err(), "too short a prefix");
         assert!(["collective", "local"].iter().all(|w| resolve(&ds, w).unwrap().is_none()));
         assert_eq!(resolve(&ds, "bbbb").unwrap().unwrap().p.session, "bbbb2222-y", "nothing here matches: the member's");

@@ -338,6 +338,10 @@ pub fn synced(home: &Path) -> std::collections::BTreeMap<String, i64> {
 /// every claim for as long). One small write to a temp file, then a rename: a reader never sees half
 /// of it. `serve` and a one-shot `borg mesh sync` take no lock between them: one may drop the other's
 /// newer entry, which only makes a claim wait for the next session.
+///
+/// # Errors
+///
+/// The record cannot be written (the temp file or the rename).
 pub fn note_synced(home: &Path, key: &str, ms: i64) -> std::io::Result<()> {
     let mut all = synced(home);
     if all.get(key).is_some_and(|&held| held >= ms && held <= crate::learn::now_ms()) {
@@ -348,6 +352,10 @@ pub fn note_synced(home: &Path, key: &str, ms: i64) -> std::io::Result<()> {
 }
 
 /// Drops `key`'s record (its last dial failed): no claim waits on it until a session completes again.
+///
+/// # Errors
+///
+/// The record cannot be written (the temp file or the rename).
 pub fn forget_synced(home: &Path, key: &str) -> std::io::Result<()> {
     let mut all = synced(home);
     if all.remove(key).is_none() {
@@ -363,8 +371,10 @@ fn write_synced(home: &Path, all: &std::collections::BTreeMap<String, i64>) -> s
 /// One small write to a temp file, then a rename: a reader never sees half of `p`.
 pub(crate) fn write_mesh<T: Serialize>(home: &Path, p: &Path, all: &T) -> std::io::Result<()> {
     std::fs::create_dir_all(home.join("mesh"))?;
-    let tmp = p.with_extension(format!("{}.tmp", std::process::id())); // a one-shot `borg mesh sync` beside `serve`
-    std::fs::write(&tmp, serde_json::to_string(all).unwrap_or_default())?;
+    // Pid and a per-process count: a one-shot `borg mesh sync` beside `serve`, and the daemon's
+    // concurrent sessions with several peers, each write their own temporary file.
+    let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), crate::facts::next_write()));
+    std::fs::write(&tmp, serde_json::to_string(all).map_err(std::io::Error::from)?)?;
     std::fs::rename(&tmp, p)
 }
 
@@ -386,6 +396,10 @@ pub fn reads(home: &Path) -> std::collections::BTreeMap<String, u8> {
 
 /// Records that `key`'s node reads message lines up to format `v`; no write when that is known (a
 /// session completes every minute or so).
+///
+/// # Errors
+///
+/// The record cannot be written (`write_mesh`).
 pub fn note_reads(home: &Path, key: &str, v: u8) -> std::io::Result<()> {
     let mut all = reads(home);
     if all.get(key) == Some(&v) {
@@ -398,6 +412,10 @@ pub fn note_reads(home: &Path, key: &str, v: u8) -> std::io::Result<()> {
 /// Keeps only the reads records of keys `keep` still allows, as `retain_mismatches` keeps theirs: a
 /// removed member's record misleads nothing (msg.rs `unread_on` counts the held members alone), but no
 /// session with it would ever replace it.
+///
+/// # Errors
+///
+/// The record cannot be written (`write_mesh`).
 pub fn retain_reads(home: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<()> {
     let mut all = reads(home);
     let before = all.len();

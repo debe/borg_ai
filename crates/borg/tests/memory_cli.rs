@@ -5,6 +5,9 @@
 //! label. A temp BORG_CONFIG and either BORG_MATCH=bm25 or a fake `claude` on PATH: no real model call,
 //! no real store.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

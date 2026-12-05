@@ -32,6 +32,11 @@ fn classify(name: &str, input: &Value, cwd: &str) -> Kind {
     }
 }
 
+/// Reads the Claude Code transcript at `path` into a `Session`.
+///
+/// # Errors
+///
+/// The transcript cannot be opened or read.
 pub fn parse(path: &Path) -> std::io::Result<Session> {
     let file = std::fs::File::open(path)?;
     let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

@@ -1,5 +1,8 @@
 //! The binary's command line: `--version` prints and exits, it never starts the server.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::process::{Command, Stdio};
 
 #[test]

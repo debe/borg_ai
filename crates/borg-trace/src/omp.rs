@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::{Event, Harness, Kind, Session, approx_tokens, parse_ts};
 
 /// File headers inside omp's patch format: `[src/x.rs#06FE]` or `*** Update File: src/x.rs`.
-static PATCH_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^(?:\[([^\]#\n]+)(?:#[^\]\n]*)?\]|\*\*\* (?:Update|Add) File: (.+))$").unwrap());
+/// A pattern that failed to build finds no headers; the edit then falls back to its `path`.
+static PATCH_FILE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?m)^(?:\[([^\]#\n]+)(?:#[^\]\n]*)?\]|\*\*\* (?:Update|Add) File: (.+))$").ok());
 
 fn local_path(cwd: &str, p: &str) -> Option<String> {
     let p = p.strip_prefix("local://").unwrap_or(p);
@@ -34,7 +35,8 @@ fn classify(name: &str, args: &Value, cwd: &str) -> Vec<Kind> {
         "edit" => {
             let patch = s("input").or_else(|| s("_input")).unwrap_or_default();
             let mut files: Vec<Kind> = PATCH_FILE
-                .captures_iter(patch)
+                .iter()
+                .flat_map(|r| r.captures_iter(patch))
                 .filter_map(|c| c.get(1).or_else(|| c.get(2)))
                 .filter_map(|m| local_path(cwd, m.as_str().trim()))
                 .map(|path| Kind::Edit { path })
@@ -49,6 +51,11 @@ fn classify(name: &str, args: &Value, cwd: &str) -> Vec<Kind> {
     }
 }
 
+/// Parse one omp session file; lines that are not JSON are skipped.
+///
+/// # Errors
+///
+/// The session file cannot be opened.
 pub fn parse(path: &Path) -> std::io::Result<Session> {
     let file = std::fs::File::open(path)?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -139,6 +146,11 @@ pub fn parse(path: &Path) -> std::io::Result<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        assert!(PATCH_FILE.is_some());
+    }
 
     #[test]
     fn patch_files() {

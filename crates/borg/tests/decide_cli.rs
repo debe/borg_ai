@@ -5,6 +5,9 @@
 //! the same check takes the fixed rule and hands it over, and a record it does write says why. The fake `claude`
 //! of tests/common: no real model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::path::{Path, PathBuf};

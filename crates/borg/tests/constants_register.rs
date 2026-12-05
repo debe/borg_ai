@@ -3,6 +3,9 @@
 //! doc comment starts with its kind is in the register. A row whose files are not in this checkout (an
 //! evaluation kept local) is skipped.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 
 /// The kinds a doc comment starts with (the register's "Kinds").

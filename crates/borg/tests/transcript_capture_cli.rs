@@ -3,6 +3,9 @@
 //! end (`borg learn --session`) reads its whole transcript, and `BORG_TRANSCRIPT_CAPTURE=off` records
 //! nothing. No model call (the model CLI on `PATH` is a stub that fails), no network.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

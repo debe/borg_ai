@@ -66,7 +66,10 @@ pub fn outgoing(home: &Path, me: &Identity, now: i64) -> Vec<Remote> {
 
 /// Keeps the verified, admitted, fresh records of `got` that are newer than what this node holds.
 /// Returns how many were new.
-pub fn receive(home: &Path, m: &Membership, me: &str, got: Vec<Remote>, now: i64) -> Result<usize, String> {
+///
+/// # Errors
+/// The presence file cannot be written.
+pub fn receive(home: &Path, m: &Membership, me: &str, got: Vec<Remote>, now: i64) -> Result<usize, LiveError> {
     let mut held: BTreeMap<(String, String), Remote> = presence::remote(home, now).into_iter().map(|r| ((r.key.clone(), r.p.session.clone()), r)).collect();
     let mut new = 0;
     for mut r in got.into_iter().take(MAX_RECEIVED) {
@@ -89,13 +92,32 @@ pub fn receive(home: &Path, m: &Membership, me: &str, got: Vec<Remote>, now: i64
     held.retain(|(key, _), _| m.role_of(key).is_some());
     if new > 0 || held.len() != before {
         let p = presence::remote_path(home);
-        std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
+        let dir = identity::dir(home);
+        std::fs::create_dir_all(&dir).map_err(|source| LiveError::Dir { path: dir, source })?;
         let tmp = p.with_extension("jsonl.tmp");
         let text: String = held.values().map(|r| format!("{}\n", serde_json::to_string(r).unwrap_or_default())).collect();
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))?;
+        std::fs::write(&tmp, text).map_err(|source| LiveError::File { path: tmp.clone(), source })?;
+        std::fs::rename(&tmp, &p).map_err(|source| LiveError::File { path: p, source })?;
     }
     Ok(new)
+}
+
+/// Why the presence received could not be kept (`receive`).
+#[derive(Debug, thiserror::Error)]
+pub enum LiveError {
+    /// The store's mesh directory `path` cannot be created. The Display is the OS's text alone.
+    #[error("{source}")]
+    Dir {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    File {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[cfg(test)]
@@ -140,8 +162,8 @@ mod tests {
         assert!(!sent[0].p.prompt.contains("ghp_abc"), "redacted before it leaves: {}", sent[0].p.prompt);
         assert_eq!(sent[0].p.pid, None);
 
-        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now), Ok(1));
-        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now), Ok(0), "nothing newer");
+        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now).ok(), Some(1));
+        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now).ok(), Some(0), "nothing newer");
         let held = presence::remote(&b, now);
         assert_eq!((held.len(), held[0].key.clone()), (1, alice.public()));
 
@@ -149,13 +171,13 @@ mod tests {
         forged.p.prompt = "something else".into();
         let eve = Identity::load_or_create(&d.join("e")).unwrap();
         let strangers = own(&a, &eve, now);
-        assert_eq!(receive(&b, &m, &bob.public(), [vec![forged], strangers].concat(), now), Ok(0), "bad signature, unknown key");
-        assert_eq!(receive(&b, &m, &bob.public(), outgoing(&a, &alice, now + PRUNE_MS + 100), now + PRUNE_MS + 100), Ok(0), "stale");
+        assert_eq!(receive(&b, &m, &bob.public(), [vec![forged], strangers].concat(), now).ok(), Some(0), "bad signature, unknown key");
+        assert_eq!(receive(&b, &m, &bob.public(), outgoing(&a, &alice, now + PRUNE_MS + 100), now + PRUNE_MS + 100).ok(), Some(0), "stale");
         // Bob relays alice's record to carol unchanged; it still verifies.
         let relayed = outgoing(&b, &bob, now);
         assert!(relayed.iter().any(|r| r.key == alice.public()));
         let c = d.join("c");
-        assert_eq!(receive(&c, &m, "carol", relayed, now), Ok(1));
+        assert_eq!(receive(&c, &m, "carol", relayed, now).ok(), Some(1));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -177,7 +199,7 @@ mod tests {
         assert_eq!((machine.borg.as_ref(), machine.handoff), (env!("CARGO_PKG_VERSION"), borg::handoff::PROTOCOL));
         assert_eq!(machine.host, borg::names::hostname(), "it names its host (borg names.rs)");
         assert_eq!(machine.names, [presence::Named { email: "a@x".into(), name: "Ann Example".into() }], "and its drones' engineers");
-        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now), Ok(1));
+        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now).ok(), Some(1));
         assert_eq!(presence::remote(&b, now)[0].machine(), Some(machine.clone()), "and still verifies");
         let names = borg::names::Book::load(&b, now);
         assert_eq!((names.display("a@x"), names.host(&alice.public())), ("Ann Example".to_string(), borg::names::hostname()), "named on the member's side");
@@ -187,7 +209,7 @@ mod tests {
         newer.msig = alice.sign(&machine_body(&newer.p, &text));
         newer.machine = Some(text);
         let n = d.join("n");
-        assert_eq!(receive(&n, &m, &bob.public(), vec![newer.clone()], now), Ok(1));
+        assert_eq!(receive(&n, &m, &bob.public(), vec![newer.clone()], now).ok(), Some(1));
         let held = &presence::remote(&n, now)[0];
         assert_eq!((held.machine.as_deref(), held.machine()), (newer.machine.as_deref(), Some(machine.clone())), "kept as sent, read as known");
         // A version without machine records: the old fields alone, which verify.
@@ -200,14 +222,14 @@ mod tests {
             })
             .collect();
         let c = d.join("c");
-        assert_eq!(receive(&c, &m, &bob.public(), old, now), Ok(1));
+        assert_eq!(receive(&c, &m, &bob.public(), old, now).ok(), Some(1));
         assert_eq!(presence::remote(&c, now)[0].machine, None);
         let mut forged = sent[0].clone();
         forged.machine =
             forged.machine.map(|t| t.replacen("\"clones\":[]", &format!("\"clones\":[{{\"url\":\"{}\",\"name\":\"secret\"}}]", "0".repeat(32)), 1));
         assert_ne!(forged.machine, sent[0].machine);
         let e = d.join("e");
-        assert_eq!(receive(&e, &m, &bob.public(), vec![forged], now), Ok(1), "the presence verifies");
+        assert_eq!(receive(&e, &m, &bob.public(), vec![forged], now).ok(), Some(1), "the presence verifies");
         assert_eq!(presence::remote(&e, now)[0].machine, None, "the changed machine record does not");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -224,8 +246,8 @@ mod tests {
         let now = 1_000_000;
         presence::write(&a, &p("s1", now + borg::msg::SKEW_MS, "ahead")).unwrap();
         let sent = outgoing(&a, &alice, now);
-        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now), Ok(1), "as far ahead as the skew");
-        assert_eq!(receive(&c, &m, &bob.public(), sent, now - 1), Ok(0), "one ms further");
+        assert_eq!(receive(&b, &m, &bob.public(), sent.clone(), now).ok(), Some(1), "as far ahead as the skew");
+        assert_eq!(receive(&c, &m, &bob.public(), sent, now - 1).ok(), Some(0), "one ms further");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -245,8 +267,8 @@ mod tests {
         let mut stranger = sent[0].clone();
         stranger.key = "not-a-member".into();
         let flood = [vec![stranger; MAX_RECEIVED], sent.clone()].concat();
-        assert_eq!(receive(&b, &m, &bob.public(), flood, now), Ok(0), "the valid record comes after the cap");
-        assert_eq!(receive(&b, &m, &bob.public(), sent, now), Ok(1), "on its own it is taken");
+        assert_eq!(receive(&b, &m, &bob.public(), flood, now).ok(), Some(0), "the valid record comes after the cap");
+        assert_eq!(receive(&b, &m, &bob.public(), sent, now).ok(), Some(1), "on its own it is taken");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

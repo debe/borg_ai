@@ -159,7 +159,9 @@ fn words(s: &str) -> Vec<String> {
             out.push(String::new());
         }
         prev_lower = c.is_lowercase() || c.is_ascii_digit();
-        out.last_mut().expect("pushed").extend(c.to_lowercase());
+        if let Some(w) = out.last_mut() {
+            w.extend(c.to_lowercase());
+        }
     }
     out.retain(|w| !w.is_empty());
     out

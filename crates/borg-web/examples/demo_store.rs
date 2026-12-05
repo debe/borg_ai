@@ -18,6 +18,9 @@
 //! This machine shows by the system's hostname. To name it too, run the page in a UTS namespace of its
 //! own: `unshare --user --map-root-user --uts sh -c 'hostname unimatrix-01; exec borg-web …'`.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

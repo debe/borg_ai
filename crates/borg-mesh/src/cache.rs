@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use borg::follow::{Follow, Read, follow, whole};
 
 use crate::identity::Identity;
-use crate::lines::{self, Hash, Snapshot};
+use crate::lines::{self, Hash, LinesError, Snapshot};
 use crate::membership::Membership;
 use crate::origin::{self, Index, Origin, Stamped};
 use crate::recon::{self, Fp, Key};
@@ -261,13 +261,16 @@ impl Cache {
 
     /// Appends the `incoming` lines the log at `path` lacks, then settles it (lines.rs `merge`, which
     /// reads it whole): its snapshot says which lines are new, and is extended by them.
-    pub fn merge(&self, path: &Path, incoming: &[String]) -> Result<usize, String> {
+    ///
+    /// # Errors
+    /// The store's write fence refused, or the log cannot be written.
+    pub fn merge(&self, path: &Path, incoming: &[String]) -> Result<usize, CacheError> {
         if incoming.is_empty() {
             return Ok(0);
         }
         // The snapshot read, the append and the settle under the store's write fence (borg fence.rs):
         // no erase runs between what the snapshot says the log holds and the lines written from it.
-        let _fence = borg::fence::around(path).map_err(|e| e.to_string())?;
+        let _fence = borg::fence::around(path)?;
         let new: Vec<&String> = {
             let log = self.log(path);
             let mut seen = HashSet::new();
@@ -292,13 +295,16 @@ impl Cache {
     /// Makes the winning version of every versioned record of the log at `path` the last line for its id
     /// (lines.rs `settle`), from its snapshot: only the lines appended since the last settle are read for
     /// their versions. The snapshot is then extended by what was appended.
-    pub fn settle(&self, path: &Path) -> Result<(), String> {
+    ///
+    /// # Errors
+    /// The store's write fence refused, or the log cannot be written.
+    pub fn settle(&self, path: &Path) -> Result<(), CacheError> {
         if lines::log_name(path) == lines::ABSORBED {
             return Ok(());
         }
         // Under the store's write fence (borg fence.rs): the winners re-appended come from a snapshot
         // of the log as it is, never from one an erase rewrote meanwhile.
-        let _fence = borg::fence::around(path).map_err(|e| e.to_string())?;
+        let _fence = borg::fence::around(path)?;
         let mut logs = lock(&self.logs);
         let mut s = self.fresh(logs.remove(path), path);
         self.decided_settled.add(s.settles_on());
@@ -311,16 +317,19 @@ impl Cache {
             _ => s,
         };
         logs.insert(path.to_path_buf(), s);
-        wrote.map(|_| ())
+        wrote.map(|_| ()).map_err(CacheError::from)
     }
 
     /// Stamps every line of `logs` in the store `home` that has no origin record yet as `me`'s, at `now`:
     /// the records written per log in hash order, each line once (origin.rs `stamp`). A log is looked at
     /// only past where it was last stamped, while neither it nor the index was read whole since.
-    pub fn stamp<'l>(&self, home: &Path, me: &Identity, logs: &'l [PathBuf], now: i64) -> Result<Stamped<'l>, String> {
+    ///
+    /// # Errors
+    /// The store's write fence refused, or the records cannot be written.
+    pub fn stamp<'l>(&self, home: &Path, me: &Identity, logs: &'l [PathBuf], now: i64) -> Result<Stamped<'l>, CacheError> {
         // The store's write fence (borg fence.rs) from the logs' read to the records' append: no record
         // is written for a line an erase removed meanwhile.
-        let _fence = borg::fence::shared(home).map_err(|e| e.to_string())?;
+        let _fence = borg::fence::shared(home)?;
         let index = self.origins(home);
         let (mut new, mut grown, mut fresh, mut done) = (Vec::new(), Vec::new(), BTreeSet::new(), Vec::new());
         for log in logs {
@@ -410,10 +419,24 @@ impl Cache {
 
     /// Appends `records` to the store's origins (origin.rs `append`) and extends the index by them, which
     /// it returns.
-    pub fn record<'o>(&self, home: &Path, records: impl IntoIterator<Item = &'o Origin>) -> Result<Arc<Index>, String> {
+    ///
+    /// # Errors
+    /// The store's write fence refused, or the records cannot be written (origin.rs `append`).
+    pub fn record<'o>(&self, home: &Path, records: impl IntoIterator<Item = &'o Origin>) -> Result<Arc<Index>, CacheError> {
         origin::append(home, records)?;
         Ok(self.origins(home))
     }
+}
+
+/// Why a write through the cache failed (`Cache::merge`, `settle`, `stamp`, `record`).
+#[derive(Debug, thiserror::Error)]
+pub enum CacheError {
+    /// The store's write fence refused (an erase holds it) or could not be taken.
+    #[error(transparent)]
+    Fence(#[from] borg::fence::FenceError),
+    /// The log or the origin records cannot be written.
+    #[error(transparent)]
+    Lines(#[from] LinesError),
 }
 
 #[cfg(test)]

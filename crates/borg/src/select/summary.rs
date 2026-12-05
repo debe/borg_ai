@@ -1443,6 +1443,10 @@ fn tail(mut f: &std::fs::File, at: u64) -> Option<String> {
 }
 
 /// Writes `s` as the cache beside `lessons`: a temp file, then a rename, so a reader never sees half.
+///
+/// # Errors
+///
+/// The fence refuses (`std::io::ErrorKind::ResourceBusy`), the summary cannot be encoded, or the temp file or the rename fails.
 pub fn save(lessons: &Path, s: &Summary) -> std::io::Result<()> {
     let target = cache_path(lessons);
     // Under the store's write fence (fence.rs): an erase deletes this cache, never while it is saved.

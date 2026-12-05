@@ -94,14 +94,18 @@ impl Hooks {
         e
     }
 
-    pub fn parse(&self, text: Option<&str>) -> Result<Map<String, Value>, String> {
-        let file = &self.file;
+    /// The config's top-level object; an empty or missing config is an empty one.
+    ///
+    /// # Errors
+    ///
+    /// [`WiringError::Json`] or [`WiringError::NotObject`] when `text` is no JSON object.
+    pub fn parse(&self, text: Option<&str>) -> Result<Map<String, Value>, WiringError> {
         match text.filter(|t| !t.trim().is_empty()) {
             None => Ok(Map::new()),
             Some(t) => match serde_json::from_str(t) {
                 Ok(Value::Object(m)) => Ok(m),
-                Ok(_) => Err(format!("{file} is not a JSON object")),
-                Err(e) => Err(format!("{file} is not valid JSON ({e}); fix it first, nothing was changed")),
+                Ok(_) => Err(WiringError::NotObject { file: self.file.clone() }),
+                Err(source) => Err(WiringError::Json { file: self.file.clone(), source }),
             },
         }
     }
@@ -132,22 +136,23 @@ impl Hooks {
     ///
     /// `bin` must be named `borg`: that basename is how [`Hooks::recognise`] knows its own hooks, so a
     /// binary named otherwise would be duplicated on every install and never removed by uninstall.
-    pub fn install(&self, text: Option<&str>, bin: &Path) -> Result<Option<String>, String> {
+    ///
+    /// # Errors
+    ///
+    /// `bin` not named `borg`, or a config that is no JSON object or whose `hooks` are not shaped as
+    /// the harness reads them.
+    pub fn install(&self, text: Option<&str>, bin: &Path) -> Result<Option<String>, WiringError> {
         if !named_borg(bin) {
-            return Err(format!(
-                "{} is not named borg, so its hooks could not be recognised again (duplicates, no uninstall); point BORG_BIN at a binary named borg (a symlink will do)",
-                bin.display()
-            ));
+            return Err(WiringError::NotNamedBorg { bin: bin.to_path_buf() });
         }
-        let file = &self.file;
         let mut m = self.parse(text)?;
         let orig = m.clone();
         let hooks = m.entry("hooks").or_insert_with(|| json!({}));
-        let Some(hooks) = hooks.as_object_mut() else { return Err(format!("{file}: \"hooks\" is not an object")) };
+        let Some(hooks) = hooks.as_object_mut() else { return Err(WiringError::HooksNotObject { file: self.file.clone() }) };
         for (event, ev) in self.events {
             let want = self.entry(bin, ev);
             let groups = hooks.entry(*event).or_insert_with(|| json!([]));
-            let Some(groups) = groups.as_array_mut() else { return Err(format!("{file}: hooks.{event} is not an array")) };
+            let Some(groups) = groups.as_array_mut() else { return Err(WiringError::EventNotArray { file: self.file.clone(), event }) };
             let ours: Vec<Value> = groups
                 .iter()
                 .flat_map(|g| g.get("hooks").and_then(Value::as_array).cloned().unwrap_or_default())
@@ -187,7 +192,11 @@ impl Hooks {
 
     /// The config without borg's hooks (`Ok(None)`: there were none; `Ok(Some(None))`: nothing else
     /// was in it, so the file goes). An event list or `hooks` object that only borg filled goes with them.
-    pub fn uninstall(&self, text: Option<&str>) -> Result<Option<Option<String>>, String> {
+    ///
+    /// # Errors
+    ///
+    /// A config that is no JSON object ([`Hooks::parse`]).
+    pub fn uninstall(&self, text: Option<&str>) -> Result<Option<Option<String>>, WiringError> {
         if text.is_none() {
             return Ok(None);
         }
@@ -250,6 +259,29 @@ impl Hooks {
     pub fn missing(&self, wired: &[(&'static str, PathBuf)]) -> Vec<&'static str> {
         self.events.iter().map(|(_, e)| *e).filter(|e| !wired.iter().any(|(x, _)| x == e)).collect()
     }
+}
+
+/// Why borg's hooks cannot be merged into, or taken out of, a harness's config (`file`): nothing is
+/// changed then.
+#[derive(Debug, thiserror::Error)]
+pub enum WiringError {
+    #[error("{file} is not a JSON object")]
+    NotObject { file: String },
+    #[error("{file} is not valid JSON ({source}); fix it first, nothing was changed")]
+    Json {
+        file: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error(
+        "{} is not named borg, so its hooks could not be recognised again (duplicates, no uninstall); point BORG_BIN at a binary named borg (a symlink will do)",
+        bin.display()
+    )]
+    NotNamedBorg { bin: PathBuf },
+    #[error("{file}: \"hooks\" is not an object")]
+    HooksNotObject { file: String },
+    #[error("{file}: hooks.{event} is not an array")]
+    EventNotArray { file: String, event: &'static str },
 }
 
 #[cfg(test)]
@@ -337,5 +369,21 @@ mod tests {
         assert_eq!(down["hooks"].as_object().unwrap().keys().collect::<Vec<_>>(), ["SimStart"], "{down}");
         assert_eq!(k.missing(&k.wired(Some(&old))), Vec::<&str>::new(), "a retired hook is never missing");
         assert_eq!((k.leftover(Some(&old)), k.leftover(Some(&k.install(Some(&old), Path::new("/b/borg")).unwrap().unwrap()))), (vec!["start"], vec![]));
+    }
+
+    /// Each refusal keeps its text, and nothing is merged: a binary not named borg, a config that is
+    /// no object, invalid JSON, or hooks of another shape.
+    #[test]
+    fn refusals_name_the_file_and_what_is_wrong() {
+        let sim = Hooks::of(&crate::harness::sim::Sim).unwrap();
+        let e = sim.install(None, Path::new("/b/borg-dev")).unwrap_err();
+        assert!(matches!(e, WiringError::NotNamedBorg { .. }) && e.to_string().starts_with("/b/borg-dev is not named borg"), "{e}");
+        assert_eq!(sim.install(Some("[]"), Path::new("/b/borg")).unwrap_err().to_string(), "hooks.json is not a JSON object");
+        let e = sim.uninstall(Some("{ nope")).unwrap_err();
+        assert!(matches!(e, WiringError::Json { .. }) && e.to_string().ends_with("; fix it first, nothing was changed"), "{e}");
+        assert_eq!(sim.install(Some(r#"{"hooks": []}"#), Path::new("/b/borg")).unwrap_err().to_string(), r#"hooks.json: "hooks" is not an object"#);
+        let (event, _) = sim.events[0];
+        let bad = format!(r#"{{"hooks": {{"{event}": {{}}}}}}"#);
+        assert_eq!(sim.install(Some(&bad), Path::new("/b/borg")).unwrap_err().to_string(), format!("hooks.json: hooks.{event} is not an array"));
     }
 }

@@ -17,6 +17,7 @@ borg-trace = { path = "../borg-trace", version = "=0.13.0" }
 borg = { package = "borg-ai", path = "../borg", version = "=0.13.0" }
 serde_json.workspace = true
 regex.workspace = true
+thiserror.workspace = true
 # the research binaries in src/bin scan transcripts in parallel
 rayon.workspace = true
 # sandbox-exec: the sandbox dies with its caller (PR_SET_PDEATHSIG)

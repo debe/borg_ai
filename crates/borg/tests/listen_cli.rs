@@ -5,6 +5,9 @@
 //! PATH; the hooks name a stand-in harness process tied to the test's life (`host`). Every wait is on an event (an exit, a line, a file the waiter writes) under a generous guard,
 //! never a sleep as the assertion; every waiter ends on a signal a user sends, or by itself. No model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

@@ -22,7 +22,7 @@ use std::path::Path;
 use borg::follow::{self, Follow, Held, Mark};
 use borg::jsonl::Scalar;
 
-use crate::cache::Cache;
+use crate::cache::{Cache, CacheError};
 
 /// The logs a mesh syncs, relative to the collective's store.
 ///
@@ -362,27 +362,59 @@ pub fn digest(set: &BTreeMap<Hash, String>) -> Hash {
 /// were new. Nothing new, nothing to do: the log is neither read again nor settled, as appending
 /// nothing leaves its order as it was (a quarantine, the other rewrite, settles itself). The log read
 /// whole: a node merges through its cache (cache.rs `Cache::merge`).
-pub fn merge(path: &Path, incoming: &[String]) -> Result<usize, String> {
+///
+/// # Errors
+/// The store's write fence refused, or the log cannot be written (`Cache::merge`).
+pub fn merge(path: &Path, incoming: &[String]) -> Result<usize, CacheError> {
     Cache::default().merge(path, incoming)
 }
 
 /// Appends `lines` to `path`, each on a line of its own (a newline first when the file ends without one),
 /// under the store's write fence (borg fence.rs): an erase never runs during it.
-pub(crate) fn append(path: &Path, lines: &[impl AsRef<str>]) -> Result<(), String> {
+pub(crate) fn append(path: &Path, lines: &[impl AsRef<str>]) -> Result<(), LinesError> {
     if lines.is_empty() {
         return Ok(());
     }
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(d).map_err(|source| LinesError::Dir { path: d.to_path_buf(), source })?;
     }
-    let _fence = borg::fence::around(path).map_err(|e| e.to_string())?;
+    let _fence = borg::fence::around(path)?;
     let mut out = String::from(if ends_open(path) { "\n" } else { "" });
     for l in lines {
         out.push_str(l.as_ref());
         out.push('\n');
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(at(path))?;
+    f.write_all(out.as_bytes()).map_err(at(path))
+}
+
+/// Why lines could not be appended to a log (`append`, origin.rs `append`).
+#[derive(Debug, thiserror::Error)]
+pub enum LinesError {
+    /// The log's directory `path` cannot be created. The Display is the OS's text alone.
+    #[error("{source}")]
+    Dir {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The store's write fence refused (an erase holds it) or could not be taken.
+    #[error(transparent)]
+    Fence(#[from] borg::fence::FenceError),
+    #[error("{}: {source}", path.display())]
+    File {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// A record that does not serialise (origin.rs `append`).
+    #[error("origin record does not serialise: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// [`LinesError::File`] at `path`, for `map_err`.
+pub(crate) fn at(path: &Path) -> impl FnOnce(std::io::Error) -> LinesError + '_ {
+    move |source| LinesError::File { path: path.to_path_buf(), source }
 }
 
 /// Whether the file at `path` ends without a newline: its last byte alone is read.
@@ -397,7 +429,10 @@ fn ends_open(path: &Path) -> bool {
 /// Not the absorbs (`ABSORBED`): an absorb names its lesson's `id` and `version`, but it is no version
 /// of a record, and borg folds every line of that log whatever their order. The log read whole: a node
 /// settles through its cache (cache.rs `Cache::settle`), which reads only what was appended since.
-pub fn settle(path: &Path) -> Result<(), String> {
+///
+/// # Errors
+/// The store's write fence refused, or the log cannot be written (`Cache::settle`).
+pub fn settle(path: &Path) -> Result<(), CacheError> {
     Cache::default().settle(path)
 }
 
@@ -498,7 +533,7 @@ mod tests {
         let mut stale: Vec<(&String, String)> =
             winner.iter().filter(|(id, (r, _))| last.get(*id) != Some(&r.1)).map(|(id, (_, l))| (id, l.to_string())).collect();
         stale.sort();
-        append(path, &stale.iter().map(|(_, l)| l).collect::<Vec<_>>())
+        append(path, &stale.iter().map(|(_, l)| l).collect::<Vec<_>>()).map_err(|e| e.to_string())
     }
 
     /// Versioned lines at the edges `settle` decides: ties, duplicate keys, ids and versions of every
@@ -689,6 +724,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A log directory that cannot be created names it in the error, and prints the OS's text alone.
+    #[test]
+    fn a_directory_that_cannot_be_created_keeps_its_path() {
+        let d = tmp("dir-error");
+        let file = d.join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let err = append(&file.join("sub").join("log.jsonl"), &["{}"]).unwrap_err();
+        let LinesError::Dir { path, source } = &err else { panic!("{err:?}") };
+        assert_eq!(*path, file.join("sub"));
+        assert_eq!(err.to_string(), source.to_string(), "the Display is the OS's text, as before");
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// `local` is this machine's sessions: its line never travels; `collective` (written `all`) does.

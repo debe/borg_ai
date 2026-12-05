@@ -4,6 +4,9 @@
 //! (`blocking_fake`) where a test needs the call to stay open: no test makes a real model call, and every
 //! test lets its checks end on their own before it removes its store.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::path::Path;

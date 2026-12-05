@@ -415,9 +415,10 @@ impl Record {
         }
     }
 
-    fn save(&self, base: &Path) -> Result<(), String> {
-        let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        crate::update::write_atomic(&Self::path(base), text.as_bytes()).map_err(|e| format!("{}: {e}", Self::path(base).display()))
+    fn save(&self, base: &Path) -> Result<(), ServiceError> {
+        let text = serde_json::to_string(self)?;
+        let path = Self::path(base);
+        crate::update::write_atomic(&path, text.as_bytes()).map_err(|source| ServiceError::Write { path, source })
     }
 }
 
@@ -489,9 +490,14 @@ fn locating() -> Vec<(&'static str, String)> {
 
 impl<'a> Host<'a> {
     /// This machine's, from the environment; why there is none (no manager borg knows, no HOME).
-    pub fn from_env(run: Run<'a>) -> Result<Host<'a>, String> {
-        let backend = Backend::native().ok_or_else(|| format!("no user service manager borg knows on {}", std::env::consts::OS))?;
-        let home = PathBuf::from(var("HOME").ok_or("HOME is not set")?);
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::NoManager`] on a system without one borg knows, [`ServiceError::NoHome`]
+    /// without HOME.
+    pub fn from_env(run: Run<'a>) -> Result<Host<'a>, ServiceError> {
+        let backend = Backend::native().ok_or(ServiceError::NoManager { os: std::env::consts::OS })?;
+        let home = PathBuf::from(var("HOME").ok_or(ServiceError::NoHome)?);
         let dir = match backend {
             Backend::Systemd => var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from).join("systemd/user"),
             Backend::Launchd => home.join("Library/LaunchAgents"),
@@ -527,29 +533,25 @@ impl<'a> Host<'a> {
     }
 
     /// Whether the manager answers here, for this HOME; why not.
-    fn reach(&self) -> Result<(), String> {
-        let by_hand = "run `borg mesh serve` and `borg web` by hand";
+    fn reach(&self) -> Result<(), ServiceError> {
         if !self.session {
-            return Err(format!("no systemd user session here (XDG_RUNTIME_DIR is not set): none installed; {by_hand}"));
+            return Err(ServiceError::NoSession);
         }
         let probe: &[&str] = match self.backend {
             Backend::Systemd => &["show-environment"],
             Backend::Launchd => &["managername"],
         };
         let Some(out) = self.call(probe) else {
-            return Err(format!("no {} on PATH: none installed; {by_hand}", self.manager()));
+            return Err(ServiceError::NotOnPath { manager: self.manager() });
         };
         if !out.ok {
             let why = out.stderr.lines().next().unwrap_or_default().trim().to_string();
-            return Err(match self.backend {
-                Backend::Systemd => format!("no systemd user session here (systemctl --user show-environment: {why}): none installed; {by_hand}"),
-                Backend::Launchd => format!("no launchd session here (launchctl managername: {why}): none installed; {by_hand}"),
-            });
+            return Err(ServiceError::NoAnswer { backend: self.backend, why });
         }
         if let Some(theirs) = out.stdout.lines().find_map(|l| l.strip_prefix("HOME="))
             && !same(Path::new(theirs), &self.home)
         {
-            return Err(format!("the systemd user manager's HOME is {theirs}, not {}: services left alone", self.home.display()));
+            return Err(ServiceError::OtherHome(Box::new(OtherHome { theirs: theirs.to_string(), ours: self.home.clone() })));
         }
         Ok(())
     }
@@ -763,21 +765,22 @@ impl Report {
 }
 
 /// Writes `u`'s file, the engineer's one under that name kept as `.bak` first (once).
-fn put(h: &Host, u: &Unit) -> Result<String, String> {
+fn put(h: &Host, u: &Unit) -> Result<String, ServiceError> {
     let mut line = format!("service {}: wrote {}", u.name, u.path.display());
     if u.foreign() {
         let b = bak(&u.path);
         if b.exists() {
             line.push_str(&format!(" over a file borg did not write ({} from an earlier takeover is kept)", b.display()));
         } else {
-            std::fs::rename(&u.path, &b).map_err(|e| format!("{}: {e}", u.path.display()))?;
+            std::fs::rename(&u.path, &b).map_err(|source| ServiceError::Write { path: u.path.clone(), source })?;
             line.push_str(&format!(" (took it over; yours is kept at {})", b.display()));
         }
     }
     if h.backend == Backend::Launchd {
-        std::fs::create_dir_all(logs(&h.home)).map_err(|e| format!("{}: {e}", logs(&h.home).display()))?;
+        let dir = logs(&h.home);
+        std::fs::create_dir_all(&dir).map_err(|source| ServiceError::Write { path: dir, source })?;
     }
-    crate::update::write_atomic(&u.path, u.text.as_bytes()).map_err(|e| format!("{}: {e}", u.path.display()))?;
+    crate::update::write_atomic(&u.path, u.text.as_bytes()).map_err(|source| ServiceError::Write { path: u.path.clone(), source })?;
     Ok(line)
 }
 
@@ -982,7 +985,7 @@ fn remove(h: &Host, rec: &mut Record) -> Report {
 }
 
 /// The checks `borg doctor` and `borg service status` print; read-only.
-fn checks_on(h: &Host, wanted: Result<Vec<Service>, String>) -> Vec<(Level, String)> {
+fn checks_on(h: &Host, wanted: Result<Vec<Service>, collective::ConfigError>) -> Vec<(Level, String)> {
     if Record::read(&h.base).off {
         return vec![(Level::Ok, "services: off (borg service remove); `borg service install` turns them on".into())];
     }
@@ -1048,7 +1051,7 @@ fn checks_on(h: &Host, wanted: Result<Vec<Service>, String>) -> Vec<(Level, Stri
 // ---------------------------------------------------------------- entry points
 
 /// The services this machine wants, or why that cannot be told.
-fn wanted_here(base: &Path) -> Result<Vec<Service>, String> {
+fn wanted_here(base: &Path) -> Result<Vec<Service>, collective::ConfigError> {
     collective::load().map(|cfg| wanted(cfg.as_ref(), base))
 }
 
@@ -1172,6 +1175,52 @@ pub fn main(args: &[&str]) -> i32 {
         }
     }
     i32::from(r.failed)
+}
+
+/// How `borg service` runs its manager without a services setup: none here, or a write that failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    #[error("no user service manager borg knows on {os}")]
+    NoManager { os: &'static str },
+    #[error("HOME is not set")]
+    NoHome,
+    #[error("no systemd user session here (XDG_RUNTIME_DIR is not set): none installed; {BY_HAND}")]
+    NoSession,
+    #[error("no {manager} on PATH: none installed; {BY_HAND}")]
+    NotOnPath { manager: &'static str },
+    /// The manager's probe failed; `why`: the first line of its stderr.
+    #[error("{}", no_answer(*backend, why))]
+    NoAnswer { backend: Backend, why: String },
+    /// The systemd user manager runs for another HOME.
+    #[error("{0}")]
+    OtherHome(Box<OtherHome>),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// A unit file, its log directory or the services record cannot be written.
+    #[error("{}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// The systemd user manager's HOME is `theirs`, not this store's `ours`.
+#[derive(Debug, thiserror::Error)]
+#[error("the systemd user manager's HOME is {theirs}, not {}: services left alone", ours.display())]
+pub struct OtherHome {
+    theirs: String,
+    ours: PathBuf,
+}
+
+/// What a services error tells to do instead.
+const BY_HAND: &str = "run `borg mesh serve` and `borg web` by hand";
+
+fn no_answer(backend: Backend, why: &str) -> String {
+    match backend {
+        Backend::Systemd => format!("no systemd user session here (systemctl --user show-environment: {why}): none installed; {BY_HAND}"),
+        Backend::Launchd => format!("no launchd session here (launchctl managername: {why}): none installed; {BY_HAND}"),
+    }
 }
 
 #[cfg(test)]
@@ -1521,17 +1570,17 @@ mod tests {
         let stub = Stub { home: root.join("home"), no_bus: true, ..Stub::default() };
         let run = |p: &str, a: &[&str]| stub.run(p, a);
         let h = host(Backend::Systemd, &root, &run);
-        assert!(h.reach().unwrap_err().contains("no systemd user session"));
+        assert!(h.reach().unwrap_err().to_string().contains("no systemd user session"));
         let checks = checks_on(&h, Ok(corp()));
         assert!(matches!(checks.as_slice(), [(Level::Warn, m)] if m.contains("no systemd user session")), "{checks:?}");
         let other = Stub { home: root.join("elsewhere"), ..Stub::default() };
         let run = |p: &str, a: &[&str]| other.run(p, a);
         let h = host(Backend::Systemd, &root, &run);
-        assert!(h.reach().unwrap_err().contains("services left alone"), "a test's HOME never reaches the real manager");
+        assert!(h.reach().unwrap_err().to_string().contains("services left alone"), "a test's HOME never reaches the real manager");
         // No XDG_RUNTIME_DIR: systemctl --user could not connect, so it is not even asked.
         other.log.borrow_mut().clear();
         let h = Host { session: false, ..host(Backend::Systemd, &root, &run) };
-        assert!(h.reach().unwrap_err().contains("XDG_RUNTIME_DIR"));
+        assert!(h.reach().unwrap_err().to_string().contains("XDG_RUNTIME_DIR"));
         assert!(other.log.borrow().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }

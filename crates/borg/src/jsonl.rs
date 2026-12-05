@@ -564,8 +564,19 @@ impl<V> Slots<V> for BTreeMap<String, V> {
 
 /// `map`'s value at `key`, `new()` inserted first if absent: `entry(key).or_insert_with(new)` without
 /// copying `key` when it is there, which a fold over borrowed lines finds for most of its keys.
+///
+/// The check before the lookup keeps the borrow checker content (a lookup's borrow returned from one
+/// branch would hold the map in the other). `found` after `has` always finds the key: nothing runs
+/// between them. Were it ever to miss, the caller gets a fresh value outside the map (its one update is
+/// lost, the map is unchanged) rather than a panic in a fold.
 pub(crate) fn slot<'m, V>(map: &'m mut impl Slots<V>, key: &str, new: impl FnOnce() -> V) -> &'m mut V {
-    if map.has(key) { map.found(key).expect("checked above") } else { map.put(key.to_owned(), new()) }
+    if !map.has(key) {
+        return map.put(key.to_owned(), new());
+    }
+    match map.found(key) {
+        Some(v) => v,
+        None => Box::leak(Box::new(new())),
+    }
 }
 
 #[cfg(test)]
@@ -636,6 +647,27 @@ mod tests {
 
     fn real_lines() -> Vec<String> {
         store_lines(&LOGS)
+    }
+
+    /// `slot` updates the value in the map for an absent and a present key, in every `Slots` map: its
+    /// fallback (a fresh value outside the map) is never taken, so no update is lost.
+    #[test]
+    fn slot_updates_in_the_map_for_every_slots_impl() {
+        fn counts(map: &mut impl Slots<u32>) {
+            for k in ["a", "b", "a", "a"] {
+                *slot(map, k, || 0) += 1;
+            }
+        }
+        let mut hash: HashMap<String, u32> = HashMap::new();
+        counts(&mut hash);
+        assert_eq!(hash, HashMap::from([("a".to_string(), 3), ("b".to_string(), 1)]));
+        let mut tree: BTreeMap<String, u32> = BTreeMap::new();
+        counts(&mut tree);
+        assert_eq!(tree, BTreeMap::from([("a".to_string(), 3), ("b".to_string(), 1)]));
+        for k in ["a", "b", "c"] {
+            assert_eq!(hash.has(k), hash.found(k).is_some(), "has and found agree on {k}");
+            assert_eq!(tree.has(k), tree.found(k).is_some(), "has and found agree on {k}");
+        }
     }
 
     /// `valid` and `pick` decide every line as a full `Value` parse does: the same lines accepted, the

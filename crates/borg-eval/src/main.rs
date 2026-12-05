@@ -21,7 +21,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use borg_trace::{Kind, claude};
@@ -58,7 +58,8 @@ struct Args {
     run: String,
 }
 
-fn args() -> Args {
+/// The run's arguments (everything after the program name).
+fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Args, EvalError> {
     let mut a = Args {
         workload: "eval/trap-ledger".into(),
         arm: "vanilla".into(),
@@ -70,41 +71,65 @@ fn args() -> Args {
         settings: None,
         run: String::new(),
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = raw.into_iter();
     while let Some(flag) = it.next() {
         let v = it.next().unwrap_or_default();
         match flag.as_str() {
             "--workload" => a.workload = v.into(),
             "--arm" => a.arm = v,
-            "--seeds" => a.seeds = v.parse().expect("--seeds"),
+            "--seeds" => a.seeds = number("--seeds", v)?,
             "--model" => a.model = v,
-            "--tasks" => a.tasks = v.parse().expect("--tasks"),
+            "--tasks" => a.tasks = number("--tasks", v)?,
             "--budget-usd" => a.budget_usd = v,
-            "--timeout-s" => a.timeout_s = v.parse().expect("--timeout-s"),
-            "--settings" => a.settings = Some(fs::canonicalize(v).expect("--settings")),
+            "--timeout-s" => a.timeout_s = number("--timeout-s", v)?,
+            "--settings" => a.settings = Some(fs::canonicalize(&v).map_err(|source| EvalError::Arg { flag: "--settings", path: v.into(), source })?),
             "--run" => a.run = v,
-            _ => panic!("unknown flag {flag}"),
+            _ => return Err(EvalError::UnknownFlag { flag }),
         }
     }
     if a.run.is_empty() {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         a.run = format!("{}-{}-{secs}", a.arm, a.model);
     }
-    a.workload = fs::canonicalize(&a.workload).expect("--workload");
-    a
+    a.workload = fs::canonicalize(&a.workload).map_err(|source| EvalError::Arg { flag: "--workload", path: a.workload.clone(), source })?;
+    Ok(a)
 }
 
-pub(crate) fn sh(dir: &Path, cmd: &str) -> (bool, String) {
+/// A flag's numeric value.
+fn number<T: std::str::FromStr>(flag: &'static str, value: String) -> Result<T, EvalError> {
+    value.parse().map_err(|_| EvalError::BadArg { flag, value })
+}
+
+/// The next value of `flag`, which must have one.
+fn value<'a>(flag: &'static str, it: &mut impl Iterator<Item = &'a String>) -> Result<&'a String, EvalError> {
+    it.next().ok_or(EvalError::MissingValue { flag })
+}
+
+/// An I/O error at `path`.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> EvalError + '_ {
+    move |source| EvalError::Io { path: path.to_path_buf(), source }
+}
+
+/// A child's exit code as this process's own (codes outside 0..=255 become 1).
+fn exit_code(code: i32) -> ExitCode {
+    u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
+/// `sh -c cmd` in `dir`: (whether it succeeded, stdout then stderr).
+///
+/// # Errors
+/// [`EvalError::Run`] when `sh` cannot be started (e.g. `dir` does not exist).
+pub(crate) fn sh(dir: &Path, cmd: &str) -> Result<(bool, String), EvalError> {
     let out = Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)
         .envs([("GIT_AUTHOR_NAME", "eval"), ("GIT_AUTHOR_EMAIL", "eval@borg"), ("GIT_COMMITTER_NAME", "eval"), ("GIT_COMMITTER_EMAIL", "eval@borg")])
         .output()
-        .expect("sh");
+        .map_err(|source| EvalError::Run { what: "sh", source })?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
-    (out.status.success(), text)
+    Ok((out.status.success(), text))
 }
 
 fn sorted_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
@@ -115,13 +140,20 @@ fn sorted_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
 }
 
 /// Fresh git repo from the workload's starting state.
-fn fresh_repo(workload: &Path, work: &Path) {
+fn fresh_repo(workload: &Path, work: &Path) -> Result<(), EvalError> {
     let _ = fs::remove_dir_all(work);
-    fs::create_dir_all(work.parent().unwrap()).unwrap();
-    let (ok, out) = sh(Path::new("/"), &format!("cp -r '{}' '{}'", workload.join("repo").display(), work.display()));
-    assert!(ok, "copy repo: {out}");
-    let (ok, out) = sh(work, "git init -q && git add -A && git commit -qm init");
-    assert!(ok, "git init: {out}");
+    if let Some(parent) = work.parent() {
+        fs::create_dir_all(parent).map_err(at(parent))?;
+    }
+    let (ok, out) = sh(Path::new("/"), &format!("cp -r '{}' '{}'", workload.join("repo").display(), work.display()))?;
+    if !ok {
+        return Err(EvalError::Step { step: "copy repo", output: out });
+    }
+    let (ok, out) = sh(work, "git init -q && git add -A && git commit -qm init")?;
+    if !ok {
+        return Err(EvalError::Step { step: "git init", output: out });
+    }
+    Ok(())
 }
 
 /// The eval sandbox: the system read-only but NOT the user's home. No original repos
@@ -130,7 +162,7 @@ fn fresh_repo(workload: &Path, work: &Path) {
 /// sanitized `~/.claude.json`, `cwd`, `readonly` and `writable` are bound. Returns the bwrap command up to
 /// `--chdir cwd --` (append the program) and a private dir to remove afterwards.
 #[cfg(replay_evals)]
-pub(crate) fn sandbox(cwd: &Path, writable: &[&Path], readonly: &[&Path], timeout_s: u32) -> (Command, PathBuf) {
+pub(crate) fn sandbox(cwd: &Path, writable: &[&Path], readonly: &[&Path], timeout_s: u32) -> Result<(Command, PathBuf), EvalError> {
     sandbox_with(cwd, writable, readonly, &Extra::default(), timeout_s)
 }
 
@@ -181,12 +213,15 @@ const MODEL_PROXY_TOKEN: &str = "sk-hsg-local";
 const MODEL_PROXY_MAX_OUTPUT: &str = "32000";
 
 /// Set the proxy from a flag; before the first sandbox only (a later set would leave some calls direct).
-pub(crate) fn set_model_proxy(url: String) {
+///
+/// # Errors
+/// [`EvalError::NotHttp`] for a URL that is not http(s), [`EvalError::ProxyTooLate`] once a sandbox was built.
+pub(crate) fn set_model_proxy(url: String) -> Result<(), EvalError> {
     let url = url.trim().trim_end_matches('/').to_string();
-    assert!(url.starts_with("http://") || url.starts_with("https://"), "--model-proxy {url}: not an http(s) URL");
-    if MODEL_PROXY.set(Some(url)).is_err() {
-        panic!("--model-proxy given after the first sandbox was built");
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(EvalError::NotHttp { url });
     }
+    MODEL_PROXY.set(Some(url)).map_err(|_| EvalError::ProxyTooLate)
 }
 
 pub(crate) fn model_proxy() -> Option<&'static str> {
@@ -210,26 +245,40 @@ fn model_proxy_env(url: &str) -> Vec<(&'static str, String)> {
 
 /// The port of a plain-http loopback URL (`http://127.0.0.1:4000`, `http://localhost:8891/t/...`): the
 /// only kind of address the sandbox's bridge carries.
-fn loopback_port(url: &str) -> Result<u16, String> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| format!("{url}: only a plain http loopback URL can be bridged into the sandbox"))?;
+fn loopback_port(url: &str) -> Result<u16, BridgeUrl> {
+    let rest = url.strip_prefix("http://").ok_or(BridgeUrl::NotHttp)?;
     let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    let (host, port) = authority.rsplit_once(':').ok_or_else(|| format!("{url}: needs an explicit port"))?;
+    let (host, port) = authority.rsplit_once(':').ok_or(BridgeUrl::NoPort)?;
     if !matches!(host, "127.0.0.1" | "localhost") {
-        return Err(format!("{url}: not a loopback address (127.0.0.1 or localhost)"));
+        return Err(BridgeUrl::NotLoopback);
     }
-    port.parse().map_err(|_| format!("{url}: bad port"))
+    port.parse().map_err(|_| BridgeUrl::BadPort)
+}
+
+/// Why a URL cannot be bridged into a proxied sandbox ([`loopback_port`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum BridgeUrl {
+    #[error("only a plain http loopback URL can be bridged into the sandbox")]
+    NotHttp,
+    #[error("needs an explicit port")]
+    NoPort,
+    #[error("not a loopback address (127.0.0.1 or localhost)")]
+    NotLoopback,
+    #[error("bad port")]
+    BadPort,
 }
 
 /// The host ports a proxied sandbox reaches: the model proxy's and the loopback services listed in
 /// `BORG_EVAL_NET_ALLOW` (comma-separated loopback URLs), nothing else.
-fn net_ports(proxy: &str) -> Vec<u16> {
-    let mut ports = vec![loopback_port(proxy).unwrap_or_else(|e| panic!("--model-proxy {e}"))];
+fn net_ports(proxy: &str) -> Result<Vec<u16>, EvalError> {
+    let bridged = |setting: &'static str, url: &str| loopback_port(url).map_err(|source| EvalError::Bridge { setting, url: url.into(), source });
+    let mut ports = vec![bridged("--model-proxy", proxy)?];
     for u in std::env::var("BORG_EVAL_NET_ALLOW").unwrap_or_default().split(',').map(str::trim).filter(|u| !u.is_empty()) {
-        ports.push(loopback_port(u).unwrap_or_else(|e| panic!("BORG_EVAL_NET_ALLOW {e}")));
+        ports.push(bridged("BORG_EVAL_NET_ALLOW", u)?);
     }
     ports.sort_unstable();
     ports.dedup();
-    ports
+    Ok(ports)
 }
 
 /// Copy both ways between a Unix and a TCP connection until both sides are done.
@@ -250,15 +299,15 @@ fn splice(unix: std::os::unix::net::UnixStream, tcp: std::net::TcpStream) {
 /// process (bound into the sandbox), forwarding each connection to `127.0.0.1:<port>` on the host. Built
 /// once per port and process; the sandbox itself has no network (`--unshare-net`), so it reaches the
 /// host only through these sockets ([`net_bridge`] listens on its own loopback).
-fn host_bridge(port: u16) -> PathBuf {
+fn host_bridge(port: u16) -> Result<PathBuf, EvalError> {
     use std::os::unix::fs::PermissionsExt as _;
     static BRIDGES: std::sync::Mutex<std::collections::BTreeMap<u16, PathBuf>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-    let mut bridges = BRIDGES.lock().unwrap();
+    let mut bridges = BRIDGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(sock) = bridges.get(&port) {
-        return sock.clone();
+        return Ok(sock.clone());
     }
     let tmp = std::env::temp_dir();
-    let dir = tmp.join(format!("borg-eval-net-{}", std::process::id()));
+    let dir = bridge_dir();
     if bridges.is_empty() {
         // Directories of earlier runs whose process is gone.
         for e in fs::read_dir(&tmp).into_iter().flatten().flatten() {
@@ -269,12 +318,12 @@ fn host_bridge(port: u16) -> PathBuf {
                 let _ = fs::remove_dir_all(e.path());
             }
         }
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&dir).map_err(at(&dir))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(at(&dir))?;
     }
     let sock = dir.join(format!("{port}.sock"));
     let _ = fs::remove_file(&sock);
-    let listener = std::os::unix::net::UnixListener::bind(&sock).expect("network bridge socket");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).map_err(|source| EvalError::Socket { path: sock.clone(), source })?;
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             std::thread::spawn(move || {
@@ -285,19 +334,31 @@ fn host_bridge(port: u16) -> PathBuf {
         }
     });
     bridges.insert(port, sock.clone());
-    sock
+    Ok(sock)
+}
+
+/// The directory of this process's [`host_bridge`] sockets.
+fn bridge_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("borg-eval-net-{}", std::process::id()))
 }
 
 /// `borg-eval net-bridge PORT=SOCKET... -- argv`: inside a proxied sandbox (no network of its own), listen on
 /// `127.0.0.1:PORT` for each pair and carry every connection to the host through SOCKET ([`host_bridge`]),
 /// then run argv and exit with its status. Everything else on the network is unreachable from inside.
-fn net_bridge(raw: &[String]) {
-    let split = raw.iter().position(|a| a == "--").expect("net-bridge PORT=SOCKET... -- argv");
-    for pair in &raw[..split] {
-        let (port, sock) = pair.split_once('=').expect("PORT=SOCKET");
-        let port: u16 = port.parse().expect("PORT");
-        let sock = PathBuf::from(sock);
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| panic!("net-bridge 127.0.0.1:{port}: {e}"));
+fn net_bridge(raw: &[String]) -> Result<ExitCode, EvalError> {
+    const USAGE: &str = "net-bridge PORT=SOCKET... -- argv";
+    let split = raw.iter().position(|a| a == "--").ok_or(EvalError::Usage(USAGE))?;
+    let (pairs, argv) = (&raw[..split], &raw[split + 1..]);
+    let [program, args @ ..] = argv else { return Err(EvalError::Usage("net-bridge: no command")) };
+    // Every pair is checked before the first listener starts.
+    let mut binds = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let (port, sock) = pair.split_once('=').ok_or_else(|| EvalError::BadArg { flag: "net-bridge PORT=SOCKET", value: pair.clone() })?;
+        let port: u16 = number("net-bridge PORT", port.to_string())?;
+        binds.push((port, PathBuf::from(sock)));
+    }
+    for (port, sock) in binds {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|source| EvalError::Listen { port, source })?;
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
                 let sock = sock.clone();
@@ -309,9 +370,8 @@ fn net_bridge(raw: &[String]) {
             }
         });
     }
-    let argv = &raw[split + 1..];
-    let mut cmd = Command::new(argv.first().expect("net-bridge: no command"));
-    cmd.args(&argv[1..]);
+    let mut cmd = Command::new(program);
+    cmd.args(args);
     // SAFETY: prctl is async-signal-safe and touches no memory of the parent. Linux only, as bwrap is.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -321,9 +381,9 @@ fn net_bridge(raw: &[String]) {
             Ok(())
         });
     }
-    let status = cmd.status().unwrap_or_else(|e| panic!("net-bridge: {}: {e}", argv[0]));
+    let status = cmd.status().map_err(|source| EvalError::Exec { program: program.clone(), source })?;
     use std::os::unix::process::ExitStatusExt as _;
-    std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+    Ok(exit_code(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(1))))
 }
 
 /// The caller's variables a proxied sandbox must not inherit: every `ANTHROPIC_*` and `CLAUDE*` (an API
@@ -340,21 +400,53 @@ fn proxy_unset(vars: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::
 /// `--unshare-pid`): it reaches only the proxy and the `BORG_EVAL_NET_ALLOW` services ([`net_ports`]), through
 /// [`host_bridge`] sockets and `borg-eval net-bridge` (this binary, bound read-only) wrapping the command.
 /// So no drone can fetch a public repo's later history or read another sandbox's arguments.
-pub(crate) fn sandbox_with(cwd: &Path, writable: &[&Path], readonly: &[&Path], extra: &Extra, timeout_s: u32) -> (Command, PathBuf) {
-    let home = PathBuf::from(std::env::var("HOME").unwrap());
+///
+/// # Errors
+/// [`EvalError::NoHome`] without `HOME`; an [`EvalError::Io`] when the private dir, its `claude.json`
+/// or a network bridge socket cannot be made; [`EvalError::Bridge`] for a proxy or `BORG_EVAL_NET_ALLOW`
+/// URL that cannot be bridged.
+pub(crate) fn sandbox_with(cwd: &Path, writable: &[&Path], readonly: &[&Path], extra: &Extra, timeout_s: u32) -> Result<(Command, PathBuf), EvalError> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(EvalError::NoHome)?;
     let proxy = model_proxy();
+    // The proxy's network (none for a sandbox asked to have none at all), checked before anything is made.
+    let ports = match proxy {
+        Some(url) if !extra.unshare_net => net_ports(url)?,
+        _ => Vec::new(),
+    };
     let private = std::env::temp_dir().join(format!(
         "borg-eval-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
     ));
-    fs::create_dir_all(&private).unwrap();
+    fs::create_dir_all(&private).map_err(at(&private))?;
+    match sandbox_command(cwd, writable, readonly, extra, timeout_s, &home, &private, &ports) {
+        Ok(cmd) => Ok((cmd, private)),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&private);
+            Err(e)
+        }
+    }
+}
+
+/// The bwrap command of [`sandbox_with`], whose `private` dir exists.
+#[allow(clippy::too_many_arguments)]
+fn sandbox_command(
+    cwd: &Path,
+    writable: &[&Path],
+    readonly: &[&Path],
+    extra: &Extra,
+    timeout_s: u32,
+    home: &Path,
+    private: &Path,
+    ports: &[u16],
+) -> Result<Command, EvalError> {
+    let proxy = model_proxy();
     let mut cmd = Command::new("timeout");
     cmd.arg(timeout_s.to_string()).arg("bwrap");
     // If `timeout` dies (its caller was killed, see `sandbox_exec`), the drone dies with it.
     cmd.arg("--die-with-parent");
     cmd.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
-    cmd.arg("--tmpfs").arg(&home);
+    cmd.arg("--tmpfs").arg(home);
     // The host's Unix sockets live under /run (/var/run links there, or is masked too): a read-only
     // bind does not stop `connect()`, and the Docker daemon (root on the host: it mounts the real
     // HOME), ssh-agent, gpg-agent and the session bus all answer there, network namespace or not.
@@ -388,7 +480,8 @@ pub(crate) fn sandbox_with(cwd: &Path, writable: &[&Path], readonly: &[&Path], e
         }
     } else if proxy.is_some() {
         // No login at all: an empty `~/.claude` (tmpfs) and a minimal `~/.claude.json` of its own.
-        fs::write(private.join("claude.json"), json!({"hasCompletedOnboarding": true}).to_string()).unwrap();
+        let path = private.join("claude.json");
+        fs::write(&path, json!({"hasCompletedOnboarding": true}).to_string()).map_err(at(&path))?;
         cmd.arg("--dir").arg(home.join(".claude"));
         cmd.arg("--bind").arg(private.join("claude.json")).arg(home.join(".claude.json"));
     } else {
@@ -397,7 +490,8 @@ pub(crate) fn sandbox_with(cwd: &Path, writable: &[&Path], readonly: &[&Path], e
             o.remove("projects");
             o.remove("mcpServers");
         }
-        fs::write(private.join("claude.json"), cfg.to_string()).unwrap();
+        let path = private.join("claude.json");
+        fs::write(&path, cfg.to_string()).map_err(at(&path))?;
         cmd.arg("--dir").arg(home.join(".claude"));
         let creds = home.join(".claude/.credentials.json");
         cmd.arg("--bind").arg(&creds).arg(&creds);
@@ -443,30 +537,30 @@ pub(crate) fn sandbox_with(cwd: &Path, writable: &[&Path], readonly: &[&Path], e
     for (src, dst) in &extra.file_rw {
         cmd.arg("--bind").arg(src).arg(dst);
     }
-    // The proxy's network (none for a sandbox asked to have none at all).
-    let bridge: Vec<(u16, PathBuf)> = match proxy {
-        Some(url) if !extra.unshare_net => net_ports(url).into_iter().map(|p| (p, host_bridge(p))).collect(),
-        _ => Vec::new(),
-    };
-    let exe = std::env::current_exe().unwrap();
-    if let Some((_, sock)) = bridge.first() {
-        let dir = sock.parent().unwrap();
-        cmd.arg("--ro-bind").arg(dir).arg(dir);
+    // The proxy's network: one host socket per port.
+    let bridge = ports.iter().map(|&p| host_bridge(p).map(|sock| (p, sock))).collect::<Result<Vec<_>, _>>()?;
+    if bridge.is_empty() {
+        cmd.arg("--chdir").arg(cwd).arg("--");
+    } else {
+        let exe = std::env::current_exe().map_err(EvalError::Exe)?;
+        let dir = bridge_dir();
+        cmd.arg("--ro-bind").arg(&dir).arg(&dir);
         cmd.arg("--ro-bind").arg(&exe).arg(&exe);
-    }
-    cmd.arg("--chdir").arg(cwd).arg("--");
-    if !bridge.is_empty() {
+        cmd.arg("--chdir").arg(cwd).arg("--");
         cmd.arg(&exe).arg("net-bridge");
         for (port, sock) in &bridge {
             cmd.arg(format!("{port}={}", sock.display()));
         }
         cmd.arg("--");
     }
-    (cmd, private)
+    Ok(cmd)
 }
 
 /// Run `claude -p` in the eval sandbox. Streams JSON to `stream`; returns the final
 /// `result` message and wall time.
+///
+/// # Errors
+/// As [`bwrap_claude_run`].
 pub(crate) fn bwrap_claude(
     cwd: &Path,
     writable: &[&Path],
@@ -475,10 +569,14 @@ pub(crate) fn bwrap_claude(
     prompt: &str,
     stream: &Path,
     timeout_s: u32,
-) -> (Option<Value>, f64) {
+) -> Result<(Option<Value>, f64), EvalError> {
     bwrap_claude_with(cwd, writable, readonly, &Extra::default(), claude_args, prompt, stream, timeout_s)
 }
 
+/// [`bwrap_claude`] with what an arm adds to the sandbox.
+///
+/// # Errors
+/// As [`bwrap_claude_run`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bwrap_claude_with(
     cwd: &Path,
@@ -489,14 +587,18 @@ pub(crate) fn bwrap_claude_with(
     prompt: &str,
     stream: &Path,
     timeout_s: u32,
-) -> (Option<Value>, f64) {
-    let (result, secs, _) = bwrap_claude_run(cwd, writable, readonly, extra, claude_args, prompt, stream, timeout_s);
-    (result, secs)
+) -> Result<(Option<Value>, f64), EvalError> {
+    let (result, secs, _) = bwrap_claude_run(cwd, writable, readonly, extra, claude_args, prompt, stream, timeout_s)?;
+    Ok((result, secs))
 }
 
 /// `bwrap_claude_with`, also returning the exit code (`timeout`'s 124 when the wall cap fired). The
 /// prompt goes in on stdin (`claude -p` reads it there), never as an argument: an argument is capped by
 /// the kernel (128 KiB) and visible in `ps`.
+///
+/// # Errors
+/// An [`EvalError::Io`] when `stream` cannot be created, the sandbox's errors ([`sandbox_with`]), and
+/// [`EvalError::Run`] when bwrap cannot be started or waited for. A drone that fails is no error.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bwrap_claude_run(
     cwd: &Path,
@@ -507,30 +609,37 @@ pub(crate) fn bwrap_claude_run(
     prompt: &str,
     stream: &Path,
     timeout_s: u32,
-) -> (Option<Value>, f64, Option<i32>) {
-    let (mut cmd, private) = sandbox_with(cwd, writable, readonly, extra, timeout_s);
+) -> Result<(Option<Value>, f64, Option<i32>), EvalError> {
+    let out = fs::File::create(stream).map_err(at(stream))?;
+    let (mut cmd, private) = sandbox_with(cwd, writable, readonly, extra, timeout_s)?;
     cmd.arg("claude").args(claude_args);
     cmd.args(["--output-format", "stream-json", "--verbose"]);
     cmd.args(["--setting-sources", extra.setting_sources.as_deref().unwrap_or("project"), "--strict-mcp-config", "--no-session-persistence"]);
     let started = Instant::now();
-    let out = fs::File::create(stream).unwrap();
-    let mut child = cmd.stdin(Stdio::piped()).stdout(out).stderr(Stdio::null()).spawn().expect("spawn bwrap/claude");
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        let _ = stdin.write_all(prompt.as_bytes());
-    }
-    let status = child.wait().expect("wait bwrap/claude");
+    let status = feed(&mut cmd, out, prompt, ("spawn bwrap/claude", "wait bwrap/claude"));
+    let _ = fs::remove_dir_all(&private);
+    let status = status?;
     let secs = started.elapsed().as_secs_f64();
     if !status.success() {
         eprintln!("    claude exited with {status}");
     }
-    let _ = fs::remove_dir_all(&private);
     let result = fs::read_to_string(stream)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .rfind(|v| v.get("type").and_then(Value::as_str) == Some("result"));
-    (result, secs, status.code())
+    Ok((result, secs, status.code()))
+}
+
+/// Run `cmd` with `prompt` on stdin and stdout to `out`, and wait for it. `what` names the spawn and
+/// the wait in an error.
+fn feed(cmd: &mut Command, out: fs::File, prompt: &str, (spawn, wait): (&'static str, &'static str)) -> Result<std::process::ExitStatus, EvalError> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(out).stderr(Stdio::null()).spawn().map_err(|source| EvalError::Run { what: spawn, source })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+    child.wait().map_err(|source| EvalError::Run { what: wait, source })
 }
 
 /// What a drone run under the wake driver (`eval/preempt/drone_wake.sh`) produced: every `result` message in
@@ -557,29 +666,25 @@ pub(crate) fn bwrap_claude_wake(
     stream: &Path,
     timeout_s: u32,
     (driver, state, rounds, wait_s): (&Path, &Path, u32, u32),
-) -> Woken {
+) -> Result<Woken, EvalError> {
     // The driver's log, beside the stream.
     let log = stream.with_file_name("wake.log");
     let _ = fs::remove_file(&log);
-    fs::write(&log, "").unwrap();
-    let (mut cmd, private) = sandbox_with(cwd, writable, readonly, extra, timeout_s);
+    fs::write(&log, "").map_err(at(&log))?;
+    let out = fs::File::create(stream).map_err(at(stream))?;
+    let (mut cmd, private) = sandbox_with(cwd, writable, readonly, extra, timeout_s)?;
     cmd.arg("sh").arg(driver).arg(state).arg(&log).arg(rounds.to_string()).arg(wait_s.to_string()).arg("--");
     cmd.arg("claude").args(claude_args);
     cmd.args(["--output-format", "stream-json", "--verbose"]);
     cmd.args(["--setting-sources", extra.setting_sources.as_deref().unwrap_or("project"), "--strict-mcp-config"]);
     let started = Instant::now();
-    let out = fs::File::create(stream).unwrap();
-    let mut child = cmd.stdin(Stdio::piped()).stdout(out).stderr(Stdio::null()).spawn().expect("spawn bwrap/wake driver");
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        let _ = stdin.write_all(prompt.as_bytes());
-    }
-    let status = child.wait().expect("wait bwrap/wake driver");
+    let status = feed(&mut cmd, out, prompt, ("spawn bwrap/wake driver", "wait bwrap/wake driver"));
+    let _ = fs::remove_dir_all(&private);
+    let status = status?;
     let secs = started.elapsed().as_secs_f64();
     if !status.success() {
         eprintln!("    wake driver exited with {status}");
     }
-    let _ = fs::remove_dir_all(&private);
     let results = fs::read_to_string(stream)
         .unwrap_or_default()
         .lines()
@@ -587,10 +692,10 @@ pub(crate) fn bwrap_claude_wake(
         .filter(|v| v.get("type").and_then(Value::as_str) == Some("result"))
         .collect();
     let log = fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect();
-    Woken { results, log, secs }
+    Ok(Woken { results, log, secs })
 }
 
-fn run_drone(a: &Args, work: &Path, prompt: &str, stream: &Path) -> (Option<Value>, f64) {
+fn run_drone(a: &Args, work: &Path, prompt: &str, stream: &Path) -> Result<(Option<Value>, f64), EvalError> {
     let mut args: Vec<String> = ["-p", "--model", &a.model, "--max-budget-usd", &a.budget_usd].map(String::from).to_vec();
     args.extend(["--permission-mode", "bypassPermissions", "--append-system-prompt", SYSTEM].map(String::from));
     if let Some(s) = &a.settings {
@@ -616,36 +721,37 @@ fn sandbox_guard(cmd: &str, raw: &[String], direct: bool) {
 /// `borg-eval report <results.jsonl>...`: per-arm, per-task table.
 /// `borg-eval sandbox-exec <cwd> [--rw P]... [--ro P]... [--timeout S] [--direct-claude] -- argv...`: run any
 /// command in the eval sandbox (e.g. a memory system's warm-up hook), inheriting the environment.
-fn sandbox_exec(raw: &[String]) {
+fn sandbox_exec(raw: &[String]) -> Result<ExitCode, EvalError> {
     let direct = raw.iter().take_while(|a| *a != "--").any(|a| a == "--direct-claude");
     sandbox_guard("sandbox-exec", raw, direct);
-    let cwd = PathBuf::from(&raw[0]);
+    let [cwd, rest @ ..] = raw else { return Err(EvalError::Usage("sandbox-exec <cwd> ... -- argv...")) };
+    let cwd = PathBuf::from(cwd);
     let (mut rw, mut ro, mut timeout) = (Vec::new(), Vec::new(), 1800u32);
     let mut extra = Extra::default();
-    let mut it = raw[1..].iter();
+    let mut it = rest.iter();
     let mut argv = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--rw" => rw.push(PathBuf::from(it.next().unwrap())),
+            "--rw" => rw.push(PathBuf::from(value("--rw", &mut it)?)),
             // `--bind SRC DST`: SRC read-write at DST (e.g. a per-run ~/.claude/projects, so a later call
             // can --resume the session while the real one stays hidden).
             "--bind" => {
-                let src = PathBuf::from(it.next().unwrap());
-                extra.file_rw.push((src, PathBuf::from(it.next().unwrap())));
+                let src = PathBuf::from(value("--bind", &mut it)?);
+                extra.file_rw.push((src, PathBuf::from(value("--bind", &mut it)?)));
             }
-            "--ro" => ro.push(PathBuf::from(it.next().unwrap())),
-            "--timeout" => timeout = it.next().unwrap().parse().unwrap(),
+            "--ro" => ro.push(PathBuf::from(value("--ro", &mut it)?)),
+            "--timeout" => timeout = number("--timeout", value("--timeout", &mut it)?.clone())?,
             "--direct-claude" => {}
             "--" => {
                 argv = it.cloned().collect();
                 break;
             }
-            other => panic!("unknown flag {other}"),
+            other => return Err(EvalError::UnknownFlag { flag: other.to_string() }),
         }
     }
     let rw: Vec<&Path> = rw.iter().map(PathBuf::as_path).collect();
     let ro: Vec<&Path> = ro.iter().map(PathBuf::as_path).collect();
-    let (mut cmd, private) = sandbox_with(&cwd, &rw, &ro, &extra, timeout);
+    let (mut cmd, private) = sandbox_with(&cwd, &rw, &ro, &extra, timeout)?;
     // A caller that kills us on its own timeout (the handbook runner SIGKILLs its claude) must not
     // leave the sandboxed drone running: `timeout` gets SIGKILL when we die, and bwrap
     // (--die-with-parent) takes the sandbox down with it.
@@ -658,26 +764,27 @@ fn sandbox_exec(raw: &[String]) {
             Ok(())
         });
     }
-    let status = cmd.args(&argv).status().expect("spawn sandbox");
+    let status = cmd.args(&argv).status();
     let _ = fs::remove_dir_all(&private);
-    std::process::exit(status.code().unwrap_or(1));
+    let status = status.map_err(|source| EvalError::Run { what: "spawn sandbox", source })?;
+    Ok(exit_code(status.code().unwrap_or(1)))
 }
 
 /// `borg-eval sandbox-probe <cwd> [--model-proxy URL | --direct-claude]`: a cheap model lists what a drone
 /// can see from the sandbox, to prove that nothing past the decision point is reachable. With the proxy it
 /// also lists the model variables the drone sees (names only) and its Claude Code config.
-fn sandbox_probe(raw: &[String]) {
+fn sandbox_probe(raw: &[String]) -> Result<(), EvalError> {
     let mut direct = false;
     let mut it = raw.iter().skip(1);
     while let Some(flag) = it.next() {
         match flag.as_str() {
-            "--model-proxy" => set_model_proxy(it.next().expect("--model-proxy URL").clone()),
+            "--model-proxy" => set_model_proxy(value("--model-proxy", &mut it)?.clone())?,
             "--direct-claude" => direct = true,
-            other => panic!("unknown flag {other}"),
+            other => return Err(EvalError::UnknownFlag { flag: other.to_string() }),
         }
     }
     sandbox_guard("sandbox-probe", raw, direct);
-    let cwd = PathBuf::from(&raw[0]);
+    let cwd = PathBuf::from(raw.first().ok_or(EvalError::Usage("sandbox-probe <cwd>"))?);
     // The engineer's real HOME: its repos must not be visible from inside.
     let home = std::env::var("HOME").unwrap_or_default();
     let mut probe = format!(
@@ -691,8 +798,9 @@ ls ~/.ssh ~/.config 2>&1"
     }
     let stream = std::env::temp_dir().join("borg-sandbox-probe.jsonl");
     let args: Vec<String> = ["-p", "--model", "haiku", "--permission-mode", "bypassPermissions", "--max-budget-usd", "0.3"].map(String::from).to_vec();
-    let (result, _) = bwrap_claude(&cwd, &[], &[], &args, &probe, &stream, 300);
+    let (result, _) = bwrap_claude(&cwd, &[], &[], &args, &probe, &stream, 300)?;
     println!("{}", result.and_then(|r| r["result"].as_str().map(str::to_string)).unwrap_or_else(|| "no result (see stream)".into()));
+    Ok(())
 }
 
 fn report(files: &[String]) {
@@ -745,31 +853,66 @@ fn report(files: &[String]) {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    match run(&raw) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("borg-eval: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(raw: &[String]) -> Result<ExitCode, EvalError> {
+    let rest = raw.get(1..).unwrap_or_default();
     match raw.first().map(String::as_str) {
-        Some("report") => return report(&raw[1..]),
+        Some("report") => {
+            report(rest);
+            return Ok(ExitCode::SUCCESS);
+        }
         #[cfg(replay_evals)]
-        Some("preempt") => return preempt::main(&raw[1..]),
+        Some("preempt") => {
+            preempt::main(rest);
+            return Ok(ExitCode::SUCCESS);
+        }
         #[cfg(replay_evals)]
-        Some("queen-replay") => return queen_replay::main(&raw[1..]),
+        Some("queen-replay") => {
+            queen_replay::main(rest);
+            return Ok(ExitCode::SUCCESS);
+        }
         #[cfg(replay_evals)]
-        Some("queen-test") => return queen_test::main(&raw[1..]),
+        Some("queen-test") => {
+            queen_test::main(rest);
+            return Ok(ExitCode::SUCCESS);
+        }
         #[cfg(replay_evals)]
-        Some("capture-judge") => return capture_judge::main(&raw[1..]),
-        Some("sandbox-exec") => return sandbox_exec(&raw[1..]),
+        Some("capture-judge") => {
+            capture_judge::main(rest);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("sandbox-exec") => return sandbox_exec(rest),
         #[cfg(replay_evals)]
-        Some("expert-hook") => return preempt::expert_hook(),
-        Some("dogfood") => return dogfood::main(&raw[1..]),
-        Some("sandbox-probe") => return sandbox_probe(&raw[1..]),
-        Some("net-bridge") => return net_bridge(&raw[1..]),
+        Some("expert-hook") => {
+            preempt::expert_hook();
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("dogfood") => return Ok(dogfood::main(rest)),
+        Some("sandbox-probe") => return sandbox_probe(rest).map(|()| ExitCode::SUCCESS),
+        Some("net-bridge") => return net_bridge(rest),
         _ => {}
     }
-    let a = args();
+    workload(parse_args(raw.iter().cloned())?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The sequential workload run (the module docs).
+fn workload(a: Args) -> Result<(), EvalError> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out_dir = root.join("target/eval-runs").join(&a.run);
-    fs::create_dir_all(&out_dir).unwrap();
-    let mut results = fs::OpenOptions::new().create(true).append(true).open(out_dir.join("results.jsonl")).unwrap();
+    fs::create_dir_all(&out_dir).map_err(at(&out_dir))?;
+    let results_path = out_dir.join("results.jsonl");
+    let mut results = fs::OpenOptions::new().create(true).append(true).open(&results_path).map_err(at(&results_path))?;
     let tasks: Vec<PathBuf> = sorted_files(&a.workload.join("tasks"), "").into_iter().take(a.tasks).collect();
     let hidden = a.workload.join("hidden");
     let drift = sorted_files(&a.workload.join("drift"), "before-");
@@ -777,25 +920,30 @@ fn main() {
 
     for seed in 0..a.seeds {
         let work = out_dir.join(format!("s{seed}/repo"));
-        fresh_repo(&a.workload, &work);
+        fresh_repo(&a.workload, &work)?;
         for (i, task) in tasks.iter().enumerate() {
             let n = format!("{:02}", i + 1);
-            for d in drift.iter().filter(|d| d.file_name().unwrap().to_string_lossy().starts_with(&format!("before-{n}"))) {
-                let (ok, out) = sh(&work, &format!("sh '{}'", d.display()));
-                eprintln!("  drift {} → {}", d.file_name().unwrap().to_string_lossy(), if ok { "applied" } else { out.trim() });
+            let before = format!("before-{n}");
+            for d in &drift {
+                let name = d.file_name().map(|f| f.to_string_lossy()).unwrap_or_default();
+                if !name.starts_with(&before) {
+                    continue;
+                }
+                let (ok, out) = sh(&work, &format!("sh '{}'", d.display()))?;
+                eprintln!("  drift {name} → {}", if ok { "applied" } else { out.trim() });
             }
-            let prompt = fs::read_to_string(task).unwrap();
+            let prompt = fs::read_to_string(task).map_err(at(task))?;
             let stream = out_dir.join(format!("s{seed}/task{n}.stream.jsonl"));
             eprintln!("  seed {seed} task {n} …");
-            let (result, secs) = run_drone(&a, &work, &prompt, &stream);
+            let (result, secs) = run_drone(&a, &work, &prompt, &stream)?;
 
             // Grade: hidden tests for this task plus invariants and all earlier tasks.
             let mut tests = vec![hidden.join("test_invariants.py")];
             tests.extend((1..=i + 1).map(|k| hidden.join(format!("test_{k:02}.py"))).filter(|p| p.exists()));
             let grade = a.workload.join("grade.sh");
             let list: Vec<String> = tests.iter().map(|p| format!("'{}'", p.display())).collect();
-            let (passed, grade_out) = sh(&work, &format!("'{}' '{}' {}", grade.display(), work.display(), list.join(" ")));
-            let (own_passed, _) = sh(&work, &format!("'{}' '{}' '{}'", grade.display(), work.display(), hidden.join(format!("test_{n}.py")).display()));
+            let (passed, grade_out) = sh(&work, &format!("'{}' '{}' {}", grade.display(), work.display(), list.join(" ")))?;
+            let (own_passed, _) = sh(&work, &format!("'{}' '{}' '{}'", grade.display(), work.display(), hidden.join(format!("test_{n}.py")).display()))?;
 
             let sess = claude::parse(&stream).ok();
             let (explore, failed_bash, reads) = sess.as_ref().map_or((0, 0, 0), |s| {
@@ -816,7 +964,7 @@ fn main() {
                 "explore_tokens": explore, "failed_bash": failed_bash, "reads": reads,
                 "grade_tail": grade_out.lines().rev().take(3).collect::<Vec<_>>(),
             });
-            writeln!(results, "{rec}").unwrap();
+            writeln!(results, "{rec}").map_err(at(&results_path))?;
             eprintln!(
                 "    solved={own_passed} all={passed} cost=${:.3} turns={} explore={explore} failed_bash={failed_bash} {:.0}s",
                 rec["cost_usd"].as_f64().unwrap_or(0.0),
@@ -824,11 +972,90 @@ fn main() {
                 secs
             );
 
-            let (ok, out) = sh(&work, "git add -A && git commit -qm task --allow-empty && git clean -fdxq");
-            assert!(ok, "commit/clean: {out}");
+            let (ok, out) = sh(&work, "git add -A && git commit -qm task --allow-empty && git clean -fdxq")?;
+            if !ok {
+                return Err(EvalError::Step { step: "commit/clean", output: out });
+            }
         }
     }
-    eprintln!("results: {}", out_dir.join("results.jsonl").display());
+    eprintln!("results: {}", results_path.display());
+    Ok(())
+}
+
+/// Why a `borg-eval` command failed: printed as `borg-eval: {e}`, exit 1. Every case was a panic
+/// before; the messages keep the panics' wording.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EvalError {
+    /// A flag's value that does not parse.
+    #[error("{flag}: bad value {value:?}")]
+    BadArg { flag: &'static str, value: String },
+    /// A flag given without its value.
+    #[error("{flag}: missing value")]
+    MissingValue { flag: &'static str },
+    #[error("unknown flag {flag}")]
+    UnknownFlag { flag: String },
+    /// A path flag naming no usable path.
+    #[error("{flag} {}: {source}", path.display())]
+    Arg {
+        flag: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// A subcommand called the wrong way: its usage line.
+    #[error("{0}")]
+    Usage(&'static str),
+    #[error("--model-proxy {url}: not an http(s) URL")]
+    NotHttp { url: String },
+    #[error("--model-proxy given after the first sandbox was built")]
+    ProxyTooLate,
+    /// A proxy or `BORG_EVAL_NET_ALLOW` URL the sandbox's network bridge cannot carry.
+    #[error("{setting} {url}: {source}")]
+    Bridge {
+        setting: &'static str,
+        url: String,
+        #[source]
+        source: BridgeUrl,
+    },
+    #[error("HOME is not set")]
+    NoHome,
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("network bridge socket {}: {source}", path.display())]
+    Socket {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("net-bridge 127.0.0.1:{port}: {source}")]
+    Listen {
+        port: u16,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("current executable: {0}")]
+    Exe(#[source] std::io::Error),
+    /// A fixed command (`sh`, bwrap) that could not be started or waited for: `what` names it.
+    #[error("{what}: {source}")]
+    Run {
+        what: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The command net-bridge wraps could not be started.
+    #[error("net-bridge: {program}: {source}")]
+    Exec {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+    /// A harness step's shell command failed: its output.
+    #[error("{step}: {output}")]
+    Step { step: &'static str, output: String },
 }
 
 #[cfg(test)]
@@ -850,6 +1077,85 @@ mod tests {
         assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32000");
         assert_eq!(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
         assert_eq!(env["DISABLE_TELEMETRY"], "1");
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("borg-eval-main-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn strings(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bad_run_flags_are_errors_not_panics() {
+        let err = |a: &[&str]| parse_args(strings(a)).err().map(|e| e.to_string());
+        assert_eq!(err(&["--seeds", "three"]).as_deref(), Some(r#"--seeds: bad value "three""#));
+        assert_eq!(err(&["--bogus", "x"]).as_deref(), Some("unknown flag --bogus"));
+        let e = err(&["--workload", "/nonexistent/borg-eval-workload"]).unwrap();
+        assert!(e.starts_with("--workload /nonexistent/borg-eval-workload: "), "{e}");
+        let dir = tmp("args");
+        let a = parse_args(strings(&["--workload", &dir.display().to_string(), "--seeds", "2", "--run", "r"])).unwrap();
+        assert_eq!((a.seeds, a.run.as_str(), a.workload), (2, "r", fs::canonicalize(&dir).unwrap()));
+    }
+
+    #[test]
+    fn sh_that_cannot_start_is_an_error() {
+        let e = sh(Path::new("/nonexistent/borg-eval-dir"), "true").unwrap_err();
+        assert!(matches!(e, EvalError::Run { what: "sh", .. }), "{e:?}");
+        assert!(e.to_string().starts_with("sh: "), "{e}");
+        assert_eq!(sh(Path::new("/"), "echo hi; exit 3").unwrap(), (false, "hi\n".to_string()));
+    }
+
+    #[test]
+    fn a_repo_that_cannot_be_copied_is_an_error() {
+        let dir = tmp("fresh");
+        let e = fresh_repo(&dir.join("no-workload"), &dir.join("s0/repo")).unwrap_err();
+        assert!(matches!(e, EvalError::Step { step: "copy repo", .. }), "{e:?}");
+        assert!(e.to_string().starts_with("copy repo: "), "{e}");
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_created_fails_before_the_sandbox() {
+        let dir = tmp("stream");
+        let stream = dir.join("missing/s.jsonl");
+        let e = bwrap_claude(&dir, &[], &[], &[], "", &stream, 5).unwrap_err();
+        assert!(matches!(&e, EvalError::Io { path, .. } if *path == stream), "{e:?}");
+    }
+
+    #[test]
+    fn bad_model_proxy_urls_are_errors() {
+        let e = set_model_proxy("ftp://127.0.0.1:4000".into()).unwrap_err();
+        assert_eq!(e.to_string(), "--model-proxy ftp://127.0.0.1:4000: not an http(s) URL");
+        let e = net_ports("https://api.example:443").unwrap_err();
+        assert_eq!(e.to_string(), "--model-proxy https://api.example:443: only a plain http loopback URL can be bridged into the sandbox");
+    }
+
+    #[test]
+    fn net_bridge_and_sandbox_exec_reject_bad_arguments() {
+        let e = net_bridge(&strings(&["4000=/s"])).unwrap_err();
+        assert_eq!(e.to_string(), "net-bridge PORT=SOCKET... -- argv");
+        assert_eq!(net_bridge(&strings(&["4000=/s", "--"])).unwrap_err().to_string(), "net-bridge: no command");
+        let e = net_bridge(&strings(&["x=/s", "--", "true"])).unwrap_err();
+        assert!(matches!(e, EvalError::BadArg { flag: "net-bridge PORT", .. }), "{e:?}");
+        let e = net_bridge(&strings(&["4000", "--", "true"])).unwrap_err();
+        assert!(matches!(e, EvalError::BadArg { flag: "net-bridge PORT=SOCKET", .. }), "{e:?}");
+        let e = sandbox_exec(&strings(&["/", "--direct-claude", "--bogus"])).unwrap_err();
+        assert_eq!(e.to_string(), "unknown flag --bogus");
+        let e = sandbox_exec(&strings(&["/", "--direct-claude", "--rw"])).unwrap_err();
+        assert_eq!(e.to_string(), "--rw: missing value");
+        let e = sandbox_exec(&strings(&["/", "--direct-claude", "--timeout", "soon"])).unwrap_err();
+        assert!(matches!(e, EvalError::BadArg { flag: "--timeout", .. }), "{e:?}");
+    }
+
+    #[test]
+    fn child_exit_codes_pass_through() {
+        assert_eq!(exit_code(0), ExitCode::SUCCESS);
+        assert_eq!(exit_code(3), ExitCode::from(3));
+        assert_eq!(exit_code(-1), ExitCode::FAILURE);
     }
 
     #[test]

@@ -387,9 +387,16 @@ fn drone_result(out: &[u8]) -> DroneRun {
     DroneRun { answer: None, cost_usd, status: format!("error:{subtype}") }
 }
 
+/// A version, an id or an exception's place in an answer (`says_nothing`).
+static TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[A-Z]+-\d+|\d+\.\d+|\.\w+:\d+").ok());
+
+/// Whether the detector `re` (`None` when it did not build: it matches nothing) matches `text`.
+fn hit(re: &LazyLock<Option<Regex>>, text: &str) -> bool {
+    re.as_ref().is_some_and(|r| r.is_match(text))
+}
+
 /// "nothing", or one short sentence starting with it that names no version, id or exception.
 fn says_nothing(answer: &str) -> bool {
-    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Z]+-\d+|\d+\.\d+|\.\w+:\d+").unwrap());
     let t = answer.trim();
     let low = t.to_lowercase();
     let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
@@ -398,7 +405,7 @@ fn says_nothing(answer: &str) -> bool {
         Some(&"nothing") => {
             words.len() <= 20
                 && !words.iter().any(|w| matches!(*w, "but" | "however" | "except" | "although" | "though"))
-                && !TOKEN.is_match(t)
+                && !hit(&TOKEN, t)
                 && t.lines().filter(|l| !l.trim().is_empty()).count() == 1
         }
         _ => false,
@@ -468,13 +475,13 @@ pub fn manifest_deps(cwd: &Path) -> Vec<Dep> {
     out
 }
 
-static VER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:\.\d+){0,3}").unwrap());
+static VER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\d+(?:\.\d+){0,3}").ok());
 
 /// The version a requirement pins: its first version number, if it starts like a version
 /// (`9.0.0`, `^9.0`, `~9`, `>=2.6,<3`, `=1.2.3`, `v9`); `workspace:*`, `file:..`, `*` pin nothing.
 fn version_of(spec: &str) -> Option<String> {
     let s = spec.trim().trim_start_matches(['^', '~', '=', '>', '<', '!', ' ', 'v', '[', '(']);
-    s.starts_with(|c: char| c.is_ascii_digit()).then(|| VER.find(s).map(|m| m.as_str().to_string())).flatten()
+    s.starts_with(|c: char| c.is_ascii_digit()).then(|| VER.as_ref()?.find(s).map(|m| m.as_str().to_string())).flatten()
 }
 
 fn maven_dep(group: &str, artifact: &str, version: Option<String>) -> Dep {
@@ -487,14 +494,15 @@ fn maven_dep(group: &str, artifact: &str, version: Option<String>) -> Dep {
     }
 }
 
-static GRADLE_COORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"["']([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+)(?::([^"'\s:@]+))?(?:@[A-Za-z]+)?["']"#).unwrap());
+static GRADLE_COORD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"["']([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+)(?::([^"'\s:@]+))?(?:@[A-Za-z]+)?["']"#).ok());
 
 /// `"group:artifact:version"` strings; `$var` / `${var}` versions are looked up in the file and in
 /// gradle.properties (`var=9.0.0`, `val var = "9.0.0"`, `ext.var = '9.0.0'`).
 fn gradle(text: &str, props: &str) -> Vec<Dep> {
     GRADLE_COORD
-        .captures_iter(text)
+        .iter()
+        .flat_map(|r| r.captures_iter(text))
         .map(|c| {
             let v = c.get(3).map(|m| m.as_str()).and_then(|v| match v.strip_prefix('$') {
                 Some(var) => lookup(&[text, props], var.trim_matches(['{', '}'])),
@@ -516,8 +524,7 @@ fn lookup(texts: &[&str], name: &str) -> Option<String> {
 /// into `[versions]` (`version.ref = "x"`, `version = { ref = "x" }`), whose values may be rich
 /// versions too (`x = { require = "9.0.0" }`).
 fn version_catalog(text: &str) -> Vec<Dep> {
-    static KV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"([A-Za-z.]+)\s*=\s*"([^"]*)""#).unwrap());
-    static NESTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bversion\s*=\s*\{([^}]*)\}").unwrap());
+    let kv_of = |s: &str| -> HashMap<String, String> { KV.iter().flat_map(|r| r.captures_iter(s)).map(|c| (c[1].to_string(), c[2].to_string())).collect() };
     let mut versions: HashMap<String, String> = HashMap::new();
     let mut entries: Vec<String> = Vec::new();
     let mut section = String::new();
@@ -536,7 +543,7 @@ fn version_catalog(text: &str) -> Vec<Dep> {
     }
     // A version value: `"9.0.0"`, or a rich version `{ strictly | require | prefer = "9.0.0" }`.
     let rich = |v: &str| -> Option<String> {
-        let kv: HashMap<String, String> = KV.captures_iter(v).map(|c| (c[1].to_string(), c[2].to_string())).collect();
+        let kv = kv_of(v);
         match v.trim_start().starts_with('{') {
             true => ["strictly", "require", "prefer"].iter().find_map(|k| kv.get(*k).and_then(|x| version_of(x))),
             false => version_of(v.trim().trim_matches(['"', '\''])),
@@ -552,9 +559,12 @@ fn version_catalog(text: &str) -> Vec<Dep> {
             continue;
         }
         // `version = { ... }` is read on its own: its keys (`ref`, `strictly`) are not the library's.
-        let nested = NESTED.captures(&v).map(|c| c[1].to_string());
-        let flat = NESTED.replace(&v, "");
-        let kv: HashMap<String, String> = KV.captures_iter(&flat).map(|c| (c[1].to_string(), c[2].to_string())).collect();
+        let nested = NESTED.as_ref().and_then(|r| r.captures(&v)).map(|c| c[1].to_string());
+        let flat = match NESTED.as_ref() {
+            Some(r) => r.replace(&v, ""),
+            None => std::borrow::Cow::Borrowed(v.as_str()),
+        };
+        let kv = kv_of(&flat);
         let (g, a) = match kv.get("module").and_then(|m| m.split_once(':')) {
             Some((g, a)) => (g.to_string(), a.to_string()),
             None => match (kv.get("group"), kv.get("name")) {
@@ -565,7 +575,7 @@ fn version_catalog(text: &str) -> Vec<Dep> {
         let by_ref = |r: &String| versions.get(r).and_then(|x| rich(x));
         let ver = match &nested {
             Some(n) => {
-                let inner: HashMap<String, String> = KV.captures_iter(n).map(|c| (c[1].to_string(), c[2].to_string())).collect();
+                let inner = kv_of(n);
                 inner.get("ref").and_then(by_ref).or_else(|| rich(&format!("{{{n}}}")))
             }
             None => kv.get("version").and_then(|x| version_of(x)).or_else(|| kv.get("version.ref").and_then(by_ref)),
@@ -577,9 +587,10 @@ fn version_catalog(text: &str) -> Vec<Dep> {
 
 /// pom.xml `<dependency>` blocks; `${prop}` versions from `<properties>`.
 fn pom(text: &str) -> Vec<Dep> {
-    static DEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<dependency>(.*?)</dependency>").unwrap());
     let tag = |block: &str, t: &str| Regex::new(&format!(r"<{t}>\s*([^<]*?)\s*</{t}>")).ok().and_then(|re| re.captures(block).map(|c| c[1].to_string()));
-    DEP.captures_iter(text)
+    POM_DEP
+        .iter()
+        .flat_map(|r| r.captures_iter(text))
         .filter_map(|c| {
             let block = &c[1];
             let (g, a) = (tag(block, "groupId")?, tag(block, "artifactId")?);
@@ -609,6 +620,19 @@ fn package_json(text: &str) -> Vec<Dep> {
     out
 }
 
+/// A `key = "value"` pair of a TOML inline table (`version_catalog`).
+static KV: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"([A-Za-z.]+)\s*=\s*"([^"]*)""#).ok());
+/// `version = { ... }` in a catalog entry (`version_catalog`).
+static NESTED: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\bversion\s*=\s*\{([^}]*)\}").ok());
+/// A pom.xml `<dependency>` block (`pom`).
+static POM_DEP: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?s)<dependency>(.*?)</dependency>").ok());
+/// A run of `-_.` in a Python package name (`normalise_py`).
+static PY_RUN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[-_.]+").ok());
+/// A PEP 508 requirement's name and version part (`pep508`).
+static PEP508: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)").ok());
+/// A quoted TOML string (`pyproject`).
+static TOML_STR: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'"#).ok());
+
 /// The `[section]` of each `key = value` line of a TOML file (dotted headers as written, quotes kept).
 fn toml_lines(text: &str) -> Vec<(String, &str)> {
     let mut section = String::new();
@@ -624,8 +648,8 @@ fn toml_lines(text: &str) -> Vec<(String, &str)> {
     out
 }
 
-static INLINE_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bversion\s*=\s*["']([^"']+)["']"#).unwrap());
-static INLINE_PACKAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bpackage\s*=\s*["']([^"']+)["']"#).unwrap());
+static INLINE_VERSION: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"\bversion\s*=\s*["']([^"']+)["']"#).ok());
+static INLINE_PACKAGE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"\bpackage\s*=\s*["']([^"']+)["']"#).ok());
 
 /// `name = "1.2"` or `name = { version = "1.2", ... }`: the version and the renamed package, if any.
 fn toml_dep_value(v: &str) -> (Option<String>, Option<String>) {
@@ -633,7 +657,10 @@ fn toml_dep_value(v: &str) -> (Option<String>, Option<String>) {
     if v.starts_with(['"', '\'']) {
         return (version_of(v.trim_matches(['"', '\''])), None);
     }
-    (INLINE_VERSION.captures(v).and_then(|c| version_of(&c[1])), INLINE_PACKAGE.captures(v).map(|c| c[1].to_string()))
+    (
+        INLINE_VERSION.as_ref().and_then(|r| r.captures(v)).and_then(|c| version_of(&c[1])),
+        INLINE_PACKAGE.as_ref().and_then(|r| r.captures(v)).map(|c| c[1].to_string()),
+    )
 }
 
 /// Cargo.toml: `[dependencies]`-like tables (dev, build, workspace, target) and `[dependencies.x]`.
@@ -673,14 +700,16 @@ fn cargo(text: &str) -> Vec<Dep> {
 
 /// PEP 503 name normalisation: lowercase, runs of `-_.` as one `-`.
 fn normalise_py(name: &str) -> String {
-    static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-_.]+").unwrap());
-    RUN.replace_all(&name.to_lowercase(), "-").into_owned()
+    let low = name.to_lowercase();
+    match PY_RUN.as_ref() {
+        Some(r) => r.replace_all(&low, "-").into_owned(),
+        None => low,
+    }
 }
 
 /// A PEP 508 requirement: `flowlib[extra]>=2.6.0,<3; python_version>"3.9"`.
 fn pep508(req: &str) -> Option<Dep> {
-    static REQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)\s*(?:\[[^\]]*\])?\s*([^;]*)").unwrap());
-    let c = REQ.captures(req)?;
+    let c = PEP508.as_ref()?.captures(req)?;
     let name = c[1].to_string();
     let rest = c[2].trim().trim_start_matches('(');
     let version = rest.starts_with(['=', '<', '>', '~', '!', '^']).then(|| version_of(rest)).flatten();
@@ -690,7 +719,6 @@ fn pep508(req: &str) -> Option<Dep> {
 /// pyproject.toml: PEP 621 `dependencies` / optional dependencies / dependency groups, and Poetry's
 /// dependency tables.
 fn pyproject(text: &str) -> Vec<Dep> {
-    static STR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'"#).unwrap());
     let mut out = Vec::new();
     // An array being read: requirement strings until its closing ']'.
     let mut in_array = false;
@@ -713,7 +741,7 @@ fn pyproject(text: &str) -> Vec<Dep> {
         if starts || in_array {
             // Strip a trailing comment before looking for the closing bracket.
             let body = value.split(" #").next().unwrap_or(value);
-            for c in STR.captures_iter(body) {
+            for c in TOML_STR.iter().flat_map(|r| r.captures_iter(body)) {
                 out.extend(pep508(c.get(1).or(c.get(2)).map_or("", |m| m.as_str())));
             }
             in_array = !body.trim_end().ends_with(']');
@@ -725,6 +753,13 @@ fn pyproject(text: &str) -> Vec<Dep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        for re in [&TOKEN, &VER, &GRADLE_COORD, &KV, &NESTED, &POM_DEP, &INLINE_VERSION, &INLINE_PACKAGE, &PY_RUN, &PEP508, &TOML_STR] {
+            assert!(re.is_some());
+        }
+    }
     use std::cell::Cell;
 
     struct Dir(PathBuf);

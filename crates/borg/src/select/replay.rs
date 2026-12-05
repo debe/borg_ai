@@ -645,13 +645,13 @@ fn fitted<'a>(cache: &'a mut HashMap<String, Option<Fitted>>, text: &str, upto: 
 /// summary its record names (`Outcome::seen`, read before the model call, so it can end before
 /// records other checks appended meanwhile), else every line before the record. Err when the named
 /// summary is not a line boundary before the record.
-fn seen_at(o: &Outcome, text: &str, here: usize) -> Result<usize, String> {
+fn seen_at(o: &Outcome, text: &str, here: usize) -> Result<usize, ReplayError> {
     if o.seen.is_empty() {
         return Ok(here);
     }
     let at = o.seen.split('-').next().and_then(|a| a.parse::<usize>().ok());
     at.filter(|&a| a <= here && text.is_char_boundary(a) && (a == 0 || text[..a].ends_with('\n')))
-        .ok_or_else(|| format!("its summary {:?} is no line boundary before it", o.seen))
+        .ok_or_else(|| ReplayError::NotABoundary { seen: o.seen.as_str().into() })
 }
 
 /// Whether the graded record `o` came with history copied from another store's log: the summary or the
@@ -748,7 +748,7 @@ fn as_logged(text: &str, lessons: &Path) -> AsLogged {
                     Ok(_) if check.o.fit.is_empty() => Ok(&mut s),
                     Ok(upto) => fitted(&mut fits, text, upto, &check.o.fit, budget)
                         .filter(|f| check.o.seen.is_empty() || f.key() == check.o.seen)
-                        .ok_or_else(|| format!("no summary with fit {:?} and key {:?} before it", check.o.fit, check.o.seen)),
+                        .ok_or_else(|| ReplayError::NoSummary { fit: check.o.fit.as_str().into(), seen: check.o.seen.as_str().into() }),
                 };
                 let miss = match found {
                     Err(e) => Some(format!("{}: {e}", check.line())),
@@ -1337,7 +1337,7 @@ type Fitter<'f, 'a> = dyn Fn(Value, &[&Label], i64) -> Option<Predictor<'a>> + '
 
 /// Each label's leave-future-out prediction by `value` (`fit` refitted wherever what is known before
 /// a check changed), or why there is none.
-fn predictions<'a>(labels: &[Label], value: Value, fit: &Fitter<'_, 'a>) -> Result<Vec<f64>, String> {
+fn predictions<'a>(labels: &[Label], value: Value, fit: &Fitter<'_, 'a>) -> Result<Vec<f64>, ReplayError> {
     let changes = changes(labels);
     let mut order: Vec<usize> = (0..labels.len()).collect();
     order.sort_by_key(|&i| labels[i].check_ms);
@@ -1350,7 +1350,7 @@ fn predictions<'a>(labels: &[Label], value: Value, fit: &Fitter<'_, 'a>) -> Resu
         }
         if fitted.as_ref().is_none_or(|(n, _)| *n != known) {
             let past: Vec<&Label> = labels.iter().filter(|l| l.first() < at).collect();
-            let Some(m) = fit(value, &past, at) else { return Err("no value model yet (select/policy.rs)".into()) };
+            let Some(m) = fit(value, &past, at) else { return Err(ReplayError::NoModel) };
             fitted = Some((known, m));
         }
         if let Some((_, m)) = &fitted {
@@ -1404,7 +1404,7 @@ fn calibration<'a>(labels: &[Label], unjoined: usize, fit: &Fitter<'_, 'a>) -> P
     let full = match predictions(labels, Value::Full, fit) {
         Ok(p) => compare(labels, &grade, &p, &ss),
         Err(why) => {
-            (p2.verdict, p2.why) = (Verdict::NotRun, why);
+            (p2.verdict, p2.why) = (Verdict::NotRun, why.to_string());
             return p2;
         }
     };
@@ -3359,9 +3359,30 @@ fn pooled_main(files: &[&str], json: bool) -> i32 {
     0
 }
 
+/// Why a check is not replayed, or P2 has no predictions: the text the report shows for it.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum ReplayError {
+    /// The summary a graded record names (`Outcome::seen`) is no line boundary before the record.
+    #[error("its summary {seen:?} is no line boundary before it")]
+    NotABoundary { seen: Box<str> },
+    /// No summary before the record holds the fit and key it names.
+    #[error("no summary with fit {fit:?} and key {seen:?} before it")]
+    NoSummary { fit: Box<str>, seen: Box<str> },
+    #[error("no value model yet (select/policy.rs)")]
+    NoModel,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The replay's misses keep the text its report showed when they were strings.
+    #[test]
+    fn replay_errors_keep_their_text() {
+        assert_eq!(ReplayError::NotABoundary { seen: "12-3".into() }.to_string(), "its summary \"12-3\" is no line boundary before it");
+        assert_eq!(ReplayError::NoSummary { fit: "7".into(), seen: "".into() }.to_string(), "no summary with fit \"7\" and key \"\" before it");
+        assert_eq!(ReplayError::NoModel.to_string(), "no value model yet (select/policy.rs)");
+    }
 
     /// Judge v3 (0.7.5): a point that never came up is a verdict of no change (the readout's 0 over its
     /// chance of a verdict, and a verdict for the judge-missingness fit), a remaining consequence an

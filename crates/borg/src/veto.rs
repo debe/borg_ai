@@ -62,7 +62,8 @@ pub const INVARIANT: &str = "- invariant: if the reason names an invariant of th
 pub const KEEP_OPTION: &str = "keep it a lesson only";
 pub const RATIFY_OPTION: &str = "ratify: make it a constraint (only an engineer can)";
 
-static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*borg\s+no\b[\s:,.-]*(.*)$").unwrap());
+/// A detector: `None` when it did not build, and then no prompt is a veto.
+static PREFIX: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?is)^\s*borg\s+no\b[\s:,.-]*(.*)$").ok());
 
 /// The most characters of a veto's reason that its episode keeps. Guard: bounds the episode, as a
 /// correction's text is bounded where the hook captures it (hook.rs `capture_prompt`): the same bound.
@@ -81,7 +82,7 @@ pub fn enabled() -> bool {
 /// The reason of a prompt that is a veto ("borg no: never …"), trimmed, at most `REASON_CHARS`; None
 /// when it is not a veto or its reason is shorter than `REASON_MIN` characters.
 pub fn reason_in(prompt: &str) -> Option<String> {
-    let reason = PREFIX.captures(prompt)?.get(1)?.as_str().trim();
+    let reason = PREFIX.as_ref()?.captures(prompt)?.get(1)?.as_str().trim();
     (reason.chars().count() >= REASON_MIN).then(|| reason.chars().take(REASON_CHARS).collect())
 }
 
@@ -292,10 +293,10 @@ fn short(session: &str) -> String {
 ///
 /// # Errors
 /// What to name instead.
-pub fn target<'a>(drones: &'a [top::Drone], repo: &str, named: Option<&str>) -> Result<&'a top::Drone, String> {
+pub fn target<'a>(drones: &'a [top::Drone], repo: &str, named: Option<&str>) -> Result<&'a top::Drone, VetoError> {
     if let Some(n) = named {
-        return match top::resolve(drones, n)? {
-            None => Err("a veto names one drone, not local, collective or all".into()),
+        return match top::resolve(drones, n).map_err(VetoError::Named)? {
+            None => Err(VetoError::NotOne),
             Some(d) => Ok(d),
         };
     }
@@ -303,10 +304,10 @@ pub fn target<'a>(drones: &'a [top::Drone], repo: &str, named: Option<&str>) -> 
     let active: Vec<&top::Drone> = here.iter().copied().filter(|d| d.state != State::Ended).collect();
     match active.as_slice() {
         [d] => Ok(d),
-        [] => here.into_iter().max_by_key(|d| d.p.ms).ok_or_else(|| format!("no drone in {repo} (`borg top`): name a session with --session")),
+        [] => here.into_iter().max_by_key(|d| d.p.ms).ok_or_else(|| VetoError::NoDrone { repo: repo.into() }),
         many => {
             let names: Vec<String> = many.iter().map(|d| format!("{}: {} {}", d.number, d.designation, short(&d.p.session))).collect();
-            Err(format!("{} drones work in {repo}: name one with --session ({})", many.len(), names.join(", ")))
+            Err(VetoError::Several { count: many.len(), repo: repo.into(), names: names.join(", ").into() })
         }
     }
 }
@@ -361,7 +362,7 @@ pub fn constraints_path(store: &Path) -> PathBuf {
 ///
 /// # Errors
 /// When the constraints file cannot be appended.
-pub fn ratify(store: &Path, e: &queen::Entry, answer: &str, author: &str, now: i64) -> Result<bool, String> {
+pub fn ratify(store: &Path, e: &queen::Entry, answer: &str, author: &str, now: i64) -> Result<bool, VetoError> {
     if !answer.trim().to_lowercase().starts_with("ratify") {
         return Ok(false);
     }
@@ -374,8 +375,30 @@ pub fn ratify(store: &Path, e: &queen::Entry, answer: &str, author: &str, now: i
     };
     let line = json!({"id": format!("c{}", &e.decision_key[..8.min(e.decision_key.len())]), "text": crate::notes::redact(&field("invariant: ")),
         "lesson": lesson, "scope": scope, "repo": repo, "reach": reach, "by": author, "ms": now, "source": "veto", "check": ""});
-    learn::append_jsonl(&constraints_path(store), &line).map_err(|err| err.to_string())?;
+    let path = constraints_path(store);
+    learn::append_jsonl(&path, &line).map_err(|source| VetoError::Constraints { path, source })?;
     Ok(true)
+}
+
+/// Why a veto names no drone, or a ratified constraint was not written.
+#[derive(Debug, thiserror::Error)]
+pub enum VetoError {
+    /// `--session` names no drone, or several (top.rs `resolve`).
+    #[error(transparent)]
+    Named(#[from] top::Miss),
+    #[error("a veto names one drone, not local, collective or all")]
+    NotOne,
+    #[error("no drone in {repo} (`borg top`): name a session with --session")]
+    NoDrone { repo: Box<str> },
+    #[error("{count} drones work in {repo}: name one with --session ({names})")]
+    Several { count: usize, repo: Box<str>, names: Box<str> },
+    /// The constraints file cannot be appended (a fence refusal included).
+    #[error("{source}")]
+    Constraints {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// `borg no`'s flags (completions.rs).
@@ -485,6 +508,11 @@ pub fn main(args: &[&str]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        assert!(PREFIX.is_some());
+    }
     use crate::presence::Presence;
 
     /// Oracle: reading `kind` first skips only lines the old full parse found no veto in, and reading
@@ -581,9 +609,9 @@ mod tests {
     fn a_terminal_veto_targets_the_one_local_drone_of_the_repo_or_asks() {
         let one = vec![drone("aaaa1111", "app", State::Working, 10, "", 1), drone("bbbb2222", "other", State::Working, 20, "", 2)];
         assert_eq!(target(&one, "app", None).unwrap().p.session, "aaaa1111");
-        assert!(target(&one, "nope", None).unwrap_err().contains("no drone in nope"));
+        assert!(target(&one, "nope", None).unwrap_err().to_string().contains("no drone in nope"));
         let two = vec![drone("aaaa1111", "app", State::Working, 10, "", 1), drone("cccc3333", "app", State::Idle, 30, "", 2)];
-        let err = target(&two, "app", None).unwrap_err();
+        let err = target(&two, "app", None).unwrap_err().to_string();
         assert!(
             err.contains("2 drones work in app") && err.contains("aaaa1111") && err.contains("cccc3333") && err.contains("1: Ann · app · claude aaaa1111"),
             "{err}"

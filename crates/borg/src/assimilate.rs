@@ -335,9 +335,16 @@ impl Replay {
         }
     }
 
-    /// `call` is the harness's id of the tool call it is about (empty for a prompt: learn.rs
-    /// `transcript_id`), `rejected_tool` the refused call and the cwd it was refused in.
-    fn episode(&mut self, ms: i64, call: &str, rejected_tool: Option<(String, String)>, correction: String) -> &mut Found {
+    /// An episode found here, kept as it is (`found`).
+    fn episode(&mut self, ms: i64, call: &str, rejected_tool: Option<(String, String)>, correction: String) {
+        let f = self.found(ms, call, rejected_tool, correction);
+        self.out.push(f);
+    }
+
+    /// An episode found here, for the caller to finish and push. `call` is the harness's id of the tool
+    /// call it is about (empty for a prompt: learn.rs `transcript_id`), `rejected_tool` the refused call
+    /// and the cwd it was refused in.
+    fn found(&self, ms: i64, call: &str, rejected_tool: Option<(String, String)>, correction: String) -> Found {
         let (rejected_tool, tool_cwd) = match rejected_tool {
             Some((tool, cwd)) => (Some(tool), cwd),
             None => (None, self.cwd.clone()),
@@ -355,8 +362,7 @@ impl Replay {
             harness_version: self.version.clone(),
             ..Episode::default()
         };
-        self.out.push(Found { cwd: self.cwd.clone(), task_cwd: self.task.1.clone(), agent_cwd: self.said.1.clone(), tool_cwd, episode });
-        self.out.last_mut().expect("just pushed")
+        Found { cwd: self.cwd.clone(), task_cwd: self.task.1.clone(), agent_cwd: self.said.1.clone(), tool_cwd, episode }
     }
 
     fn assistant_text(&mut self, t: &str) {
@@ -380,9 +386,10 @@ impl Replay {
         // wordless denial, never the session's task nor a correction.
         if let Some(reason) = crate::veto::enabled().then(|| crate::veto::reason_in(t)).flatten() {
             self.denied = None;
-            let f = self.episode(ms, "", None, reason);
+            let mut f = self.found(ms, "", None, reason);
             f.episode.id = format!("no-{}", f.episode.id);
             f.episode.kind = crate::veto::KIND.into();
+            self.out.push(f);
             return;
         }
         if let Some((tool, cwd, call)) = self.denied.take() {
@@ -402,8 +409,9 @@ impl Replay {
                 self.episode(ms, "", None, take(t, learn::EXCERPT_CHARS));
             }
             learn::Gate::Model if !self.task.0.is_empty() => {
-                let f = self.episode(ms, "", None, learn::head_chars(t, learn::EXCERPT_CHARS).to_owned());
+                let mut f = self.found(ms, "", None, learn::head_chars(t, learn::EXCERPT_CHARS).to_owned());
                 f.episode.kind = learn::candidates::KIND.into();
+                self.out.push(f);
             }
             learn::Gate::Regex | learn::Gate::Model => {}
         }
@@ -437,10 +445,11 @@ impl Replay {
         self.denied = None;
         let Some(said) = answer_text(asked) else { return };
         let (proposal, cwd) = (asked_text(asked), self.cwd.clone());
-        let f = self.episode(ms, call, None, said);
+        let mut f = self.found(ms, call, None, said);
         f.episode.via = learn::ANSWER.into();
         f.episode.agent = proposal;
         f.agent_cwd = cwd;
+        self.out.push(f);
     }
 }
 
@@ -2236,7 +2245,7 @@ mod tests {
             .iter()
             .map(|s| match s {
                 Step::Tool(_, _, t, _) | Step::Said(t) => t.clone(),
-                Step::Prompt(..) | Step::Answer(..) => unreachable!(),
+                Step::Prompt(..) | Step::Answer(..) => panic!("only tools and said lines here"),
             })
             .collect();
         assert_eq!(order, ["a", "b", "then", "c"]);

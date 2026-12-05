@@ -21,11 +21,11 @@ use serde::{Deserialize, Serialize};
 
 use borg::follow::{self, Follow, Held, Mark};
 
-use crate::cache::Cache;
-use crate::identity::{self, Identity};
-use crate::lines::{self, Hash, Snapshot};
-use crate::membership::Membership;
-use crate::{from_hex, from_lower_hex, to_hex};
+use crate::cache::{Cache, CacheError};
+use crate::identity::{self, Identity, IdentityError};
+use crate::lines::{self, Hash, LinesError, Snapshot};
+use crate::membership::{Membership, MembershipError};
+use crate::{HexError, from_hex, from_lower_hex, to_hex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
@@ -47,11 +47,15 @@ impl Origin {
     }
 
     /// The record is `key`'s signature for exactly this line.
-    pub fn verify(&self, line: &str) -> Result<(), String> {
+    ///
+    /// # Errors
+    /// The record names another line, or its signature does not hold.
+    pub fn verify(&self, line: &str) -> Result<(), OriginError> {
         if from_hex::<32>(&self.h)? != lines::hash(line) {
-            return Err("origin names another line".into());
+            return Err(OriginError::OtherLine);
         }
-        identity::verify(&self.key, &signed(&self.h, self.ms), &self.sig).map_err(|e| format!("origin of {}: {e}", &self.h[..8]))
+        identity::verify(&self.key, &signed(&self.h, self.ms), &self.sig)
+            .map_err(|source| OriginError::Signature { h: self.h.get(..8).unwrap_or(&self.h).into(), source: Box::new(source) })
     }
 }
 
@@ -68,17 +72,27 @@ pub fn load(home: &Path) -> HashMap<Hash, Origin> {
     Index::read(home).origins()
 }
 
-pub fn append<'o>(home: &Path, records: impl IntoIterator<Item = &'o Origin>) -> Result<(), String> {
-    let text: String = records.into_iter().map(|o| format!("{}\n", serde_json::to_string(o).unwrap())).collect();
+/// Appends `records` to the store's origins, one per line: a log as the synced ones are, so its failures
+/// are theirs (lines.rs [`LinesError`]).
+///
+/// # Errors
+/// A record does not serialise, the store's write fence refused, or the file cannot be written.
+pub fn append<'o>(home: &Path, records: impl IntoIterator<Item = &'o Origin>) -> Result<(), LinesError> {
+    let mut text = String::new();
+    for o in records {
+        text.push_str(&serde_json::to_string(o)?);
+        text.push('\n');
+    }
     if text.is_empty() {
         return Ok(());
     }
     let p = path(home);
-    std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
+    let dir = identity::dir(home);
+    std::fs::create_dir_all(&dir).map_err(|source| LinesError::Dir { path: dir, source })?;
     // Under the store's write fence (borg fence.rs): an erase removes the records of the lines it removes.
-    let _fence = borg::fence::around(&p).map_err(|e| e.to_string())?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    f.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))
+    let _fence = borg::fence::around(&p)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(lines::at(&p))?;
+    f.write_all(text.as_bytes()).map_err(lines::at(&p))
 }
 
 /// `Origin` borrowed from its line: the same fields, so the same lines parse. Hex holds no escape, but a
@@ -286,8 +300,8 @@ pub fn admitted<'a>(set: &'a Snapshot, origins: &Index, m: &Membership) -> BTree
 ///
 /// # Errors
 /// A file that cannot be written, or the fence held shared by this thread.
-pub fn quarantine(home: &Path, log: &Path, m: &Membership, origins: &Index, cache: &Cache) -> Result<Option<usize>, String> {
-    quarantine_until(home, log, m, origins, cache, Instant::now() + borg::fence::ERASE_WAIT).map_err(|e| e.to_string())
+pub fn quarantine(home: &Path, log: &Path, m: &Membership, origins: &Index, cache: &Cache) -> Result<Option<usize>, QuarantineError> {
+    quarantine_until(home, log, m, origins, cache, Instant::now() + borg::fence::ERASE_WAIT)
 }
 
 /// [`quarantine`], polling for the store's fence until `until` at most (once when it has passed).
@@ -301,7 +315,7 @@ fn quarantine_until(home: &Path, log: &Path, m: &Membership, origins: &Index, ca
     if moved.is_some_and(|n| n > 0) {
         // A removed line may have been the winning version of a lesson: make the winner among the
         // remaining lines the last one again, or the conscience would ask an older version.
-        cache.settle(log).map_err(QuarantineError::Settle)?;
+        cache.settle(log)?;
     }
     Ok(moved)
 }
@@ -314,22 +328,24 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> QuarantineError + '_ {
 /// The lessons' log, which `borg learn` holds the lock of for its whole run.
 const LESSONS: &str = "lessons.jsonl";
 
-/// Why a quarantine failed (`fenced`, `move_out`, `quarantine_until`, `apply_within`); a String only in
-/// the public `quarantine` and `apply`, whose signatures predate it.
+/// Why a quarantine failed (`quarantine`, `apply` and the steps under them).
 #[derive(Debug, thiserror::Error)]
-enum QuarantineError {
+pub enum QuarantineError {
     #[error(transparent)]
     Fence(#[from] borg::fence::FenceError),
-    // The source in the message too: `quarantine` hands it on as a String.
+    // The source in the message too: the edges print this error alone, as they printed its String.
     #[error("{}: {source}", path.display())]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    /// `Cache::settle`'s error, a String in its own signature.
-    #[error("{0}")]
-    Settle(String),
+    /// The settle after the lines moved out (`Cache::settle`).
+    #[error(transparent)]
+    Settle(#[from] CacheError),
+    /// The membership applied does not serialise for its fingerprint (`fingerprint`).
+    #[error("membership does not serialise: {0}")]
+    Fingerprint(#[source] serde_json::Error),
 }
 
 /// `rewrite` run inside the store's write fence of `log` held exclusive (polled for until `until`)
@@ -380,8 +396,9 @@ fn marker(home: &Path) -> PathBuf {
 }
 
 /// The membership as this node applies it: the signed version and the fork revocations on top.
-fn fingerprint(m: &Membership) -> String {
-    to_hex(blake3::hash(&serde_json::to_vec(m).expect("membership serialises")).as_bytes())
+fn fingerprint(m: &Membership) -> Result<String, QuarantineError> {
+    let json = serde_json::to_vec(m).map_err(QuarantineError::Fingerprint)?;
+    Ok(to_hex(blake3::hash(&json).as_bytes()))
 }
 
 /// What [`apply`] did: how many lines moved, and the log it stopped at when the store's write fence
@@ -399,8 +416,11 @@ pub struct Applied {
 /// whose fence stays busy past it (`quarantine`: None) stops the pass there, unrecorded, for the next
 /// round (`Applied::left`). Not bounded by it: the lessons' log first waits for their lock while a
 /// `borg learn` run holds it, for the whole run (`quarantine`).
-pub fn apply(home: &Path, m: &Membership, cache: &Cache) -> Result<Applied, String> {
-    apply_within(home, m, cache, borg::fence::ERASE_WAIT).map_err(|e| e.to_string())
+///
+/// # Errors
+/// As [`quarantine`], or the marker cannot be written.
+pub fn apply(home: &Path, m: &Membership, cache: &Cache) -> Result<Applied, QuarantineError> {
+    apply_within(home, m, cache, borg::fence::ERASE_WAIT)
 }
 
 /// [`apply`] with a deadline `wait` from now.
@@ -418,13 +438,17 @@ fn apply_within(home: &Path, m: &Membership, cache: &Cache, wait: std::time::Dur
     let dir = identity::dir(home);
     std::fs::create_dir_all(&dir).map_err(io(&dir))?;
     let at = marker(home);
-    std::fs::write(&at, fingerprint(m)).map_err(io(&at))?;
+    std::fs::write(&at, fingerprint(m)?).map_err(io(&at))?;
     Ok(done)
 }
 
 /// `apply`, unless the logs were already checked against exactly this membership.
-pub fn apply_if_new(home: &Path, m: &Membership, cache: &Cache) -> Result<Applied, String> {
-    if std::fs::read_to_string(marker(home)).is_ok_and(|t| t.trim() == fingerprint(m)) {
+///
+/// # Errors
+/// As [`apply`].
+pub fn apply_if_new(home: &Path, m: &Membership, cache: &Cache) -> Result<Applied, QuarantineError> {
+    let fp = fingerprint(m)?;
+    if std::fs::read_to_string(marker(home)).is_ok_and(|t| t.trim() == fp) {
         return Ok(Applied::default());
     }
     apply(home, m, cache)
@@ -433,20 +457,24 @@ pub fn apply_if_new(home: &Path, m: &Membership, cache: &Cache) -> Result<Applie
 /// `borg mesh join`: installs the documents an admin handed over (one version, or the history
 /// file) and quarantines what the resulting membership no longer admits. Returns the installed
 /// membership and what the quarantine did ([`Applied`]: a busy store leaves logs for the next round).
-pub fn join(home: &Path, collective: &str, docs: &[Membership], cache: &Cache) -> Result<(Membership, Applied), String> {
+///
+/// # Errors
+/// A document does not verify or is of another collective, nothing newer than the installed one is
+/// given, or a file cannot be written.
+pub fn join(home: &Path, collective: &str, docs: &[Membership], cache: &Cache) -> Result<(Membership, Applied), OriginError> {
     for d in docs {
         d.verify()?;
         if d.collective != collective {
-            return Err(format!("the membership of {:?}, this directory belongs to {collective:?}", d.collective));
+            return Err(OriginError::OtherCollective { docs: d.collective.as_str().into(), dir: collective.into() });
         }
     }
     let installed = match Membership::load(home)? {
         Some(_) => match Membership::adopt(home, docs)? {
             (m, true) => m,
-            (_, false) => return Err("nothing newer than the installed membership that an admin of it signed; hand over membership-history.jsonl".into()),
+            (_, false) => return Err(OriginError::NothingNewer),
         },
         None => {
-            docs.iter().min_by_key(|d| d.version).ok_or("no membership document")?.save(home)?;
+            docs.iter().min_by_key(|d| d.version).ok_or(OriginError::NoDocument)?.save(home)?;
             Membership::adopt(home, docs)?.0
         }
     };
@@ -458,12 +486,59 @@ pub fn join(home: &Path, collective: &str, docs: &[Membership], cache: &Cache) -
 /// revoked node stamped after `now`, a clock running ahead, may already be here), unless the store's
 /// write fence stays busy past the quarantine's wait: then [`Applied::left`] names the first log left,
 /// and the next mesh round (a sync, the daemon's) quarantines it and the logs after it.
-pub fn revoke(home: &Path, admin: &Identity, key: &str, now: i64, cache: &Cache) -> Result<(Membership, Applied), String> {
-    let mut m = Membership::load(home)?.ok_or("no membership")?;
+///
+/// # Errors
+/// No membership is held, the revocation is refused (`Membership::revoke`), or a file cannot be written.
+pub fn revoke(home: &Path, admin: &Identity, key: &str, now: i64, cache: &Cache) -> Result<(Membership, Applied), OriginError> {
+    let mut m = Membership::load(home)?.ok_or(OriginError::NoMembership)?;
     m.revoke(admin, key, now)?;
     m.save(home)?;
     let moved = apply(home, &m, cache)?;
     Ok((m, moved))
+}
+
+/// Why a line's origin does not hold, or a join or a revocation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum OriginError {
+    /// The record's line hash is no hex of 32 bytes.
+    #[error(transparent)]
+    Hex(#[from] HexError),
+    #[error("origin names another line")]
+    OtherLine,
+    /// `h`: the first 8 characters of the line's hash, as the record wrote it.
+    #[error("origin of {h}: {source}")]
+    Signature {
+        h: Box<str>,
+        #[source]
+        source: Box<IdentityError>,
+    },
+    #[error(transparent)]
+    Membership(Box<MembershipError>),
+    #[error(transparent)]
+    Quarantine(Box<QuarantineError>),
+    #[error("the membership of {docs:?}, this directory belongs to {dir:?}")]
+    OtherCollective { docs: Box<str>, dir: Box<str> },
+    #[error("nothing newer than the installed membership that an admin of it signed; hand over membership-history.jsonl")]
+    NothingNewer,
+    #[error("no membership document")]
+    NoDocument,
+    #[error("no membership")]
+    NoMembership,
+}
+
+// On every line a peer sends (`Origin::verify`): kept small.
+const _: () = assert!(std::mem::size_of::<OriginError>() <= 40);
+
+impl From<MembershipError> for OriginError {
+    fn from(e: MembershipError) -> Self {
+        OriginError::Membership(Box::new(e))
+    }
+}
+
+impl From<QuarantineError> for OriginError {
+    fn from(e: QuarantineError) -> Self {
+        OriginError::Quarantine(Box::new(e))
+    }
 }
 
 #[cfg(test)]
@@ -497,7 +572,7 @@ mod tests {
                 }
             }
         }
-        append(home, &new)?;
+        append(home, &new).map_err(|e| e.to_string())?;
         Ok(new.len())
     }
 
@@ -638,6 +713,28 @@ mod tests {
         assert_eq!(cache.stamp(&home, &me, &logs, 7).unwrap(), Stamped { new: 2, grown: vec![logs[0].as_path()] });
         assert_eq!(cache.stamp(&home, &me, &logs, 8).unwrap(), Stamped::default(), "stamped once");
         assert_eq!(Cache::default().stamp(&home, &me, &logs, 8).unwrap(), Stamped::default(), "also as read whole");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A record for another line, or with a signature that does not hold, is refused, typed, and reads as
+    /// the String it was.
+    #[test]
+    fn a_bad_origin_is_refused_typed() {
+        let home = std::env::temp_dir().join(format!("borg-mesh-origin-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let me = Identity::load_or_create(&home).unwrap();
+        let o = Origin::new(&me, &lines::hash("{\"a\":1}"), 5);
+        assert!(o.verify("{\"a\":1}").is_ok());
+        assert!(matches!(o.verify("{\"b\":2}"), Err(OriginError::OtherLine)));
+        let forged = Origin { ms: 6, ..o.clone() };
+        assert_eq!(forged.verify("{\"a\":1}").unwrap_err().to_string(), format!("origin of {}: bad signature", &o.h[..8]));
+        let garbled = Origin { h: "zz".into(), ..o };
+        assert!(matches!(garbled.verify("{\"a\":1}"), Err(OriginError::Hex(_))));
+
+        let m = Membership::found("work", &me);
+        let e = join(&home, "other", &[m], &Cache::default()).unwrap_err();
+        assert_eq!(e.to_string(), "the membership of \"work\", this directory belongs to \"other\"");
+        assert!(matches!(revoke(&home, &me, &me.public(), 1, &Cache::default()), Err(OriginError::NoMembership)));
         let _ = std::fs::remove_dir_all(&home);
     }
 

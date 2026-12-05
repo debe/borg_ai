@@ -33,7 +33,7 @@ use crate::notes::regress_cosmetic as cosmetic;
 use crate::notes::regress_diff::{self as diff, Hunk};
 pub use crate::notes::regress_git::Git;
 use crate::notes::regress_signals as signals;
-use crate::notes::{self, Excerpt, redact};
+use crate::notes::{self, Excerpt, NotesError, redact};
 use crate::{collective, learn};
 
 /// Free text in a link (a task's first line, a subject) is cut to this many characters. Guard: bounds
@@ -194,19 +194,45 @@ struct Origin {
     renamed: bool,
 }
 
+/// Why a fix commit, or one origin of it, gives no link: the reason `borg regress --explain` lists
+/// (`Skipped::reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum Skip {
+    #[error("timeout")]
+    Timeout,
+    #[error("no-parent")]
+    NoParent,
+    #[error("merge")]
+    Merge,
+    #[error("too-large ({files} files, {lines} lines)")]
+    TooLarge { files: usize, lines: usize },
+    #[error("self")]
+    SelfLink,
+    #[error("no-reasoning")]
+    NoReasoning,
+    #[error("same-session")]
+    SameSession,
+    #[error("too-young ({} < {})", days(*age), days(*min))]
+    TooYoung { age: i64, min: i64 },
+    #[error("duplicate")]
+    Duplicate,
+    #[error("not-ancestor")]
+    NotAncestor,
+}
+
 /// The fix's single parent, or why the commit is skipped whole (root, merge, too large).
-fn shape(git: &Git, cfg: &Cfg, sha: &str) -> Result<String, String> {
-    let parents = git.run(&["rev-parse", &format!("{sha}^@")]).ok_or("timeout")?;
+fn shape(git: &Git, cfg: &Cfg, sha: &str) -> Result<String, Skip> {
+    let parents = git.run(&["rev-parse", &format!("{sha}^@")]).ok_or(Skip::Timeout)?;
     let parents: Vec<&str> = parents.lines().filter(|l| !l.is_empty()).collect();
     let parent = match parents[..] {
-        [] => return Err("no-parent".into()),
+        [] => return Err(Skip::NoParent),
         [p] => p.to_string(),
-        _ => return Err("merge".into()),
+        _ => return Err(Skip::Merge),
     };
-    let numstat = git.run(&["diff", "--numstat", "-z", "-M", "--no-ext-diff", &parent, sha]).ok_or("timeout")?;
+    let numstat = git.run(&["diff", "--numstat", "-z", "-M", "--no-ext-diff", &parent, sha]).ok_or(Skip::Timeout)?;
     let (files, lines) = diff::size(&numstat);
     if files > cfg.max_files || lines > cfg.max_lines {
-        return Err(format!("too-large ({files} files, {lines} lines)"));
+        return Err(Skip::TooLarge { files, lines });
     }
     Ok(parent)
 }
@@ -320,25 +346,25 @@ fn days(secs: i64) -> String {
 }
 
 /// Why origin `o` gives no link, if it does not (module doc).
-fn verdict(run: &Run, fix: &Fix, o: &Origin, why: Option<&Excerpt>) -> Result<(), String> {
+fn verdict(run: &Run, fix: &Fix, o: &Origin, why: Option<&Excerpt>) -> Result<(), Skip> {
     if o.sha == fix.sha {
-        return Err("self".into());
+        return Err(Skip::SelfLink);
     }
     if why.is_none() && !run.any_origin {
-        return Err("no-reasoning".into());
+        return Err(Skip::NoReasoning);
     }
     if why.is_some_and(|e| !fix.session.is_empty() && e.session == fix.session) {
-        return Err("same-session".into());
+        return Err(Skip::SameSession);
     }
     let age = fix.secs.saturating_sub(o.secs);
     if age < run.cfg.min_age_s {
-        return Err(format!("too-young ({} < {})", days(age.max(0)), days(run.cfg.min_age_s)));
+        return Err(Skip::TooYoung { age: age.max(0), min: run.cfg.min_age_s });
     }
     if run.seen.contains(&(o.sha.clone(), fix.sha.clone())) || why.is_some_and(|e| e.fixed_by.iter().any(|r| r.commit == fix.sha)) {
-        return Err("duplicate".into());
+        return Err(Skip::Duplicate);
     }
     if run.git.run(&["merge-base", "--is-ancestor", &o.sha, &fix.sha]).is_none() {
-        return Err("not-ancestor".into());
+        return Err(Skip::NotAncestor);
     }
     Ok(())
 }
@@ -411,7 +437,7 @@ pub fn detect(run: &Run, fix: &Fix) -> Detected {
     let parent = match shape(run.git, run.cfg, &fix.sha) {
         Ok(p) => p,
         Err(reason) => {
-            d.skip(&fix.sha, "", reason);
+            d.skip(&fix.sha, "", reason.to_string());
             return d;
         }
     };
@@ -430,7 +456,7 @@ pub fn detect(run: &Run, fix: &Fix) -> Detected {
         let signals = if several && o.renamed { &[][..] } else { &strength[..] };
         match verdict(run, fix, o, why.get(&o.sha)) {
             Ok(()) => d.links.push(link(run, fix, o, why.get(&o.sha), signals)),
-            Err(reason) => d.skip(&fix.sha, &o.sha, reason),
+            Err(reason) => d.skip(&fix.sha, &o.sha, reason.to_string()),
         }
     }
     d
@@ -531,7 +557,7 @@ pub fn links_with(git: &Git, l: &notes::Landed, scope: &Scope, cfg: &Cfg) -> Det
 }
 
 /// What `record` wrote.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Recorded {
     pub links: usize,
     pub strong: usize,
@@ -539,13 +565,14 @@ pub struct Recorded {
     pub replicated: usize,
     /// Regret episodes written (`Mode::Learn` only).
     pub episodes: usize,
-    pub errors: Vec<String>,
+    /// What failed (a note git would not write, a store that cannot be appended to); the rest went out.
+    pub errors: Vec<NotesError>,
 }
 
 /// Adds `r` to the note of `commit` (`fixed_by` on the decision, `fixes` on the fix); whether the
 /// note changed. Without a note, the decision's is restored from the store first; the fix's is then
 /// left alone.
-fn add_ref(repo: &Path, scope: &Scope, commit: &str, r: LinkRef, decision: bool) -> Result<bool, String> {
+fn add_ref(repo: &Path, scope: &Scope, commit: &str, r: LinkRef, decision: bool) -> Result<bool, NotesError> {
     let e = match notes::note_of(repo, commit) {
         Some(e) => Some(e),
         None if decision => reasoning::stored_of(&scope.store, &scope.here, &HashSet::from([commit])).remove(commit),
@@ -567,7 +594,7 @@ pub fn record(repo: &Path, scope: &Scope, links: &[Link]) -> Recorded {
         if scope.sync {
             match learn::append_jsonl(&scope.store.join("reasoning.jsonl"), l) {
                 Ok(()) => done.replicated += 1,
-                Err(e) => done.errors.push(format!("{}: {e}", scope.store.display())),
+                Err(e) => done.errors.push(notes::at_store(&scope.store)(e)),
             }
         }
         done.links += 1;
@@ -602,8 +629,8 @@ pub const REPLAY_CAP: usize = 500;
 ///
 /// # Errors
 /// When `range` names no commits git can list.
-pub fn replay(repo: &Path, range: &str, scope: &Scope, cfg: &Cfg, any_origin: bool) -> Result<Replayed, String> {
-    let list = cfg.git(repo).run(&["rev-list", "--no-merges", "--reverse", range, "--"]).ok_or(format!("{range} is not a commit range here"))?;
+pub fn replay(repo: &Path, range: &str, scope: &Scope, cfg: &Cfg, any_origin: bool) -> Result<Replayed, NotesError> {
+    let list = cfg.git(repo).run(&["rev-list", "--no-merges", "--reverse", range, "--"]).ok_or_else(|| NotesError::NotRange { range: range.into() })?;
     let commits: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
     let seen = seen_in(&scope.store, &scope.here);
     let mut out = Replayed { capped: commits.len() > REPLAY_CAP, ..Replayed::default() };
@@ -623,6 +650,18 @@ pub fn replay(repo: &Path, range: &str, scope: &Scope, cfg: &Cfg, any_origin: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_reasons_keep_their_text() {
+        assert_eq!(Skip::TooLarge { files: 41, lines: 9 }.to_string(), "too-large (41 files, 9 lines)");
+        assert_eq!(Skip::TooYoung { age: 3_600, min: 2 * DAY }.to_string(), "too-young (1h < 2d)");
+        let texts: Vec<String> =
+            [Skip::Timeout, Skip::NoParent, Skip::Merge, Skip::SelfLink, Skip::NoReasoning, Skip::SameSession, Skip::Duplicate, Skip::NotAncestor]
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        assert_eq!(texts, ["timeout", "no-parent", "merge", "self", "no-reasoning", "same-session", "duplicate", "not-ancestor"]);
+    }
 
     fn l(commit: &str, fix: &str, session: &str, strong: bool, lines: usize) -> Link {
         Link {

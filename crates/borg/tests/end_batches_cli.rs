@@ -4,6 +4,9 @@
 //! (`BORG_END_WORK`), a short one read whole in every batch; a failed batch leaves its lessons alone
 //! failed. A fake `claude` on PATH (the prompt arrives on stdin) and a temp store: no real model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

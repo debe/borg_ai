@@ -195,13 +195,13 @@ pub fn stamp(latest: &HashMap<String, Record>, ids: &[&str], now: i64) -> i64 {
 /// note or its redaction is longer than `NOTE_CHARS` characters.
 ///
 /// # Errors
-/// What to shorten.
-pub fn note(text: Option<&str>) -> Result<Option<String>, String> {
+/// `AbsorbError::NoteTooLong`: what to shorten.
+pub fn note(text: Option<&str>) -> Result<Option<String>, AbsorbError> {
     let Some(t) = text.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
     let redacted = crate::notes::redact(t);
     let n = t.chars().count().max(redacted.chars().count());
     if n > NOTE_CHARS {
-        return Err(format!("the note has {n} characters, at most {NOTE_CHARS}: name where the lesson is held, do not copy it"));
+        return Err(AbsorbError::NoteTooLong { chars: n });
     }
     Ok(Some(redacted))
 }
@@ -240,6 +240,14 @@ pub fn write(
         out.push(r);
     }
     Ok(out)
+}
+
+/// Why an absorb's note is refused (`note`).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AbsorbError {
+    /// The note, or its redaction, has `chars` characters, more than `NOTE_CHARS`.
+    #[error("the note has {chars} characters, at most {max}: name where the lesson is held, do not copy it", max = NOTE_CHARS)]
+    NoteTooLong { chars: usize },
 }
 
 #[cfg(test)]
@@ -371,7 +379,9 @@ mod tests {
         let secret = note(Some("held in skills/review, token ghp_0123456789abcdefghijABCDEFGHIJ012345")).unwrap().unwrap();
         assert!(!secret.contains("ghp_0123456789"), "{secret}");
         assert!(note(Some(&"x".repeat(NOTE_CHARS))).is_ok());
-        assert!(note(Some(&"x".repeat(NOTE_CHARS + 1))).unwrap_err().contains("at most 1000"));
+        let long = note(Some(&"x".repeat(NOTE_CHARS + 1))).unwrap_err();
+        assert_eq!(long, AbsorbError::NoteTooLong { chars: NOTE_CHARS + 1 });
+        assert_eq!(long.to_string(), format!("the note has {} characters, at most 1000: name where the lesson is held, do not copy it", NOTE_CHARS + 1));
     }
 
     #[test]

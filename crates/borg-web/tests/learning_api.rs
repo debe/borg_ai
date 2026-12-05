@@ -2,6 +2,9 @@
 //! from this machine's events, the asked→changed and repeat-veto counts from every node's rollups, each
 //! section labelled with where its numbers come from. Nothing is stored for the view: it folds the logs as they are.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::sync::Arc;
 
 use axum::body::Body;

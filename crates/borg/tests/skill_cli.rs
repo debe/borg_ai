@@ -3,6 +3,9 @@
 //! flag it gives `setup`, `install`, `uninstall`, `vectors` or `mesh` is one that command accepts. So the
 //! skill cannot drift from the CLI it teaches.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

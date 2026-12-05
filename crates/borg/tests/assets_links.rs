@@ -3,6 +3,9 @@
 //! adapter tests, smoke scripts and docs keep their paths. A link replaced by a copy would drift: these
 //! tests fail then, and when what borg ships differs from what either path holds.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::fs;
 use std::path::PathBuf;
 

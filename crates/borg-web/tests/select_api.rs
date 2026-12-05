@@ -2,6 +2,9 @@
 //! `Selection`, from the store's selection summary), in process (no port): never recomputed by the
 //! page's server, the collective the page picked, and no budget or price unless an engineer set one.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::sync::Arc;
 
 use axum::body::Body;

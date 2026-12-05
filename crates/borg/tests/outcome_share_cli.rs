@@ -3,6 +3,9 @@
 //! synced result once and this machine's own published copy not at all. No model call
 //! (BORG_LEARN_MODEL=off), no real store.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 

@@ -5,6 +5,9 @@
 //! the rest settled at the session's end. Questions keep their judge slots before free deliveries. A
 //! fake `claude` on PATH (tests/common): no real model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::path::Path;

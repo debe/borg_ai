@@ -2,17 +2,31 @@
 //! sessions weeks apart) must hash the same, regardless of line numbers,
 //! temp paths, ids or durations.
 
+use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-static KEYWORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(error|failed|failure|panicked|exception|traceback|not found|no such|cannot|denied)\b").unwrap());
-static PATHLIKE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\w.~-]*(/[\w.@+-]+)+/?").unwrap());
-static HEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{6,}\b").unwrap());
-static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
-static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+static KEYWORD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(error|failed|failure|panicked|exception|traceback|not found|no such|cannot|denied)\b").ok());
+static PATHLIKE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[\w.~-]*(/[\w.@+-]+)+/?").ok());
+static HEX: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{6,}\b").ok());
+static NUM: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\d+").ok());
+static WS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\s+").ok());
+
+/// Whether a literal pattern matches; a pattern that failed to build matches nothing.
+fn matches(re: Option<&Regex>, s: &str) -> bool {
+    re.is_some_and(|r| r.is_match(s))
+}
+
+/// Replace every match of a literal pattern; a pattern that failed to build leaves the text as is.
+fn replace<'a>(re: Option<&Regex>, s: &'a str, with: &str) -> Cow<'a, str> {
+    match re {
+        Some(r) => r.replace_all(s, with),
+        None => Cow::Borrowed(s),
+    }
+}
 
 fn hash<T: Hash>(t: T) -> u64 {
     let mut h = DefaultHasher::new();
@@ -22,10 +36,10 @@ fn hash<T: Hash>(t: T) -> u64 {
 
 /// Normalize one error line so incidental details don't split fingerprints.
 pub fn normalize_error_line(line: &str) -> String {
-    let s = PATHLIKE.replace_all(line, "P");
-    let s = HEX.replace_all(&s, "H");
-    let s = NUM.replace_all(&s, "N");
-    let s = WS.replace_all(&s, " ");
+    let s = replace(PATHLIKE.as_ref(), line, "P");
+    let s = replace(HEX.as_ref(), &s, "H");
+    let s = replace(NUM.as_ref(), &s, "N");
+    let s = replace(WS.as_ref(), &s, " ");
     s.trim().to_lowercase().chars().take(NORMAL_CHARS).collect()
 }
 
@@ -35,40 +49,41 @@ const NORMAL_CHARS: usize = 160;
 /// The most characters of the error line a scar keeps and shows. Display: one line.
 const LINE_CHARS: usize = 200;
 
-static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+static FAILURE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?m)^(Traceback \(most recent call last\)|FAILED|FAIL:|ERROR:|error(\[\w+\])?:|\w*(Error|Exception): |thread '.*' panicked|npm ERR!|fatal: )")
-        .unwrap()
+        .ok()
 });
 
 /// A command can fail behind a pipe (`pytest | tail` exits 0), so judge by
 /// output too: tracebacks, test-runner failures, compiler errors.
 pub fn looks_failed(output: &str) -> bool {
-    FAILURE.is_match(output)
+    matches(FAILURE.as_ref(), output)
 }
 
 /// Lines that name the actual error (exception type with message, compiler error, fatal…).
-static SPECIFIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:E\s+)?(?:[\w.]*(?:Error|Exception|Exit)\b\s*:\s*\S|error(?:\[\w+\])?:\s*\S|fatal:\s*\S|npm ERR!\s*\S|.*\bcommand not found\b|.*\bNo such file or directory\b|.*\bnot found\b.*)").unwrap()
+static SPECIFIC: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:E\s+)?(?:[\w.]*(?:Error|Exception|Exit)\b\s*:\s*\S|error(?:\[\w+\])?:\s*\S|fatal:\s*\S|npm ERR!\s*\S|.*\bcommand not found\b|.*\bNo such file or directory\b|.*\bnot found\b.*)").ok()
 });
 /// Headers and summaries that say *that* something failed, not *what*.
-static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(traceback \(most recent call last\)|build failed|failure: build failed|\* what went wrong|exit code \d+|failed \(|error: process completed|> task .* failed|\d+ (tests? )?failed|error:?\s*$)").unwrap()
+static GENERIC: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(traceback \(most recent call last\)|build failed|failure: build failed|\* what went wrong|exit code \d+|failed \(|error: process completed|> task .* failed|\d+ (tests? )?failed|error:?\s*$)").ok()
 });
 /// Messages from the agent harness, not from the command.
-static HARNESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(permission to use \w+ has been denied|claude code is running in|<tool_use_error>|user (rejected|doesn't want)|interrupted by user)")
-        .unwrap()
+static HARNESS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)(permission to use \w+ has been denied|claude code is running in|<tool_use_error>|user (rejected|doesn't want)|interrupted by user)").ok()
 });
 
 /// The most specific error line of a failed command's output: the last line naming the error
 /// (Python tracebacks end with it), else the first error-looking line that is not a generic
 /// header. None for harness messages (permission denials, rejections).
 pub fn error_line(output: &str) -> Option<String> {
-    if HARNESS.is_match(output) {
+    if matches(HARNESS.as_ref(), output) {
         return None;
     }
-    let specific = output.lines().rev().find(|l| SPECIFIC.is_match(l) && !GENERIC.is_match(l));
-    specific.or_else(|| output.lines().find(|l| KEYWORD.is_match(l) && !GENERIC.is_match(l))).map(|l| l.trim().chars().take(LINE_CHARS).collect())
+    let specific = output.lines().rev().find(|l| matches(SPECIFIC.as_ref(), l) && !matches(GENERIC.as_ref(), l));
+    specific
+        .or_else(|| output.lines().find(|l| matches(KEYWORD.as_ref(), l) && !matches(GENERIC.as_ref(), l)))
+        .map(|l| l.trim().chars().take(LINE_CHARS).collect())
 }
 
 /// Fingerprint of the most specific error line (see `error_line`).
@@ -77,16 +92,16 @@ pub fn error_fingerprint(output: &str) -> Option<u64> {
 }
 
 /// Test failures say the code under development is not done yet; they are not reusable knowledge.
-static TEST_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+static TEST_FAILURE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(assertion(failed)?error|assert(ion)? failed|test(s)? failed|failed tests|expected:? .* but (was|got)|panicked at .*assert|\btests? .* FAILED$)",
     )
-    .unwrap()
+    .ok()
 });
 
 /// Whether an error line is a failing test assertion rather than an environment/tooling error.
 pub fn is_test_failure(line: &str) -> bool {
-    TEST_FAILURE.is_match(line)
+    matches(TEST_FAILURE.as_ref(), line)
 }
 
 /// The invocation structure of a command: program, subcommand, env assignments and flags,
@@ -235,6 +250,19 @@ pub fn bash_read_paths(cmd: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        for re in [&KEYWORD, &PATHLIKE, &HEX, &NUM, &WS, &FAILURE, &SPECIFIC, &GENERIC, &HARNESS, &TEST_FAILURE] {
+            assert!(re.is_some());
+        }
+    }
+
+    #[test]
+    fn unbuilt_pattern_matches_nothing_and_replaces_nothing() {
+        assert!(!matches(None, "error: x"));
+        assert!(matches!(replace(None, "/tmp/a 12", "N"), Cow::Borrowed("/tmp/a 12")));
+    }
 
     #[test]
     fn failure_behind_pipe() {

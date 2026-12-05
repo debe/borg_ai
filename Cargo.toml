@@ -27,6 +27,14 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
 missing_safety_doc = "warn"
+# No panics in production code (docs/design/errors.md): errors are typed and returned, edges decide.
+# Tests keep unwrap/expect/panic (clippy.toml `allow-*-in-tests`).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 # Tests run the numeric selection code (posterior draws) many thousand times: unoptimised it took CI
 # 4+ minutes per suite run. `cargo build` (dev) is unchanged; only `cargo test` builds at opt-level 1.

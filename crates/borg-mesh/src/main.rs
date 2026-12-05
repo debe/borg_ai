@@ -39,14 +39,16 @@ use std::time::Duration;
 
 use borg::collective::Route;
 use borg::reexec::{self, Image};
-use borg_mesh::addr::Relay;
+use borg_mesh::addr::{AddrError, Relay};
 use borg_mesh::cache::Cache;
 use borg_mesh::daemon::{self, Event, Options};
-use borg_mesh::identity::Identity;
-use borg_mesh::invite::{self, Ticket, join_config};
-use borg_mesh::membership::{self, Membership};
-use borg_mesh::sync::{Node, Place, Report};
-use borg_mesh::{origin, peers};
+use borg_mesh::identity::{Identity, IdentityError};
+use borg_mesh::invite::join_config::{self, JoinConfigError};
+use borg_mesh::invite::{self, InviteError, Ticket};
+use borg_mesh::membership::{self, Membership, MembershipError};
+use borg_mesh::origin::{self, OriginError};
+use borg_mesh::peers::{self, PeersError};
+use borg_mesh::sync::{Node, Place, Report, SyncError};
 
 fn show(r: &Report) -> String {
     format!(
@@ -59,6 +61,9 @@ fn show(r: &Report) -> String {
 /// `serve_binds`: then the port it served on last, else any free one). Protocol: the port members
 /// and tickets use by default (docs/team-sync.md); every interface, so another machine can dial it.
 const BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7878);
+
+/// Any interface, a port the system picks: what a one-shot dial (`join`, `sync`, `fetch`) binds.
+const ANY: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// How long a command waits for its endpoint to reach the home relay before it goes on without one.
 /// Guard: an unreachable relay delays a command by this much, never blocks it; a member behind
@@ -109,27 +114,27 @@ const TICKET_EXPIRES: &str = "7d";
 const TICKET_USES: &str = "1";
 
 /// `invite` without a key: a ticket for whoever presents it first (invite.rs).
-fn invite_ticket(place: &Place, args: &[String]) -> Result<(), String> {
+fn invite_ticket(place: &Place, args: &[String]) -> Result<(), MeshError> {
     let (name, home) = place.gate()?;
-    let m = Membership::load(&home)?.ok_or(format!("{name} has no membership: `borg mesh init`"))?;
+    let m = Membership::load(&home)?.ok_or_else(|| MeshError::Uninitialised { name: name.clone() })?;
     let role = flag(args, "--role").unwrap_or("member");
     let ttl = invite::duration_ms(flag(args, "--expires").unwrap_or(TICKET_EXPIRES))?;
-    let uses = flag(args, "--uses").unwrap_or(TICKET_USES).parse::<u32>().map_err(|e| format!("--uses: {e}"))?;
+    let uses = flag(args, "--uses").unwrap_or(TICKET_USES).parse::<u32>().map_err(|source| MeshError::Number { flag: "--uses", source })?;
     let relay = place.relay()?;
     let hints = invite::load_reach(&home);
     if relay == Relay::Disabled && hints.is_empty() {
-        return Err(format!("relays are disabled and no address of this node is known: start the mesh daemon once ({RUN_DAEMON}), then invite"));
+        return Err(MeshError::Unreachable);
     }
     let now = borg::learn::now_ms();
     let inv = invite::issue(&home, &Identity::load_or_create(&home)?, &m, role, ttl, uses, now)?;
-    let ticket = Ticket { invite: inv.clone(), relay, hints }.encode();
+    let ticket = Ticket { invite: inv.clone(), relay, hints }.encode()?;
     println!("{}\n", invite::qr_text(&ticket)?);
     println!("{ticket}\n");
     let plural = if uses == 1 { "" } else { "s" };
-    println!("invite {} to {name}: role {role}, {uses} use{plural}, expires {}", &inv.id[..8], borg::install::utc(inv.expires_ms));
+    println!("invite {} to {name}: role {role}, {uses} use{plural}, expires {}", inv.id.get(..8).unwrap_or(&inv.id), borg::install::utc(inv.expires_ms));
     println!("the new member runs:  borg mesh join <ticket>   (or scans the QR code and pastes it)");
     if let Some(png) = flag(args, "--png") {
-        std::fs::write(png, invite::qr_png(&ticket)?).map_err(|e| format!("{png}: {e}"))?;
+        std::fs::write(png, invite::qr_png(&ticket)?).map_err(|source| MeshError::File { file: png.into(), source })?;
         println!("QR code written to {png}");
     }
     if !invite::reach_path(&home).exists() {
@@ -144,23 +149,22 @@ fn invite_ticket(place: &Place, args: &[String]) -> Result<(), String> {
 /// `join <ticket>`: the collective goes into collectives.json first (dry run unless `--apply`),
 /// with the joiner's `paths` or else a placeholder path, so no repo is routed into it without the
 /// joiner choosing one.
-async fn join_ticket(place: &Place, text: &str, apply: bool, paths: &[String]) -> Result<(), String> {
+async fn join_ticket(place: &Place, text: &str, apply: bool, paths: &[String]) -> Result<(), MeshError> {
     let t = Ticket::decode(text)?;
     let name = t.invite.collective.clone();
     if t.invite.expires_ms <= borg::learn::now_ms() {
-        return Err(format!("this ticket expired at {}: ask the admin for a new one", borg::install::utc(t.invite.expires_ms)));
+        return Err(MeshError::TicketExpired { at_ms: t.invite.expires_ms });
     }
     println!("ticket: join {name:?} as {} (admin {}, expires {})", t.invite.role, short(&t.invite.admin), borg::install::utc(t.invite.expires_ms));
     if !join_config::write(&place.config, &name, &t.relay, paths, apply)? {
         return Ok(());
     }
     let jp = place.named(&name);
-    let node = Node::joining(&jp, "0.0.0.0:0".parse().unwrap()).await?.quiet();
+    let node = Node::joining(&jp, ANY).await?.quiet();
     node.online(ONLINE_WAIT).await;
     let result = tokio::time::timeout(JOIN_TIMEOUT, node.join(&t)).await;
     node.close().await;
-    let (m, rep) = result
-        .map_err(|_| format!("the admin's node did not answer within {} s: does its mesh daemon run (`borg service` there)?", JOIN_TIMEOUT.as_secs()))??;
+    let (m, rep) = result.map_err(|_| MeshError::JoinTimeout)??;
     let me = node.public();
     println!("joined {name} v{} as {}; first sync: {}", m.version, m.role_of(&me).unwrap_or("?"), show(&rep));
     if paths.is_empty() {
@@ -187,14 +191,14 @@ fn left_busy(applied: &origin::Applied) {
 }
 
 /// The collective's name and store; identity commands work for any collective, never for off.
-fn store(r: &Route) -> Result<(String, PathBuf), String> {
+fn store(r: &Route) -> Result<(String, PathBuf), MeshError> {
     match r {
         Route::Collective { name, home, .. } => Ok((name.clone(), home.clone())),
-        Route::Off => Err("this directory belongs to no collective (off)".into()),
+        Route::Off => Err(MeshError::Off),
     }
 }
 
-async fn run(args: &[String]) -> Result<(), String> {
+async fn run(args: &[String]) -> Result<(), MeshError> {
     let place = place(args);
     let r = place.route();
     match args.first().map(String::as_str) {
@@ -202,7 +206,7 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some("init") => {
             let (name, home) = place.gate()?;
             if Membership::load(&home)?.is_some() {
-                return Err(format!("{name} already has a membership: {}", membership::path(&home).display()));
+                return Err(MeshError::Founded { name, path: membership::path(&home) });
             }
             Membership::found(&name, &Identity::load_or_create(&home)?).save(&home)?;
             println!("founded {name}; you are its admin: {}", membership::path(&home).display());
@@ -223,12 +227,13 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
         }
         Some("join") if positional(args).is_some_and(|a| a.trim().to_ascii_uppercase().starts_with(invite::PREFIX)) => {
-            join_ticket(&place, positional(args).unwrap(), args.iter().any(|a| a == "--apply"), &join_config::paths(args)).await?
+            let ticket = positional(args).ok_or(MeshError::Usage("join <ticket>"))?;
+            join_ticket(&place, ticket, args.iter().any(|a| a == "--apply"), &join_config::paths(args)).await?
         }
         Some("invite") => {
-            let key = args.get(1).ok_or("invite <key>")?;
+            let key = args.get(1).ok_or(MeshError::Usage("invite <key>"))?;
             let (name, home) = store(&r)?;
-            let mut m = Membership::load(&home)?.ok_or(format!("{name} has no membership: `borg mesh init`"))?;
+            let mut m = Membership::load(&home)?.ok_or_else(|| MeshError::Uninitialised { name: name.clone() })?;
             m.invite(&Identity::load_or_create(&home)?, key, flag(args, "--role").unwrap_or("member"))?;
             m.save(&home)?;
             // A demoted steerer's pauses stop holding here now, not at the next daemon round.
@@ -236,10 +241,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             println!("{key} is a member of {name} (version {}); hand them {} (`borg mesh join` it)", m.version, membership::history_path(&home).display());
         }
         Some("join") => {
-            let file = args.get(1).ok_or("join <membership.json|membership-history.jsonl>")?;
+            let file = args.get(1).ok_or(MeshError::Usage("join <membership.json|membership-history.jsonl>"))?;
             let (name, home) = store(&r)?;
-            let docs = membership::parse_docs(&std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))?;
-            let (doc, applied) = origin::join(&home, &name, &docs, &Cache::default()).map_err(|e| format!("{file}: {e}"))?;
+            let text = std::fs::read_to_string(file).map_err(|source| MeshError::File { file: file.as_str().into(), source })?;
+            let docs = membership::parse_docs(&text).map_err(|source| MeshError::Docs { file: file.as_str().into(), source })?;
+            let (doc, applied) = origin::join(&home, &name, &docs, &Cache::default())
+                .map_err(|source| MeshError::Join { file: file.as_str().into(), source: Box::new(source) })?;
             borg_mesh::steer::enforce(&home, &doc, borg::learn::now_ms());
             let me = Identity::load_or_create(&home)?.public();
             println!("joined {name} v{} as {}", doc.version, doc.role_of(&me).unwrap_or("NOT LISTED: ask the admin to invite your `borg mesh id`"));
@@ -249,10 +256,10 @@ async fn run(args: &[String]) -> Result<(), String> {
             left_busy(&applied);
         }
         Some("revoke") => {
-            let key = args.get(1).ok_or("revoke <key>")?;
+            let key = args.get(1).ok_or(MeshError::Usage("revoke <key>"))?;
             let (name, home) = store(&r)?;
             if Membership::load(&home)?.is_none() {
-                return Err(format!("{name} has no membership"));
+                return Err(MeshError::NoMembership { name });
             }
             let (m, applied) = origin::revoke(&home, &Identity::load_or_create(&home)?, key, borg::learn::now_ms(), &Cache::default())?;
             // The revoked signer's pause stops holding here now, not at the next daemon round.
@@ -266,11 +273,11 @@ async fn run(args: &[String]) -> Result<(), String> {
         // `borg handoff off|on` runs this (the borg crate holds no key to sign with): not listed here.
         Some("handoffs") => {
             let (name, home) = store(&r)?;
-            let mut m = Membership::load(&home)?.ok_or(format!("{name} has no membership: `borg mesh init`"))?;
+            let mut m = Membership::load(&home)?.ok_or_else(|| MeshError::Uninitialised { name: name.clone() })?;
             let off = match args.get(1).map(String::as_str) {
                 Some("off") => true,
                 Some("on") => false,
-                _ => return Err("handoffs on|off".into()),
+                _ => return Err(MeshError::Usage("handoffs on|off")),
             };
             let state = if off { "off" } else { "on" };
             if !m.switch_handoffs(&Identity::load_or_create(&home)?, off, borg::learn::now_ms())? {
@@ -283,7 +290,7 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         Some("members") => {
             let (name, home) = store(&r)?;
-            let m = Membership::load(&home)?.ok_or(format!("{name} has no membership"))?;
+            let m = Membership::load(&home)?.ok_or_else(|| MeshError::NoMembership { name: name.clone() })?;
             println!("{name} v{} (signed by {})", m.version, m.admin);
             for x in &m.members {
                 println!("{} {}", x.key, x.role);
@@ -310,10 +317,12 @@ async fn run(args: &[String]) -> Result<(), String> {
         Some("serve") => {
             // What it runs, before anything: a reinstall of borg-mesh from here on replaces it.
             let image = Image::now();
-            let asked = flag(args, "--bind").map(|b| b.parse::<SocketAddr>().map_err(|e| format!("--bind: {e}"))).transpose()?;
+            let asked = flag(args, "--bind").map(|b| b.parse::<SocketAddr>().map_err(MeshError::Bind)).transpose()?;
             let default = Options::default();
-            let interval =
-                flag(args, "--interval").map(|s| s.parse::<u64>().map_err(|e| format!("--interval: {e}"))).transpose()?.unwrap_or(default.interval.as_secs());
+            let interval = flag(args, "--interval")
+                .map(|s| s.parse::<u64>().map_err(|source| MeshError::Number { flag: "--interval", source }))
+                .transpose()?
+                .unwrap_or(default.interval.as_secs());
             let binds = match (asked, &r) {
                 // An address asked for is that one or none.
                 (Some(a), _) => vec![a],
@@ -328,7 +337,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             let hints = node.hints();
             if hints.is_empty() && relay == Relay::Disabled {
                 node.close().await;
-                return Err(format!("bound to {bind}, but no interface address another machine could dial was found: pass --bind IP:PORT"));
+                return Err(MeshError::NoInterface { bind });
             }
             invite::save_reach(node.home(), &hints)?;
             let how = match &relay {
@@ -365,8 +374,8 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
         }
         Some("sync") => {
-            let target = args.get(1).ok_or("sync <key>[@<ip:port>]")?;
-            let node = Node::bind(&place, "0.0.0.0:0".parse().unwrap()).await?.quiet();
+            let target = args.get(1).ok_or(MeshError::Usage("sync <key>[@<ip:port>]"))?;
+            let node = Node::bind(&place, ANY).await?.quiet();
             node.online(ONLINE_WAIT).await;
             let rep = node.sync(target).await;
             node.close().await;
@@ -375,15 +384,15 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         Some("fetch") => {
             let (_, home) = place.gate()?;
-            let repo = borg::notes::toplevel(&place.dir).ok_or(format!("{} is not in a git repo", place.dir))?;
-            let named: Vec<&str> = args[1..].iter().take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
+            let repo = borg::notes::toplevel(&place.dir).ok_or_else(|| MeshError::NotRepo { dir: place.dir.clone() })?;
+            let named: Vec<&str> = args.iter().skip(1).take_while(|a| !a.starts_with("--")).map(String::as_str).collect();
             let commits = borg::notes::wanted(&repo, &named)?;
             if commits.is_empty() {
                 println!("every recent commit already has a note");
                 return Ok(());
             }
-            let m = Membership::load(&home)?.ok_or("no membership")?;
-            let node = Node::bind(&place, "0.0.0.0:0".parse().unwrap()).await?.quiet();
+            let m = Membership::load(&home)?.ok_or(MeshError::Unjoined)?;
+            let node = Node::bind(&place, ANY).await?.quiet();
             let me = node.public();
             node.online(ONLINE_WAIT).await;
             // One member's dial is bounded as the daemon bounds it (`Options::timeout`).
@@ -399,9 +408,85 @@ async fn run(args: &[String]) -> Result<(), String> {
             let written = borg::notes::restore(&repo, &home, &commits)?;
             println!("{} note(s) written to {} (not pushed)", written.len(), borg::notes::NOTES_REF);
         }
-        _ => return Err(format!("unknown command\n\n{}", help())),
+        _ => return Err(MeshError::Unknown),
     }
     Ok(())
+}
+
+/// Why a `borg mesh` command failed: `main` prints `borg mesh: {e}` and exits 1.
+#[derive(Debug, thiserror::Error)]
+enum MeshError {
+    #[error(transparent)]
+    Sync(#[from] SyncError),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error(transparent)]
+    Membership(#[from] MembershipError),
+    #[error(transparent)]
+    Invite(#[from] InviteError),
+    #[error(transparent)]
+    JoinConfig(#[from] JoinConfigError),
+    #[error(transparent)]
+    Origin(#[from] OriginError),
+    #[error(transparent)]
+    Addr(#[from] AddrError),
+    #[error(transparent)]
+    Peers(#[from] PeersError),
+    /// borg's notes (borg notes/restore.rs `wanted`, `restore`): their text as it is.
+    #[error(transparent)]
+    Notes(#[from] borg::notes::NotesError),
+    /// A command without the argument it needs: how to call it.
+    #[error("{0}")]
+    Usage(&'static str),
+    #[error("unknown command\n\n{}", help())]
+    Unknown,
+    #[error("this directory belongs to no collective (off)")]
+    Off,
+    #[error("{name} has no membership: `borg mesh init`")]
+    Uninitialised { name: String },
+    #[error("{name} has no membership")]
+    NoMembership { name: String },
+    #[error("no membership")]
+    Unjoined,
+    #[error("{name} already has a membership: {}", path.display())]
+    Founded { name: String, path: PathBuf },
+    #[error("{flag}: {source}")]
+    Number {
+        flag: &'static str,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("--bind: {0}")]
+    Bind(#[source] std::net::AddrParseError),
+    #[error("relays are disabled and no address of this node is known: start the mesh daemon once ({RUN_DAEMON}), then invite")]
+    Unreachable,
+    #[error("bound to {bind}, but no interface address another machine could dial was found: pass --bind IP:PORT")]
+    NoInterface { bind: String },
+    #[error("this ticket expired at {}: ask the admin for a new one", borg::install::utc(*at_ms))]
+    TicketExpired { at_ms: i64 },
+    #[error("the admin's node did not answer within {} s: does its mesh daemon run (`borg service` there)?", JOIN_TIMEOUT.as_secs())]
+    JoinTimeout,
+    /// A file named on the command line that cannot be read or written.
+    #[error("{file}: {source}")]
+    File {
+        file: Box<str>,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{file}: {source}")]
+    Docs {
+        file: Box<str>,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("{file}: {source}")]
+    Join {
+        file: Box<str>,
+        #[source]
+        source: Box<OriginError>,
+    },
+    #[error("{} is not in a git repo", dir)]
+    NotRepo { dir: String },
 }
 
 /// Until Ctrl-C or SIGTERM (borg reexec.rs `trap_stops`, from `main`): false; or until `image`'s
@@ -510,5 +595,36 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The top-level errors read as the Strings `run` returned, so `borg mesh: {e}` prints the same.
+    #[test]
+    fn errors_read_as_before() {
+        assert_eq!(MeshError::Uninitialised { name: "work".into() }.to_string(), "work has no membership: `borg mesh init`");
+        assert_eq!(MeshError::Usage("revoke <key>").to_string(), "revoke <key>");
+        assert_eq!(MeshError::Unknown.to_string(), format!("unknown command\n\n{}", help()));
+        let e = "x".parse::<u32>().map_err(|source| MeshError::Number { flag: "--uses", source }).unwrap_err();
+        assert_eq!(e.to_string(), format!("--uses: {}", "x".parse::<u32>().unwrap_err()));
+        assert_eq!(MeshError::JoinTimeout.to_string(), "the admin's node did not answer within 60 s: does its mesh daemon run (`borg service` there)?");
+        assert_eq!(
+            MeshError::from(borg::notes::NotesError::NoSession).to_string(),
+            "no drone session started in this repo; pass --session ID",
+            "borg's text as it was"
+        );
+    }
+
+    /// `sync` without a target is a usage error, and a run on an unknown command says so: neither panics.
+    #[test]
+    fn a_missing_argument_is_a_usage_error() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let args: Vec<String> = ["sync".to_string()].into();
+        assert!(matches!(rt.block_on(run(&args)), Err(MeshError::Usage("sync <key>[@<ip:port>]"))));
+        let args: Vec<String> = ["frobnicate".to_string()].into();
+        assert!(matches!(rt.block_on(run(&args)), Err(MeshError::Unknown)));
     }
 }

@@ -5,6 +5,9 @@
 //! Every probe runs in an empty home whose collectives config routes everything off, with fake model
 //! CLIs first on PATH: no probe writes outside it or makes a model call.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

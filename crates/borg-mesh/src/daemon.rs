@@ -36,7 +36,7 @@ use tokio::time::Instant;
 use crate::addr::Target;
 use crate::membership::{self, Membership};
 use crate::peers;
-use crate::sync::{Node, Report};
+use crate::sync::{Node, Report, SyncError};
 
 /// The loop's timing. `Default` is the one place its values are written: `borg mesh serve`'s
 /// `--interval` default and the bounds of the one-shot commands (main.rs) read them from it.
@@ -73,19 +73,19 @@ impl Default for Options {
 }
 
 /// What the loop tells its caller (the CLI prints it, tests count it).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Event {
     /// A session a peer dialled in for: `peer` is its key once the handshake authenticated it.
     Served {
         peer: Option<String>,
-        result: Result<Report, String>,
+        result: Result<Report, SyncError>,
     },
     Synced {
         peer: String,
-        result: Result<Report, String>,
+        result: Result<Report, SyncError>,
     },
     /// The gate closed (or opened again): no round runs while closed.
-    Gate(Result<(), String>),
+    Gate(Result<(), SyncError>),
 }
 
 #[derive(Default)]
@@ -125,9 +125,9 @@ fn backoff_wait(opts: &Options, failures: u32) -> Duration {
 }
 
 pub async fn serve(node: Arc<Node>, opts: Options, shutdown: impl Future<Output = ()>, on: impl Fn(Event)) {
-    let mut sessions: JoinSet<(Option<String>, Result<Report, String>)> = JoinSet::new();
+    let mut sessions: JoinSet<(Option<String>, Result<Report, SyncError>)> = JoinSet::new();
     // One dial per peer, side by side: a peer that does not answer holds up no other.
-    let mut dials: JoinSet<Result<Report, String>> = JoinSet::new();
+    let mut dials: JoinSet<Result<Report, SyncError>> = JoinSet::new();
     let mut dialling: HashMap<tokio::task::Id, String> = HashMap::new();
     // The members a change has yet to reach: each dialled once not dialling already and not backing
     // off, so a change during a dial, or before a failure, reaches its peer after it.
@@ -154,7 +154,7 @@ pub async fn serve(node: Arc<Node>, opts: Options, shutdown: impl Future<Output 
                 None => break,
             },
             Some(done) = sessions.join_next() => {
-                let (peer, result) = done.unwrap_or_else(|e| (None, Err(format!("session task: {e}"))));
+                let (peer, result) = done.unwrap_or_else(|source| (None, Err(SyncError::Task { what: "session", source })));
                 if result.as_ref().is_ok_and(|r| r.received > 0 || r.quarantined > 0 || r.steered > 0 || r.joined > 0) {
                     dirty = true; // pass it on to the others
                 }
@@ -166,7 +166,7 @@ pub async fn serve(node: Arc<Node>, opts: Options, shutdown: impl Future<Output 
             Some(done) = dials.join_next_with_id() => {
                 let (id, result) = match done {
                     Ok((id, r)) => (id, r),
-                    Err(e) => (e.id(), Err(format!("dial task: {e}"))),
+                    Err(source) => (source.id(), Err(SyncError::Task { what: "dial", source })),
                 };
                 let Some(peer) = dialling.remove(&id) else { continue };
                 // Before `unreachable` below forgets the peer's last completed session.
@@ -190,7 +190,7 @@ pub async fn serve(node: Arc<Node>, opts: Options, shutdown: impl Future<Output 
                 let gate = node.gate().map(|_| ());
                 if gate_open != Some(gate.is_ok()) {
                     gate_open = Some(gate.is_ok());
-                    on(Event::Gate(gate.clone()));
+                    on(Event::Gate(gate));
                 }
                 // A closing gate also refuses every session it would start (sync.rs).
                 if gate_open != Some(true) {
@@ -230,7 +230,7 @@ pub async fn serve(node: Arc<Node>, opts: Options, shutdown: impl Future<Output 
                     let handle = dials.spawn(async move {
                         match tokio::time::timeout(timeout, n.sync(&t.to_string())).await {
                             Ok(r) => r,
-                            Err(_) => Err(format!("no answer within {timeout:?}")),
+                            Err(_) => Err(SyncError::Timeout(timeout)),
                         }
                     });
                     dialling.insert(handle.id(), key);
@@ -254,7 +254,7 @@ pub async fn serve(node: Arc<Node>, opts: Options, shutdown: impl Future<Output 
 /// had completed: a change of state. Idle sessions and repeated failures (a peer that stays down, dialled
 /// on every backoff) write nothing. Before this process saw a session with `peer`, its last one completed
 /// if mesh/synced.json still holds it (a failed dial drops it there).
-fn log_session(home: &Path, last_ok: &mut HashMap<String, bool>, peer: &str, dial: bool, result: &Result<Report, String>, now: i64) {
+fn log_session(home: &Path, last_ok: &mut HashMap<String, bool>, peer: &str, dial: bool, result: &Result<Report, SyncError>, now: i64) {
     let ok = result.is_ok();
     let was_ok = last_ok.get(peer).copied().unwrap_or_else(|| borg::presence::synced(home).contains_key(peer));
     // A node turned away that never completed a session is not remembered: keys that dial in grow no map.
@@ -266,9 +266,14 @@ fn log_session(home: &Path, last_ok: &mut HashMap<String, bool>, peer: &str, dia
         Ok(r) if r.sent + r.received > 0 => {
             borg::mesh::Session { ms: now, peer: peer.into(), dial, sent: count(r.sent), received: count(r.received), error: None }
         }
-        Err(e) if was_ok => {
-            borg::mesh::Session { ms: now, peer: peer.into(), dial, sent: 0, received: 0, error: Some(e.lines().next().unwrap_or_default().into()) }
-        }
+        Err(e) if was_ok => borg::mesh::Session {
+            ms: now,
+            peer: peer.into(),
+            dial,
+            sent: 0,
+            received: 0,
+            error: Some(e.to_string().lines().next().unwrap_or_default().to_owned().into()),
+        },
         _ => return,
     };
     let _ = borg::mesh::note(home, &s, now);
@@ -302,7 +307,7 @@ mod tests {
         let mut last = HashMap::new();
         let moved = Ok(Report { sent: 2, received: 3, ..Report::default() });
         let idle = Ok(Report::default());
-        let failed: Result<Report, String> = Err("no answer within 30s\nmore".into());
+        let failed: Result<Report, SyncError> = Err(SyncError::PeerRefused { reason: "no answer within 30s\nmore".into() });
 
         log_session(&home, &mut last, "bob", true, &idle, 1);
         assert!(held().is_empty(), "an idle session writes nothing");
@@ -317,7 +322,7 @@ mod tests {
         log_session(&home, &mut last, "bob", true, &failed, 5);
         let h = held();
         assert_eq!(h.len(), 3, "the second failure in a row writes nothing");
-        assert_eq!(h[2], ("bob".into(), true, 0, 0, 4, Some("no answer within 30s".into())));
+        assert_eq!(h[2], ("bob".into(), true, 0, 0, 4, Some("refused by peer: no answer within 30s".into())), "the first line of the error");
 
         // A node that never completed a session is turned away without a record or a place in the map.
         log_session(&home, &mut last, "stranger", false, &failed, 6);
@@ -327,6 +332,10 @@ mod tests {
         borg::presence::note_synced(&home, "dave", 1).unwrap();
         log_session(&home, &mut last, "dave", true, &failed, 7);
         assert_eq!(held().last().map(|s| s.0.clone()), Some("dave".into()));
+        // A dial that timed out logs the timeout's line as it always did.
+        let timeout: Result<Report, SyncError> = Err(SyncError::Timeout(std::time::Duration::from_secs(30)));
+        log_session(&home, &mut last, "carol", false, &timeout, 8);
+        assert_eq!(held().last(), Some(&("carol".into(), false, 0, 0, 8, Some("no answer within 30s".into()))));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

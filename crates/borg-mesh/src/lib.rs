@@ -61,17 +61,38 @@ pub fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub fn from_hex<const N: usize>(s: &str) -> Result<[u8; N], String> {
+/// The `N` bytes `s` names in hex (surrounding whitespace ignored, either case).
+///
+/// # Errors
+/// [`HexError`]: not `2 · N` ASCII characters, or a pair that is no hex number.
+pub fn from_hex<const N: usize>(s: &str) -> Result<[u8; N], HexError> {
     let s = s.trim();
     if s.len() != 2 * N || !s.is_ascii() {
-        return Err(format!("expected {} hex characters, got {:?}", 2 * N, s));
+        return Err(HexError::Length { want: 2 * N, got: s.into() });
     }
     let mut out = [0u8; N];
     for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|e| format!("bad hex {s:?}: {e}"))?;
+        let pair = s.get(2 * i..2 * i + 2).unwrap_or_default();
+        *b = u8::from_str_radix(pair, 16).map_err(|source| HexError::Digit { text: s.into(), source })?;
     }
     Ok(out)
 }
+
+/// Why text is not the hex of `N` bytes (`from_hex`): built only on failure, the text copied then.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HexError {
+    #[error("expected {want} hex characters, got {got:?}")]
+    Length { want: usize, got: Box<str> },
+    #[error("bad hex {text:?}: {source}")]
+    Digit {
+        text: Box<str>,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+}
+
+// On every hash a peer sends (recon.rs, sync.rs): kept small.
+const _: () = assert!(std::mem::size_of::<HexError>() <= 40);
 
 /// The bytes of exactly `2 · N` lowercase hex digits, the form `to_hex` writes; `None` for any other text
 /// (which `from_hex` may still read: it trims and takes capitals). borg owns it (borg mesh.rs
@@ -109,5 +130,14 @@ mod tests {
         assert_eq!(super::from_hex::<4>(&super::to_hex(&b)).unwrap(), b);
         assert!(super::from_hex::<4>("00").is_err());
         assert!(super::from_hex::<1>("zz").is_err());
+    }
+
+    /// The messages are the ones the String errors carried.
+    #[test]
+    fn hex_errors_say_what_was_wrong() {
+        assert_eq!(super::from_hex::<2>(" ab ").unwrap_err().to_string(), "expected 4 hex characters, got \"ab\"");
+        let e = super::from_hex::<1>("zz").unwrap_err();
+        assert!(e.to_string().starts_with("bad hex \"zz\": "), "{e}");
+        assert!(std::error::Error::source(&e).is_some(), "the parse error is kept as the source");
     }
 }

@@ -17,7 +17,7 @@ use crate::collective::{self, Config, Route};
 use crate::learn;
 use crate::notes::links::Link;
 use crate::notes::regress::{self, Detected, Scope, Skipped};
-use crate::notes::{self, redact};
+use crate::notes::{self, NotesError, redact};
 
 /// Its flags (completions.rs).
 pub const FLAGS: &[&str] = &["--session", "--replay", "--any-origin", "--explain", "--json", "--dir"];
@@ -67,33 +67,33 @@ fn resolve(p: &Path) -> PathBuf {
 }
 
 /// The repo `cwd` is in and its collective, or `None` when either routes off or they route apart.
-fn scoped(cfg: Option<&Config>, base: &Path, cwd: &str) -> Result<Option<(PathBuf, Route)>, String> {
+fn scoped(cfg: Option<&Config>, base: &Path, cwd: &str) -> Result<Option<(PathBuf, Route)>, NotesError> {
     let cwd = resolve(Path::new(cwd)).to_string_lossy().into_owned();
     let route = collective::route(cfg, &cwd, base);
     if route == Route::Off {
         return Ok(None);
     }
-    let repo = notes::toplevel(&cwd).ok_or(format!("{cwd} is not in a git repo"))?;
+    let Some(repo) = notes::toplevel(&cwd) else { return Err(NotesError::NotGit { cwd }) };
     let repo = resolve(&repo);
     Ok((collective::route(cfg, &repo.to_string_lossy(), base) == route).then_some((repo, route)))
 }
 
 /// The links the latest (or the named) session's landed commits would make.
-fn session(repo: &Path, scope: &Scope, route: &Route, o: &Opts, cfg: &regress::Cfg) -> Result<Report, String> {
+fn session(repo: &Path, scope: &Scope, route: &Route, o: &Opts, cfg: &regress::Cfg) -> Result<Report, NotesError> {
     let dir = std::env::var_os("BORG_STATE").map_or_else(|| scope.store.join("state"), PathBuf::from);
     let here = repo.to_string_lossy();
     let (session, start) = match &o.session {
         Some(s) => (s.clone(), std::fs::read_to_string(dir.join(format!("{s}.head"))).ok().and_then(|t| serde_json::from_str::<notes::Start>(&t).ok())),
-        None => notes::latest_session(&dir, &here).map(|(s, st)| (s, Some(st))).ok_or("no drone session started in this repo; pass --session ID")?,
+        None => notes::latest_session(&dir, &here).map(|(s, st)| (s, Some(st))).ok_or(NotesError::NoSession)?,
     };
-    let start = start.filter(|st| st.repo == here).ok_or("the session did not start in this repo")?;
+    let start = start.filter(|st| st.repo == here).ok_or(NotesError::StartedElsewhere)?;
     let commits = notes::landed(repo, &start, &notes::windows(&dir, &session, &start));
     let landed = notes::Landed { dir: &dir, session: &session, repo, store: &scope.store, route, commits: &commits, start: Some(&start) };
     let Detected { links, skipped } = regress::session_links(&landed, scope, cfg);
     Ok(Report { links, skipped, scanned: commits.len(), notes: Vec::new() })
 }
 
-fn replayed(repo: &Path, scope: &Scope, range: &str, o: &Opts, cfg: &regress::Cfg) -> Result<Report, String> {
+fn replayed(repo: &Path, scope: &Scope, range: &str, o: &Opts, cfg: &regress::Cfg) -> Result<Report, NotesError> {
     let r = regress::replay(repo, range, scope, cfg, o.any_origin)?;
     let mut notes = Vec::new();
     if r.capped {
@@ -109,17 +109,17 @@ fn replayed(repo: &Path, scope: &Scope, range: &str, o: &Opts, cfg: &regress::Cf
 ///
 /// # Errors
 /// Bad arguments, a cwd outside git, a session that did not start here, a range git cannot list.
-pub fn run(cfg: Option<&Config>, base: &Path, cwd: &str, args: &[&str]) -> Result<Option<String>, String> {
-    let o = parse(args).ok_or(USAGE)?;
+pub fn run(cfg: Option<&Config>, base: &Path, cwd: &str, args: &[&str]) -> Result<Option<String>, NotesError> {
+    let o = parse(args).ok_or(NotesError::Usage(USAGE))?;
     let Some((repo, route)) = scoped(cfg, base, o.dir.as_deref().unwrap_or(cwd))? else { return Ok(None) };
     let Route::Collective { home, .. } = &route else { return Ok(None) };
-    let scope = Scope::of(&route, home).ok_or(USAGE)?;
+    let scope = Scope::of(&route, home).ok_or(NotesError::Usage(USAGE))?;
     let rcfg = regress::Cfg::from_env();
     let report = match &o.replay {
         Some(range) => replayed(&repo, &scope, range, &o, &rcfg)?,
         None => session(&repo, &scope, &route, &o, &rcfg)?,
     };
-    Ok(Some(if o.json { serde_json::to_string(&report).map_err(|e| e.to_string())? } else { render(&report, o.explain) }))
+    Ok(Some(if o.json { serde_json::to_string(&report)? } else { render(&report, o.explain) }))
 }
 
 fn short(sha: &str) -> &str {

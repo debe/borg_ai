@@ -24,10 +24,10 @@ use std::path::{Path, PathBuf};
 use data_encoding::BASE32_NOPAD;
 use serde::{Deserialize, Serialize};
 
-use crate::addr::{self, Hint, Relay, Target};
-use crate::identity::{self, Identity};
-use crate::membership::Membership;
-use crate::{from_hex, to_hex};
+use crate::addr::{self, AddrError, Hint, Relay, Target};
+use crate::identity::{self, Identity, IdentityError};
+use crate::membership::{Membership, MembershipError};
+use crate::{HexError, from_hex, to_hex};
 
 pub mod join_config;
 
@@ -47,15 +47,19 @@ pub struct Invite {
     pub sig: String,
 }
 
-fn body(i: &Invite) -> Vec<u8> {
+fn body(i: &Invite) -> Result<Vec<u8>, InviteError> {
     let mut b = b"borg-invite-v1\n".to_vec();
-    b.extend(serde_json::to_vec(&(&i.collective, &i.admin, &i.id, &i.role, i.expires_ms)).expect("invite serialises"));
-    b
+    serde_json::to_writer(&mut b, &(&i.collective, &i.admin, &i.id, &i.role, i.expires_ms))?;
+    Ok(b)
 }
 
 impl Invite {
-    pub fn verify(&self) -> Result<(), String> {
-        identity::verify(&self.admin, &body(self), &self.sig).map_err(|e| format!("invite: {e}"))
+    /// Whether its admin signed it.
+    ///
+    /// # Errors
+    /// The signature does not hold.
+    pub fn verify(&self) -> Result<(), InviteError> {
+        identity::verify(&self.admin, &body(self)?, &self.sig).map_err(|e| InviteError::Signature(Box::new(e)))
     }
 }
 
@@ -79,28 +83,33 @@ pub fn load(home: &Path) -> BTreeMap<String, Pending> {
     std::fs::read_to_string(path(home)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-fn save(home: &Path, all: &BTreeMap<String, Pending>) -> Result<(), String> {
-    std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
+fn save(home: &Path, all: &BTreeMap<String, Pending>) -> Result<(), InviteError> {
+    let dir = identity::dir(home);
+    std::fs::create_dir_all(&dir).map_err(|source| InviteError::Dir { path: dir, source })?;
     let (p, tmp) = (path(home), path(home).with_extension("json.tmp"));
-    std::fs::write(&tmp, serde_json::to_string_pretty(all).unwrap()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("{}: {e}", p.display()))
+    std::fs::write(&tmp, serde_json::to_string_pretty(all)?).map_err(at(&tmp))?;
+    std::fs::rename(&tmp, &p).map_err(at(&p))
 }
 
 /// Issues an invite for `role`, valid for `ttl_ms` and `uses` joins; only an admin of `m` can.
-pub fn issue(home: &Path, admin: &Identity, m: &Membership, role: &str, ttl_ms: i64, uses: u32, now: i64) -> Result<Invite, String> {
+///
+/// # Errors
+/// `m` does not verify, `admin` is no admin of it, `role` is no ticket role, the lifetime or uses are
+/// not positive, or invites.json cannot be written.
+pub fn issue(home: &Path, admin: &Identity, m: &Membership, role: &str, ttl_ms: i64, uses: u32, now: i64) -> Result<Invite, InviteError> {
     m.verify()?;
     if m.role_of(&admin.public()) != Some("admin") {
-        return Err(format!("only an admin of {} can invite", m.collective));
+        return Err(InviteError::NotAdmin { collective: m.collective.as_str().into() });
     }
     if !ROLES.contains(&role) {
-        return Err(format!("role {role:?}: a ticket carries one of {}", ROLES.join(", ")));
+        return Err(InviteError::Role { role: role.into() });
     }
     if ttl_ms <= 0 || uses == 0 {
-        return Err("an invite needs a positive lifetime and at least one use".into());
+        return Err(InviteError::Limits);
     }
     let id = to_hex(&blake3::hash(&iroh::SecretKey::generate().to_bytes()).as_bytes()[..16]);
     let mut inv = Invite { collective: m.collective.clone(), admin: admin.public(), id, role: role.into(), expires_ms: now + ttl_ms, sig: String::new() };
-    inv.sig = admin.sign(&body(&inv));
+    inv.sig = admin.sign(&body(&inv)?);
     let mut all = load(home);
     all.insert(inv.id.clone(), Pending { role: role.into(), expires_ms: inv.expires_ms, uses_left: uses, created_ms: now, joined: Vec::new() });
     save(home, &all)?;
@@ -115,7 +124,10 @@ pub fn pending(home: &Path, now: i64) -> Vec<(String, Pending)> {
 }
 
 /// Withdraws an invite (a unique prefix of its id is enough); a ticket for it is refused from now on.
-pub fn withdraw(home: &Path, id: &str) -> Result<String, String> {
+///
+/// # Errors
+/// No invite or several start with `id`, or invites.json cannot be written.
+pub fn withdraw(home: &Path, id: &str) -> Result<String, InviteError> {
     let mut all = load(home);
     let hits: Vec<String> = all.keys().filter(|k| !id.is_empty() && k.starts_with(id)).cloned().collect();
     match hits.as_slice() {
@@ -124,37 +136,41 @@ pub fn withdraw(home: &Path, id: &str) -> Result<String, String> {
             save(home, &all)?;
             Ok(one.clone())
         }
-        [] => Err(format!("no invite {id}")),
-        _ => Err(format!("{id} names {} invites: give more of the id", hits.len())),
+        [] => Err(InviteError::NoInvite { id: id.into() }),
+        _ => Err(InviteError::Ambiguous { id: id.into(), n: hits.len() }),
     }
 }
 
 /// The admin's side of a join (module doc). Returns the new membership, saved.
-pub fn redeem(home: &Path, admin: &Identity, collective: &str, inv: &Invite, joiner: &str, now: i64) -> Result<Membership, String> {
+///
+/// # Errors
+/// The invite is not one this node issued and still honours (module doc: Redeem), or a file cannot be
+/// read or written.
+pub fn redeem(home: &Path, admin: &Identity, collective: &str, inv: &Invite, joiner: &str, now: i64) -> Result<Membership, InviteError> {
     if inv.collective != collective {
-        return Err(format!("the invite is for {:?}, this node serves {collective:?}", inv.collective));
+        return Err(InviteError::OtherCollective { invite: inv.collective.as_str().into(), serves: collective.into() });
     }
     if inv.admin != admin.public() {
-        return Err("the invite was issued by another admin's node: ask that admin".into());
+        return Err(InviteError::OtherAdmin);
     }
     inv.verify()?;
     let mut all = load(home);
-    let Some(p) = all.get_mut(&inv.id) else { return Err("unknown or withdrawn invite".into()) };
+    let Some(p) = all.get_mut(&inv.id) else { return Err(InviteError::Unknown) };
     if p.role != inv.role || p.expires_ms != inv.expires_ms {
-        return Err("the invite does not match the one issued".into());
+        return Err(InviteError::NotIssued);
     }
-    let mut m = Membership::load(home)?.ok_or("this node holds no membership")?;
+    let mut m = Membership::load(home)?.ok_or(InviteError::NoMembership)?;
     if p.joined.iter().any(|k| k == joiner) && m.role_of(joiner).is_some() {
         return Ok(m); // the same key again: its first answer was lost
     }
     if inv.expires_ms <= now {
-        return Err("the invite has expired: ask the admin for a new one".into());
+        return Err(InviteError::Expired);
     }
     if p.uses_left == 0 {
-        return Err("the invite was already used: ask the admin for a new one".into());
+        return Err(InviteError::Used);
     }
     if m.revoked.iter().any(|r| r.key == joiner) {
-        return Err(format!("{joiner} was revoked: an admin has to re-invite it by key"));
+        return Err(InviteError::Revoked { key: joiner.into() });
     }
     if m.role_of(joiner).is_none() {
         m.invite(admin, joiner, &inv.role)?;
@@ -181,15 +197,20 @@ impl Ticket {
         Target { key: self.invite.admin.clone(), hints: self.hints.clone() }
     }
 
-    pub fn encode(&self) -> String {
+    /// `BORG1` and the invite and where its admin is, in base32 (module doc).
+    ///
+    /// # Errors
+    /// The invite's admin key, id or signature is no hex of the bytes it should name.
+    pub fn encode(&self) -> Result<String, InviteError> {
         let i = &self.invite;
+        let field = |what: &'static str| move |source| InviteError::Field { what, source };
         let mut b = vec![1u8];
         put(&mut b, i.collective.as_bytes());
-        b.extend(from_hex::<32>(&i.admin).expect("admin key"));
-        b.extend(from_hex::<16>(&i.id).expect("invite id"));
+        b.extend(from_hex::<32>(&i.admin).map_err(field("admin key"))?);
+        b.extend(from_hex::<16>(&i.id).map_err(field("invite id"))?);
         put(&mut b, i.role.as_bytes());
         b.extend(i.expires_ms.to_be_bytes());
-        b.extend(from_hex::<64>(&i.sig).expect("signature"));
+        b.extend(from_hex::<64>(&i.sig).map_err(field("signature"))?);
         let relay = if self.relay == Relay::Default { String::new() } else { self.relay.setting() };
         put(&mut b, relay.as_bytes());
         let hints: Vec<String> = self.hints.iter().take(255).map(|h| h.to_string()).collect();
@@ -197,29 +218,35 @@ impl Ticket {
         for h in &hints {
             put(&mut b, h.as_bytes());
         }
-        format!("{PREFIX}{}", BASE32_NOPAD.encode(&b))
+        Ok(format!("{PREFIX}{}", BASE32_NOPAD.encode(&b)))
     }
 
     /// Decodes and checks the signature (whether it is still good only the admin's node knows).
-    pub fn decode(s: &str) -> Result<Ticket, String> {
+    ///
+    /// # Errors
+    /// Not a ticket, truncated or garbled, of an unknown version, or its signature does not hold.
+    pub fn decode(s: &str) -> Result<Ticket, InviteError> {
         let s: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
-        let body = s.strip_prefix(PREFIX).ok_or(format!("not a borg ticket (expected it to start with {PREFIX})"))?;
-        let b = BASE32_NOPAD.decode(body.as_bytes()).map_err(|e| format!("ticket: {e} (copied completely?)"))?;
+        let body = s.strip_prefix(PREFIX).ok_or(InviteError::NotTicket)?;
+        let b = BASE32_NOPAD.decode(body.as_bytes()).map_err(InviteError::Base32)?;
         let mut r = Reader { b: &b, at: 0 };
-        if r.take(1)? != [1] {
-            return Err("ticket: unknown version; update borg".into());
+        if r.byte()? != 1 {
+            return Err(InviteError::Version);
         }
         let collective = r.text()?;
-        let admin = to_hex(r.take(32)?);
-        let id = to_hex(r.take(16)?);
+        let admin = to_hex(&r.array::<32>()?);
+        let id = to_hex(&r.array::<16>()?);
         let role = r.text()?;
-        let expires_ms = i64::from_be_bytes(r.take(8)?.try_into().unwrap());
-        let sig = to_hex(r.take(64)?);
+        let expires_ms = i64::from_be_bytes(r.array::<8>()?);
+        let sig = to_hex(&r.array::<64>()?);
         let relay = Relay::parse(&r.text()?)?;
-        let n = r.take(1)?[0];
-        let hints = (0..n).map(|_| r.text().and_then(|h| addr::hints(&h))).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+        let n = r.byte()?;
+        let mut hints = Vec::new();
+        for _ in 0..n {
+            hints.extend(addr::hints(&r.text()?)?);
+        }
         if r.at != b.len() {
-            return Err("ticket: trailing bytes".into());
+            return Err(InviteError::Trailing);
         }
         let invite = Invite { collective, admin, id, role, expires_ms, sig };
         invite.verify()?;
@@ -239,15 +266,24 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let s = self.b.get(self.at..self.at + n).ok_or("ticket: truncated (copied completely?)")?;
+    fn take(&mut self, n: usize) -> Result<&'a [u8], InviteError> {
+        let s = self.b.get(self.at..self.at.saturating_add(n)).ok_or(InviteError::Truncated)?;
         self.at += n;
         Ok(s)
     }
 
-    fn text(&mut self) -> Result<String, String> {
-        let n = self.take(1)?[0] as usize;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|e| format!("ticket: {e}"))
+    /// The next `N` bytes.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], InviteError> {
+        self.take(N)?.first_chunk::<N>().copied().ok_or(InviteError::Truncated)
+    }
+
+    fn byte(&mut self) -> Result<u8, InviteError> {
+        self.array::<1>().map(|[b]| b)
+    }
+
+    fn text(&mut self) -> Result<String, InviteError> {
+        let n = usize::from(self.byte()?);
+        String::from_utf8(self.take(n)?.to_vec()).map_err(InviteError::Utf8)
     }
 }
 
@@ -257,10 +293,15 @@ pub fn reach_path(home: &Path) -> PathBuf {
     identity::dir(home).join("addr.json")
 }
 
-pub fn save_reach(home: &Path, hints: &[Hint]) -> Result<(), String> {
-    std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
+/// Records where this node is reachable (`reach_path`).
+///
+/// # Errors
+/// The file cannot be written.
+pub fn save_reach(home: &Path, hints: &[Hint]) -> Result<(), InviteError> {
+    let dir = identity::dir(home);
+    std::fs::create_dir_all(&dir).map_err(|source| InviteError::Dir { path: dir, source })?;
     let p = reach_path(home);
-    std::fs::write(&p, serde_json::json!({ "hints": addr::join_hints(hints) }).to_string()).map_err(|e| format!("{}: {e}", p.display()))
+    std::fs::write(&p, serde_json::json!({ "hints": addr::join_hints(hints) }).to_string()).map_err(at(&p))
 }
 
 pub fn load_reach(home: &Path) -> Vec<Hint> {
@@ -293,30 +334,39 @@ pub fn placeholder(name: &str) -> String {
 }
 
 /// `7d`, `12h`, `30m`, `45s` (or plain seconds) in ms.
-pub fn duration_ms(s: &str) -> Result<i64, String> {
+///
+/// # Errors
+/// No number, an unknown unit, or not a positive `i64` of ms.
+pub fn duration_ms(s: &str) -> Result<i64, InviteError> {
     let s = s.trim();
     let (n, unit) = s.find(|c: char| !c.is_ascii_digit()).map_or((s, "s"), |i| s.split_at(i));
-    let n: i64 = n.parse().map_err(|_| format!("duration {s:?}: expected e.g. 7d, 12h, 30m"))?;
+    let n: i64 = n.parse().map_err(|_| InviteError::Duration { text: s.into(), why: DurationWhy::Number })?;
     let unit = match unit {
         "d" => borg::clock::DAY_MS,
         "h" => 3_600_000,
         "m" => 60_000,
         "s" => 1000,
-        _ => return Err(format!("duration {s:?}: unit must be d, h, m or s")),
+        _ => return Err(InviteError::Duration { text: s.into(), why: DurationWhy::Unit }),
     };
-    n.checked_mul(unit).filter(|ms| *ms > 0).ok_or(format!("duration {s:?} out of range"))
+    n.checked_mul(unit).filter(|ms| *ms > 0).ok_or_else(|| InviteError::Duration { text: s.into(), why: DurationWhy::Range })
 }
 
 /// The ticket as a QR code in unicode half-blocks, light modules drawn (for a dark terminal).
-pub fn qr_text(ticket: &str) -> Result<String, String> {
+///
+/// # Errors
+/// The ticket does not fit a QR code.
+pub fn qr_text(ticket: &str) -> Result<String, InviteError> {
     use qrcode::render::unicode::Dense1x2;
-    let code = qrcode::QrCode::with_error_correction_level(ticket.as_bytes(), qrcode::EcLevel::L).map_err(|e| format!("qr: {e}"))?;
+    let code = qrcode::QrCode::with_error_correction_level(ticket.as_bytes(), qrcode::EcLevel::L).map_err(InviteError::Qr)?;
     Ok(code.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).quiet_zone(true).build())
 }
 
 /// The ticket as a QR code PNG (black on white, 8 px per module, 4 modules of quiet zone).
-pub fn qr_png(ticket: &str) -> Result<Vec<u8>, String> {
-    let code = qrcode::QrCode::with_error_correction_level(ticket.as_bytes(), qrcode::EcLevel::L).map_err(|e| format!("qr: {e}"))?;
+///
+/// # Errors
+/// The ticket does not fit a QR code.
+pub fn qr_png(ticket: &str) -> Result<Vec<u8>, InviteError> {
+    let code = qrcode::QrCode::with_error_correction_level(ticket.as_bytes(), qrcode::EcLevel::L).map_err(InviteError::Qr)?;
     let (w, colors) = (code.width(), code.to_colors());
     let (scale, quiet) = (8usize, 4usize);
     let side = (w + 2 * quiet) * scale;
@@ -376,6 +426,106 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
+/// Why an invite cannot be issued, withdrawn, redeemed or read from a ticket.
+#[derive(Debug, thiserror::Error)]
+pub enum InviteError {
+    #[error("invite: {0}")]
+    Signature(#[source] Box<IdentityError>),
+    #[error("only an admin of {collective} can invite")]
+    NotAdmin { collective: Box<str> },
+    #[error("role {role:?}: a ticket carries one of {}", ROLES.join(", "))]
+    Role { role: Box<str> },
+    #[error("an invite needs a positive lifetime and at least one use")]
+    Limits,
+    #[error("no invite {id}")]
+    NoInvite { id: Box<str> },
+    #[error("{id} names {n} invites: give more of the id")]
+    Ambiguous { id: Box<str>, n: usize },
+    #[error("the invite is for {invite:?}, this node serves {serves:?}")]
+    OtherCollective { invite: Box<str>, serves: Box<str> },
+    #[error("the invite was issued by another admin's node: ask that admin")]
+    OtherAdmin,
+    #[error("unknown or withdrawn invite")]
+    Unknown,
+    #[error("the invite does not match the one issued")]
+    NotIssued,
+    #[error("this node holds no membership")]
+    NoMembership,
+    #[error("the invite has expired: ask the admin for a new one")]
+    Expired,
+    #[error("the invite was already used: ask the admin for a new one")]
+    Used,
+    #[error("{key} was revoked: an admin has to re-invite it by key")]
+    Revoked { key: Box<str> },
+    #[error(transparent)]
+    Membership(#[from] MembershipError),
+    /// A field of the invite a ticket carries as bytes that is no hex of them (`Ticket::encode`).
+    #[error("{what}: {source}")]
+    Field {
+        what: &'static str,
+        #[source]
+        source: HexError,
+    },
+    #[error("not a borg ticket (expected it to start with {PREFIX})")]
+    NotTicket,
+    #[error("ticket: {0} (copied completely?)")]
+    Base32(#[source] data_encoding::DecodeError),
+    #[error("ticket: unknown version; update borg")]
+    Version,
+    #[error("ticket: truncated (copied completely?)")]
+    Truncated,
+    #[error("ticket: {0}")]
+    Utf8(#[source] std::string::FromUtf8Error),
+    #[error("ticket: trailing bytes")]
+    Trailing,
+    /// The ticket's relay setting or hints do not parse.
+    #[error(transparent)]
+    Addr(#[from] AddrError),
+    #[error("duration {text:?}{why}")]
+    Duration { text: Box<str>, why: DurationWhy },
+    #[error("qr: {0}")]
+    Qr(#[source] qrcode::types::QrError),
+    /// The store's mesh directory `path` cannot be created. The Display is the OS's text alone.
+    #[error("{source}")]
+    Dir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{}: {source}", path.display())]
+    File {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// An invite or the invites file that does not serialise.
+    #[error("invite does not serialise: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// What is wrong with a duration (`duration_ms`), as its message goes on after the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationWhy {
+    Number,
+    Unit,
+    Range,
+}
+
+impl std::fmt::Display for DurationWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DurationWhy::Number => ": expected e.g. 7d, 12h, 30m",
+            DurationWhy::Unit => ": unit must be d, h, m or s",
+            DurationWhy::Range => " out of range",
+        })
+    }
+}
+
+/// [`InviteError::File`] at `path`, for `map_err`.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> InviteError + '_ {
+    move |source| InviteError::File { path: path.to_path_buf(), source }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,21 +553,38 @@ mod tests {
         let (home, admin, m) = admin_store("codec");
         let inv = issue(&home, &admin, &m, "steer", 7 * DAY, 1, 1000).unwrap();
         let t = Ticket { invite: inv, relay: Relay::Default, hints: addr::hints("192.168.1.5:7878,https://relay.example.org").unwrap() };
-        let s = t.encode();
+        let s = t.encode().unwrap();
         assert!(s.starts_with(PREFIX) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()), "{s}");
         assert!(s.len() < 400, "compact: {} chars", s.len());
         assert_eq!(Ticket::decode(&s).unwrap(), t);
         assert_eq!(Ticket::decode(&format!("  {}\n", s.to_lowercase())).unwrap(), t, "case and whitespace from a copy-paste are fine");
         let custom = Ticket { relay: Relay::parse("https://relay.corp.example").unwrap(), hints: Vec::new(), ..t.clone() };
-        assert_eq!(Ticket::decode(&custom.encode()).unwrap(), custom);
+        assert_eq!(Ticket::decode(&custom.encode().unwrap()).unwrap(), custom);
         assert!(Ticket::decode(&s[..s.len() - 10]).is_err(), "truncated");
         assert!(Ticket::decode("hello").is_err());
 
         // Another role under the same signature: the signature no longer verifies.
         let forged = Ticket { invite: Invite { role: "member".into(), ..t.invite.clone() }, ..t.clone() };
-        assert!(Ticket::decode(&forged.encode()).unwrap_err().contains("bad signature"));
+        assert!(Ticket::decode(&forged.encode().unwrap()).unwrap_err().to_string().contains("bad signature"));
         let later = Invite { expires_ms: t.invite.expires_ms + DAY, ..t.invite.clone() };
         assert!(later.verify().is_err(), "the expiry is signed too");
+    }
+
+    /// An invite whose key, id or signature is no hex is an encode error naming the field (it panicked);
+    /// a truncated ticket says so, typed.
+    #[test]
+    fn a_broken_invite_does_not_encode_and_a_truncated_ticket_says_so() {
+        let (home, admin, m) = admin_store("encode-errors");
+        let inv = issue(&home, &admin, &m, "member", DAY, 1, 1000).unwrap();
+        let t = Ticket { invite: inv, relay: Relay::Default, hints: Vec::new() };
+        let bad = Ticket { invite: Invite { id: "not hex".into(), ..t.invite.clone() }, ..t.clone() };
+        let e = bad.encode().unwrap_err();
+        assert!(matches!(e, InviteError::Field { what: "invite id", .. }), "{e:?}");
+        assert_eq!(e.to_string(), "invite id: expected 32 hex characters, got \"not hex\"");
+        let s = t.encode().unwrap();
+        let cut = &s[..PREFIX.len() + 40];
+        assert!(matches!(Ticket::decode(cut), Err(InviteError::Truncated)), "{:?}", Ticket::decode(cut));
+        assert_eq!(Ticket::decode("hello").unwrap_err().to_string(), "not a borg ticket (expected it to start with BORG1)");
     }
 
     #[test]
@@ -427,7 +594,7 @@ mod tests {
         assert!(issue(&home, &admin, &m, "member", 0, 1, 0).is_err());
         let other = Identity::load_or_create(&home.join("other")).unwrap();
         m.invite(&admin, &other.public(), "member").unwrap();
-        assert!(issue(&home, &other, &m, "member", DAY, 1, 0).unwrap_err().contains("only an admin"));
+        assert!(issue(&home, &other, &m, "member", DAY, 1, 0).unwrap_err().to_string().contains("only an admin"));
     }
 
     #[test]
@@ -441,20 +608,20 @@ mod tests {
         assert_eq!(joined.role_of(&bob), Some("member"));
         assert_eq!(Membership::load(&home).unwrap().unwrap().role_of(&bob), Some("member"), "saved, re-signed");
         assert!(pending(&home, 2000).is_empty(), "spent");
-        assert!(redeem(&home, &admin, "corp", &inv, &carol, 3000).unwrap_err().contains("already used"));
+        assert!(redeem(&home, &admin, "corp", &inv, &carol, 3000).unwrap_err().to_string().contains("already used"));
         assert!(redeem(&home, &admin, "corp", &inv, &bob, 3000).is_ok(), "bob again (his answer was lost): welcome, no use spent");
 
         let short = issue(&home, &admin, &m, "observe", 1000, 1, 10_000).unwrap();
-        assert!(redeem(&home, &admin, "corp", &short, &carol, 11_000).unwrap_err().contains("expired"));
+        assert!(redeem(&home, &admin, "corp", &short, &carol, 11_000).unwrap_err().to_string().contains("expired"));
 
         let gone = issue(&home, &admin, &m, "member", DAY, 3, 10_000).unwrap();
         assert_eq!(withdraw(&home, &gone.id[..8]).unwrap(), gone.id);
-        assert!(redeem(&home, &admin, "corp", &gone, &carol, 11_000).unwrap_err().contains("withdrawn"));
+        assert!(redeem(&home, &admin, "corp", &gone, &carol, 11_000).unwrap_err().to_string().contains("withdrawn"));
 
         let other_collective = Invite { collective: "else".into(), ..inv.clone() };
         assert!(redeem(&home, &admin, "corp", &other_collective, &carol, 3000).is_err());
         let (home2, admin2, _) = admin_store("redeem-other-admin");
-        assert!(redeem(&home2, &admin2, "corp", &inv, &carol, 3000).unwrap_err().contains("another admin"));
+        assert!(redeem(&home2, &admin2, "corp", &inv, &carol, 3000).unwrap_err().to_string().contains("another admin"));
     }
 
     #[test]
@@ -467,13 +634,16 @@ mod tests {
         m.revoke(&admin, &bob, 3000).unwrap();
         m.save(&home).unwrap();
         // His own earlier use does not count: he is no longer listed.
-        assert!(redeem(&home, &admin, "corp", &inv, &bob, 4000).unwrap_err().contains("revoked"));
+        assert!(redeem(&home, &admin, "corp", &inv, &bob, 4000).unwrap_err().to_string().contains("revoked"));
     }
 
     #[test]
     fn durations_and_qr() {
         assert_eq!(duration_ms("7d").unwrap(), 7 * DAY);
         assert_eq!(duration_ms("90").unwrap(), 90_000);
+        assert_eq!(duration_ms("7w").unwrap_err().to_string(), "duration \"7w\": unit must be d, h, m or s");
+        assert_eq!(duration_ms("d").unwrap_err().to_string(), "duration \"d\": expected e.g. 7d, 12h, 30m");
+        assert_eq!(duration_ms("0s").unwrap_err().to_string(), "duration \"0s\" out of range");
         assert!(duration_ms("7w").is_err() && duration_ms("0d").is_err() && duration_ms("d").is_err());
         let qr = qr_text("BORG1ABC").unwrap();
         assert!(qr.lines().count() > 10 && qr.contains('█'));

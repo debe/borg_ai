@@ -3,6 +3,9 @@
 //! drone its unread count, the feed shows a send and a refusal, and `/api/messages/seen` acknowledges
 //! what the messages view showed the engineer. Written through msg.rs's own API.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

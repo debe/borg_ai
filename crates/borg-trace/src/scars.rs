@@ -175,6 +175,10 @@ impl Store {
         latest(text.lines().filter_map(|l| serde_json::from_str(l).ok()))
     }
     /// Append what is new (unknown key, or a different command/fix than known).
+    ///
+    /// # Errors
+    ///
+    /// The store directory or file cannot be created or written, or a memory cannot be serialized.
     pub fn add(&self, repo: &str, mems: &[Memory]) -> std::io::Result<usize> {
         let known = self.load(repo);
         let fresh: Vec<&Memory> = mems.iter().filter(|m| !known.iter().any(|k| k.key() == m.key() && same_content(k, m))).collect();
@@ -184,7 +188,7 @@ impl Store {
         std::fs::create_dir_all(&self.dir)?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.file(repo))?;
         for m in &fresh {
-            writeln!(f, "{}", serde_json::to_string(m).unwrap())?;
+            writeln!(f, "{}", serde_json::to_string(m).map_err(std::io::Error::from)?)?;
         }
         Ok(fresh.len())
     }

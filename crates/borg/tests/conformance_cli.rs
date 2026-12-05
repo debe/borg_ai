@@ -8,6 +8,9 @@
 //! tests/common: 0 tokens. The adapter harnesses (omp, opencode) run the same scenario in
 //! adapters/conformance/conformance.test.ts.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 mod common;
 
 use std::io::Write;

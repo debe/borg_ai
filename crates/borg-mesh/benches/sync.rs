@@ -29,6 +29,9 @@
 //! callgrind, `perf stat`, heaptrack and peak RSS (runner/mod.rs). A fixed run opens the sessions only when
 //! it measures the exchange: under valgrind a session outlives QUIC's timeouts.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hint::black_box;

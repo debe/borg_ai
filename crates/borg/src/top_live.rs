@@ -261,7 +261,7 @@ fn acknowledge_shown(
     cs: &[Coll],
     shown: &[(usize, &Message)],
     cwd: &str,
-    caller: impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, String>,
+    caller: impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, crate::msg::MsgError>,
     acked: &mut HashSet<String>,
     now: i64,
 ) {
@@ -517,7 +517,10 @@ mod tests {
 
     /// The calling session msg.rs `caller` tells from a shell whose session variables are `sessions` and
     /// harness pids `pids` (its own `pick`), whatever the shell running the tests sets.
-    fn shell(sessions: Vec<(String, &'static str)>, pids: Vec<(u32, &'static str)>) -> impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, String> {
+    fn shell(
+        sessions: Vec<(String, &'static str)>,
+        pids: Vec<(u32, &'static str)>,
+    ) -> impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, crate::msg::MsgError> {
         move |ds| crate::msg::pick(sessions.clone(), &pids, ds)
     }
 

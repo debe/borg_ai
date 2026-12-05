@@ -33,31 +33,33 @@ fn command(dir: &Path, args: &[&str], env: &Env) -> Command {
     c
 }
 
-/// One git call in `dir`: its stdout as it came, or its error's last stderr line.
-fn run_raw(dir: &Path, args: &[&str], env: &Env, input: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    let what = || format!("git {}", args.first().unwrap_or(&""));
+/// One git call in `dir`: its stdout as it came, or the error with git's stderr.
+fn run_raw(dir: &Path, args: &[&str], env: &Env, input: Option<&[u8]>) -> Result<Vec<u8>, GitError> {
     let mut c = command(dir, args, env);
     c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
-    let mut child = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+    let mut child = c.spawn().map_err(GitError::Spawn)?;
     if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(bytes).map_err(|e| format!("{}: {e}", what()))?;
+        stdin.write_all(bytes).map_err(|source| GitError::Io { args: owned(args), source })?;
     }
-    let out = child.wait_with_output().map_err(|e| format!("{}: {e}", what()))?;
+    let out = child.wait_with_output().map_err(|source| GitError::Io { args: owned(args), source })?;
     if out.status.success() {
         return Ok(out.stdout);
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    let last = err.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("hint:")).unwrap_or("failed");
-    Err(format!("{}: {last}", what()))
+    Err(GitError::Failed { args: owned(args), stderr: String::from_utf8_lossy(&out.stderr).into() })
 }
 
 /// `run_raw`, its stdout as trimmed text.
-fn run_in(dir: &Path, args: &[&str], env: &Env, input: Option<&[u8]>) -> Result<String, String> {
+fn run_in(dir: &Path, args: &[&str], env: &Env, input: Option<&[u8]>) -> Result<String, GitError> {
     run_raw(dir, args, env, input).map(|o| String::from_utf8_lossy(&o).trim().to_string())
 }
 
-fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+fn run(dir: &Path, args: &[&str]) -> Result<String, GitError> {
     run_in(dir, args, &[], None)
+}
+
+/// A git call's arguments, kept in its error (built on failure only).
+fn owned(args: &[&str]) -> Box<[String]> {
+    args.iter().map(|a| (*a).to_string()).collect()
 }
 
 /// The top level of the work tree `cwd` is in.
@@ -93,14 +95,14 @@ pub(crate) struct Base {
 }
 
 /// `git rev-parse --git-path <file>`, absolute.
-fn git_path(root: &Path, file: &str) -> Result<PathBuf, String> {
-    let p = run(root, &["rev-parse", "--git-path", file]).map_err(|e| format!("not a git repo ({e})"))?;
+fn git_path(root: &Path, file: &str) -> Result<PathBuf, GitError> {
+    let p = run(root, &["rev-parse", "--git-path", file]).map_err(|e| GitError::NotARepo(Box::new(e)))?;
     Ok(if Path::new(&p).is_absolute() { PathBuf::from(p) } else { root.join(p) })
 }
 
 /// Whether `root` can be handed off as it stands: HEAD on a branch with a commit, and no rebase,
 /// merge, cherry-pick, revert or bisect half done (a half-done one cannot be handed over safely).
-pub(crate) fn base(root: &Path) -> Result<Base, String> {
+pub(crate) fn base(root: &Path) -> Result<Base, GitError> {
     let busy = [
         ("rebase-merge", "a rebase"),
         ("rebase-apply", "a rebase or `git am`"),
@@ -111,26 +113,32 @@ pub(crate) fn base(root: &Path) -> Result<Base, String> {
     ];
     for (file, what) in busy {
         if git_path(root, file)?.exists() {
-            return Err(format!("{what} is in progress: finish or abort it first"));
+            return Err(GitError::InProgress { what });
         }
     }
-    let branch = run(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|_| "HEAD is detached: check out a branch first".to_string())?;
-    let head = rev_parse(root, "HEAD").ok_or_else(|| format!("{branch} has no commit yet"))?;
+    let branch = run(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map_err(|_| GitError::Detached)?;
+    let Some(head) = rev_parse(root, "HEAD") else { return Err(GitError::NoCommit { branch }) };
     Ok(Base { branch, head })
 }
 
 /// The remote `branch` pushes to: its `pushRemote`, `remote.pushDefault`, its upstream's remote, the
 /// only remote, else `origin`; with its push URL.
-pub(crate) fn push_remote(root: &Path, branch: &str) -> Result<(String, String), String> {
+pub(crate) fn push_remote(root: &Path, branch: &str) -> Result<(String, String), GitError> {
     let cfg = |k: &str| run(root, &["config", "--get", k]).ok().filter(|v| !v.is_empty());
     let remotes: Vec<String> = run(root, &["remote"]).unwrap_or_default().lines().map(str::to_string).collect();
     let name = cfg(&format!("branch.{branch}.pushRemote"))
         .or_else(|| cfg("remote.pushDefault"))
         .or_else(|| cfg(&format!("branch.{branch}.remote")).filter(|r| r != "."))
-        .or_else(|| (remotes.len() == 1).then(|| remotes[0].clone()))
+        .or_else(|| match remotes.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        })
         .or_else(|| remotes.iter().find(|r| *r == "origin").cloned())
-        .ok_or_else(|| "no push remote: add one (`git remote add origin <url>`)".to_string())?;
-    let url = run(root, &["remote", "get-url", "--push", &name]).map_err(|e| format!("remote {name}: {e}"))?;
+        .ok_or(GitError::NoPushRemote)?;
+    let url = match run(root, &["remote", "get-url", "--push", &name]) {
+        Ok(url) => url,
+        Err(e) => return Err(GitError::Remote { name, source: Box::new(e) }),
+    };
     Ok((name, url))
 }
 
@@ -356,7 +364,7 @@ pub(crate) fn normal_url(url: &str) -> String {
 
 /// `git push` to `url` of `specs` (`<src>:<dst>`, every `dst` a hand-off ref), all or none
 /// (`--atomic`). `--no-verify` skips the pre-push hook, for the hand-off's own refs only.
-fn push_specs(root: &Path, url: &str, extra: &[&str], specs: &[String]) -> Result<(), String> {
+fn push_specs(root: &Path, url: &str, extra: &[&str], specs: &[String]) -> Result<(), GitError> {
     debug_assert!(specs.iter().all(|s| s.split_once(':').is_some_and(|(_, d)| d.starts_with("refs/borg/handoff/"))));
     let mut args = vec!["push", "--quiet", "--no-verify", "--no-follow-tags", "--atomic"];
     args.extend_from_slice(extra);
@@ -367,18 +375,18 @@ fn push_specs(root: &Path, url: &str, extra: &[&str], specs: &[String]) -> Resul
 
 /// Pushes each `(src, dst)` to `url` in one atomic push, never forced: git refuses to create a ref that
 /// exists, or to move one to a commit that does not descend from it.
-pub(crate) fn push(root: &Path, url: &str, refs: &[(&str, &str)]) -> Result<(), String> {
+pub(crate) fn push(root: &Path, url: &str, refs: &[(&str, &str)]) -> Result<(), GitError> {
     push_specs(root, url, &[], &refs.iter().map(|(s, d)| format!("{s}:{d}")).collect::<Vec<_>>())
 }
 
 /// Deletes `dst` on `url` while it still holds `expect` (`--force-with-lease`): never another's value.
-pub(crate) fn delete(root: &Path, url: &str, dst: &str, expect: &str) -> Result<(), String> {
+pub(crate) fn delete(root: &Path, url: &str, dst: &str, expect: &str) -> Result<(), GitError> {
     leased(root, url, &[("", dst, expect)])
 }
 
 /// Moves (or, `src` empty, deletes) each `(src, dst, expect)` on `url` in one atomic push, each only
 /// while `dst` still holds `expect` (`--force-with-lease`): a compare-and-swap of each, all or none.
-pub(crate) fn leased(root: &Path, url: &str, moves: &[(&str, &str, &str)]) -> Result<(), String> {
+pub(crate) fn leased(root: &Path, url: &str, moves: &[(&str, &str, &str)]) -> Result<(), GitError> {
     let leases: Vec<String> = moves.iter().map(|(_, d, e)| format!("--force-with-lease={d}:{e}")).collect();
     let extra: Vec<&str> = leases.iter().map(String::as_str).collect();
     push_specs(root, url, &extra, &moves.iter().map(|(s, d, _)| format!("{s}:{d}")).collect::<Vec<_>>())
@@ -386,7 +394,7 @@ pub(crate) fn leased(root: &Path, url: &str, moves: &[(&str, &str, &str)]) -> Re
 
 /// Every ref of hand-off `id` that `url` holds, as `(leaf, sha)`: `state`, `brief`, `taken`, `abort`,
 /// `probe`; empty when it holds none, `Err` when it cannot be read.
-pub(crate) fn ls_remote_all(root: &Path, url: &str, id: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn ls_remote_all(root: &Path, url: &str, id: &str) -> Result<Vec<(String, String)>, GitError> {
     let prefix = remote_ref(id, "");
     let out = run(root, &["ls-remote", "--refs", url, &format!("{prefix}*")])?;
     Ok(out
@@ -403,7 +411,7 @@ const LEAVES: &[&str] = &["state", "brief", "taken", "abort", "probe"];
 /// Every hand-off ref `url` holds, per hand-off id (in order), with the ref names: only the ones
 /// `remote_ref` makes (a valid id and a leaf of `LEAVES`), so a name a member planted never reaches a
 /// printed command.
-pub(crate) fn remote_refs(root: &Path, url: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+pub(crate) fn remote_refs(root: &Path, url: &str) -> Result<Vec<(String, Vec<String>)>, GitError> {
     let out = run(root, &["ls-remote", "--refs", url, "refs/borg/handoff/*"])?;
     let mut by: Vec<(String, Vec<String>)> = Vec::new();
     for name in out.lines().filter_map(|l| l.split_once('\t').map(|(_, r)| r)) {
@@ -421,7 +429,7 @@ pub(crate) fn remote_refs(root: &Path, url: &str) -> Result<Vec<(String, Vec<Str
 
 /// Fetches the commit `sha` itself from `url` (a state the claim names that the ref no longer points
 /// at); fails on a remote that serves only what its refs reach.
-pub(crate) fn fetch_sha(root: &Path, url: &str, sha: &str) -> Result<(), String> {
+pub(crate) fn fetch_sha(root: &Path, url: &str, sha: &str) -> Result<(), GitError> {
     run(root, &["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, sha]).map(drop)
 }
 
@@ -484,7 +492,7 @@ pub(crate) fn held_elsewhere(root: &Path, sha: &str, id: &str) -> bool {
 }
 
 /// Deletes the local ref `name` while it holds `sha`.
-pub(crate) fn delete_local_ref(root: &Path, name: &str, sha: &str) -> Result<(), String> {
+pub(crate) fn delete_local_ref(root: &Path, name: &str, sha: &str) -> Result<(), GitError> {
     run(root, &["update-ref", "-d", name, sha]).map(drop)
 }
 
@@ -496,20 +504,20 @@ pub(crate) fn ignored(path: &Path) -> Vec<String> {
 }
 
 /// Removes the work tree at `path` of the clone `root`; git refuses one with changes.
-pub(crate) fn worktree_remove(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn worktree_remove(root: &Path, path: &Path) -> Result<(), GitError> {
     run(root, &["worktree", "remove", &path.to_string_lossy()]).map(drop)
 }
 
 /// What `url` holds at `name`: `Ok(None)` when it has no such ref, `Err` when it cannot be read
 /// (unreachable, refused).
-pub(crate) fn ls_remote(root: &Path, url: &str, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn ls_remote(root: &Path, url: &str, name: &str) -> Result<Option<String>, GitError> {
     let out = run(root, &["ls-remote", "--refs", url, name])?;
     Ok(out.lines().filter_map(|l| l.split_once('\t')).find(|(_, r)| *r == name).map(|(sha, _)| sha.to_string()).filter(|s| is_oid(s)))
 }
 
 /// Fetches `names` from `url` into the local refs of the same names (forced: the local copy follows the
 /// remote), without touching FETCH_HEAD, tags or any branch.
-pub(crate) fn fetch(root: &Path, url: &str, names: &[&str]) -> Result<(), String> {
+pub(crate) fn fetch(root: &Path, url: &str, names: &[&str]) -> Result<(), GitError> {
     let specs: Vec<String> = names.iter().map(|n| format!("+{n}:{n}")).collect();
     let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url];
     args.extend(specs.iter().map(String::as_str));
@@ -526,9 +534,9 @@ fn identity(root: &Path) -> Vec<(&'static str, &'static std::ffi::OsStr)> {
 }
 
 /// A commit of `tree` on `parent` with `message` (piped in, never on the command line).
-pub(crate) fn commit_tree(root: &Path, tree: &str, parent: &str, message: &str) -> Result<String, String> {
+pub(crate) fn commit_tree(root: &Path, tree: &str, parent: &str, message: &str) -> Result<String, GitError> {
     run_in(root, &["commit-tree", tree, "-p", parent], &identity(root), Some(message.as_bytes()))
-        .and_then(|s| if is_oid(&s) { Ok(s) } else { Err(format!("git commit-tree: {s}")) })
+        .and_then(|s| if is_oid(&s) { Ok(s) } else { Err(GitError::NotAnObject { cmd: "commit-tree", out: s.into() }) })
 }
 
 /// The message of commit `sha`.
@@ -539,12 +547,12 @@ pub(crate) fn message(root: &Path, sha: &str) -> Option<String> {
 
 /// The brief of a hand-off as a commit on its `state`: a tree of `files` (name, bytes; each written as
 /// a blob from stdin), so the brief names the code it belongs to.
-pub(crate) fn brief_commit(root: &Path, state: &str, files: &[(&str, &[u8])], message: &str) -> Result<String, String> {
+pub(crate) fn brief_commit(root: &Path, state: &str, files: &[(&str, &[u8])], message: &str) -> Result<String, GitError> {
     let mut listing = String::new();
     for (name, bytes) in files {
         let blob = run_in(root, &["hash-object", "-w", "--stdin"], &[], Some(bytes))?;
         if !is_oid(&blob) {
-            return Err(format!("git hash-object: {blob}"));
+            return Err(GitError::NotAnObject { cmd: "hash-object", out: blob.into() });
         }
         listing.push_str(&format!("100644 blob {blob}\t{name}\n"));
     }
@@ -600,7 +608,7 @@ fn extension(path: &str) -> Option<String> {
 
 /// The files the staged change (the index in `env` against `head`) adds that git reads as binary
 /// (`--numstat` prints `-` for their lines), unless HEAD tracks files of their extension (`kept`).
-fn new_binaries(root: &Path, head: &str, env: &Env, kept: &BTreeSet<String>) -> Result<Vec<String>, String> {
+fn new_binaries(root: &Path, head: &str, env: &Env, kept: &BTreeSet<String>) -> Result<Vec<String>, GitError> {
     let out = run_raw(root, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--diff-filter=A", "--no-ext-diff", "--no-textconv", head], env, None)?;
     Ok(out
         .split(|b| *b == 0)
@@ -617,7 +625,7 @@ fn new_binaries(root: &Path, head: &str, env: &Env, kept: &BTreeSet<String>) -> 
 /// changes that add a secret and the new binaries borg cannot screen taken out again (`secret_changes`,
 /// `new_binaries`, on what the index holds: what is screened is what is committed), then `write-tree`
 /// and `commit-tree` on `head`.
-pub(crate) fn snapshot(root: &Path, head: &str, index: &Path, message: &str) -> Result<Snapshot, String> {
+pub(crate) fn snapshot(root: &Path, head: &str, index: &Path, message: &str) -> Result<Snapshot, GitError> {
     let env = [("GIT_INDEX_FILE", index.as_os_str()), ("GIT_LITERAL_PATHSPECS", std::ffi::OsStr::new("1"))];
     let git = |args: &[&str], input: Option<&[u8]>| run_in(root, args, &env, input);
     let _ = std::fs::remove_file(index);
@@ -670,7 +678,7 @@ fn names_secrets(path: &str) -> bool {
 /// The files whose staged change (the index in `env` against `head`) adds a line holding a secret,
 /// read from git's diff as it streams: git reads the files (a symlink as its target, a binary file or
 /// one past `core.bigFileThreshold` as no lines), borg holds one line at a time.
-fn secret_changes(root: &Path, head: &str, env: &Env) -> Result<Vec<String>, String> {
+fn secret_changes(root: &Path, head: &str, env: &Env) -> Result<Vec<String>, GitError> {
     let args = [
         "-c",
         "core.quotePath=false",
@@ -687,8 +695,8 @@ fn secret_changes(root: &Path, head: &str, env: &Env) -> Result<Vec<String>, Str
     ];
     let mut c = command(root, &args, env);
     c.stdin(Stdio::null()).stderr(Stdio::null());
-    let mut child = c.spawn().map_err(|e| format!("cannot run git: {e}"))?;
-    let stdout = child.stdout.take().ok_or("git diff: no output")?;
+    let mut child = c.spawn().map_err(GitError::Spawn)?;
+    let stdout = child.stdout.take().ok_or(GitError::NoDiffOutput)?;
     let (mut found, mut path, mut header) = (BTreeSet::new(), None::<String>, false);
     let mut r = std::io::BufReader::new(stdout);
     let mut line = Vec::new();
@@ -697,7 +705,7 @@ fn secret_changes(root: &Path, head: &str, env: &Env) -> Result<Vec<String>, Str
         match r.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(e) => return Err(format!("git diff: {e}")),
+            Err(e) => return Err(GitError::Diff(e)),
         }
         let l = String::from_utf8_lossy(&line);
         let l = l.strip_suffix('\n').unwrap_or(&l);
@@ -715,9 +723,9 @@ fn secret_changes(root: &Path, head: &str, env: &Env) -> Result<Vec<String>, Str
             found.insert(p.clone());
         }
     }
-    let status = child.wait().map_err(|e| format!("git diff: {e}"))?;
+    let status = child.wait().map_err(GitError::Diff)?;
     if !status.success() {
-        return Err("git diff: failed".into());
+        return Err(GitError::DiffFailed);
     }
     Ok(found.into_iter().collect())
 }
@@ -775,15 +783,15 @@ pub(crate) fn current_branch(root: &Path) -> Option<String> {
 /// The branch to check `state` out on: `want` when it is free or already points at `state`, else the
 /// first free `want-2`, `want-3`, …; with whether it exists already (and points at `state`).
 pub(crate) fn branch_for(root: &Path, want: &str, state: &str) -> (String, bool) {
-    for n in 1.. {
+    let mut n: u64 = 1;
+    loop {
         let name = if n == 1 { want.to_string() } else { format!("{want}-{n}") };
         match rev_parse(root, &format!("refs/heads/{name}")) {
             None => return (name, false),
             Some(at) if at == state => return (name, true),
-            Some(_) => {}
+            Some(_) => n += 1,
         }
     }
-    unreachable!("an unbounded range always yields a free name")
 }
 
 /// The work tree `branch` is checked out in, if any (`git worktree list`).
@@ -795,7 +803,7 @@ pub(crate) fn worktree_of(root: &Path, branch: &str) -> Option<PathBuf> {
 
 /// Checks `state` out on `branch`: switched to in `root` itself (`in_place`), else in a new work tree at
 /// `path`. A branch that exists already (pointing at `state`) is reused.
-pub(crate) fn check_out(root: &Path, branch: &str, exists: bool, state: &str, in_place: bool, path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn check_out(root: &Path, branch: &str, exists: bool, state: &str, in_place: bool, path: &Path) -> Result<PathBuf, GitError> {
     if let Some(at) = worktree_of(root, branch) {
         return Ok(at);
     }
@@ -806,6 +814,66 @@ pub(crate) fn check_out(root: &Path, branch: &str, exists: bool, state: &str, in
         (false, true) => run(root, &["worktree", "add", "--quiet", &path_s, branch]).map(|_| path.to_path_buf()),
         (false, false) => run(root, &["worktree", "add", "--quiet", "-b", branch, &path_s, state]).map(|_| path.to_path_buf()),
     }
+}
+
+/// Why a git call of a hand-off failed: git's own failure (its arguments and stderr), or a check of
+/// the repo that refused it. The Display is the one line `borg handoff` prints.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GitError {
+    /// git could not be started.
+    #[error("cannot run git: {0}")]
+    Spawn(#[source] std::io::Error),
+    /// Piping into git, or waiting for it, failed.
+    #[error("git {}: {source}", first(args))]
+    Io {
+        args: Box<[String]>,
+        #[source]
+        source: std::io::Error,
+    },
+    /// git exited with a failure; the Display shows its last stderr line that is no hint.
+    #[error("git {}: {}", first(args), last_line(stderr))]
+    Failed { args: Box<[String]>, stderr: Box<str> },
+    /// `--git-path` failed: `root` is no git repo.
+    #[error("not a git repo ({0})")]
+    NotARepo(#[source] Box<GitError>),
+    /// A rebase, merge, cherry-pick, revert or bisect is half done.
+    #[error("{what} is in progress: finish or abort it first")]
+    InProgress { what: &'static str },
+    #[error("HEAD is detached: check out a branch first")]
+    Detached,
+    #[error("{branch} has no commit yet")]
+    NoCommit { branch: String },
+    #[error("no push remote: add one (`git remote add origin <url>`)")]
+    NoPushRemote,
+    /// The push URL of remote `name` cannot be read.
+    #[error("remote {name}: {source}")]
+    Remote {
+        name: String,
+        #[source]
+        source: Box<GitError>,
+    },
+    /// `git <cmd>` printed something other than an object id.
+    #[error("git {cmd}: {out}")]
+    NotAnObject { cmd: &'static str, out: Box<str> },
+    #[error("git diff: no output")]
+    NoDiffOutput,
+    /// Reading git's diff, or waiting for it, failed.
+    #[error("git diff: {0}")]
+    Diff(#[source] std::io::Error),
+    #[error("git diff: failed")]
+    DiffFailed,
+}
+
+const _: () = assert!(std::mem::size_of::<GitError>() <= 40);
+
+/// The git subcommand of `args`, as an error names it.
+fn first(args: &[String]) -> &str {
+    args.first().map_or("", String::as_str)
+}
+
+/// The last stderr line that is not a hint: git's reason.
+fn last_line(stderr: &str) -> &str {
+    stderr.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("hint:")).unwrap_or("failed")
 }
 
 #[cfg(test)]
@@ -897,6 +965,47 @@ mod tests {
         git(&["switch", "-q", "main"]);
         git(&["merge", "-q", "--ff-only", &base]);
         assert!(held_elsewhere(&root, &tip, id), "merged");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A failed git call reads as before: `git <cmd>: <its last stderr line that is no hint>`, and the
+    /// arguments and the whole stderr stay in the error; the checks of a repo keep their sentences.
+    #[test]
+    fn git_errors_read_as_the_line_git_gave() {
+        let e = GitError::Failed { args: owned(&["push", "--quiet", "u"]), stderr: "error: refused\nhint: try again\n\n".into() };
+        assert_eq!(e.to_string(), "git push: error: refused");
+        let GitError::Failed { args, stderr } = &e else { panic!("a failed call: {e:?}") };
+        assert_eq!((args.len(), stderr.contains("hint: try again")), (3, true));
+        assert_eq!(GitError::Failed { args: owned(&[]), stderr: "".into() }.to_string(), "git : failed");
+        let remote = GitError::Remote { name: "origin".into(), source: Box::new(e) };
+        assert_eq!(remote.to_string(), "remote origin: git push: error: refused");
+        assert_eq!(GitError::InProgress { what: "a merge" }.to_string(), "a merge is in progress: finish or abort it first");
+        assert_eq!(GitError::NoCommit { branch: "main".into() }.to_string(), "main has no commit yet");
+    }
+
+    /// A directory that is no repo is refused by its check, never a panic; the first free branch name
+    /// counts up past taken ones (the loop that once ended in `unreachable!`).
+    #[test]
+    fn base_refuses_a_non_repo_and_branch_for_counts_up() {
+        let root = std::env::temp_dir().join(format!("borg-git-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let err = base(&root).unwrap_err();
+        assert!(matches!(&err, GitError::NotARepo(inner) if matches!(**inner, GitError::Failed { .. })), "{err:?}");
+        assert!(err.to_string().starts_with("not a git repo (git rev-parse: "), "{err}");
+        let git = |args: &[&str]| run_in(&root, args, &[("GIT_CONFIG_NOSYSTEM", "1".as_ref()), ("HOME", root.as_os_str())], None).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "a"]);
+        let a = rev_parse(&root, "HEAD").unwrap();
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "b"]);
+        let b = rev_parse(&root, "HEAD").unwrap();
+        git(&["branch", "w", &a]);
+        git(&["branch", "w-2", &a]);
+        assert_eq!(branch_for(&root, "w", &b), ("w-3".to_string(), false));
+        assert_eq!(branch_for(&root, "w", &a), ("w".to_string(), true));
+        assert_eq!(base(&root).unwrap(), Base { branch: "main".into(), head: b });
+        git(&["switch", "-q", "--detach"]);
+        assert!(matches!(base(&root), Err(GitError::Detached)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

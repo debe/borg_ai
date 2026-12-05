@@ -145,7 +145,12 @@ pub fn pick(spec: Option<&str>, harness: Option<&str>, on_path: &dyn Fn(&str) ->
 /// `borg doctor`'s word on whether borg's model steps have a runner: any installed CLI of [`FALLBACK`],
 /// else the installed one `spec` pins (Err: none). A CLI that answers only when pinned (codex) is named
 /// with the settings that pin it.
-pub fn availability(spec: Option<&str>, on_path: &dyn Fn(&str) -> bool) -> Result<String, String> {
+///
+/// # Errors
+///
+/// [`RunnerError::NoModelCli`] when no runner can answer, naming the installed ones that answer only
+/// when pinned.
+pub fn availability(spec: Option<&str>, on_path: &dyn Fn(&str) -> bool) -> Result<String, RunnerError> {
     let installed = |spec| pick(spec, None, on_path).iter().map(|c| c.runner.name()).filter(|r| on_path(r)).collect::<Vec<_>>();
     let mut runners = installed(None);
     if runners.is_empty() {
@@ -154,14 +159,27 @@ pub fn availability(spec: Option<&str>, on_path: &dyn Fn(&str) -> bool) -> Resul
     if !runners.is_empty() {
         return Ok(format!("model CLI available ({}): borg learn and the consequence model at Stop can run", runners.join(", ")));
     }
+    let pinned_only = Runner::ALL.into_iter().filter(|r| !FALLBACK.contains(r) && on_path(r.name())).map(Runner::name).collect();
+    Err(RunnerError::NoModelCli { pinned_only })
+}
+
+/// Why borg's model steps have no runner here.
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
+    /// No CLI of [`FALLBACK`] is installed, nor the one a pin names; `pinned_only`: installed CLIs
+    /// that answer only when pinned.
+    #[error("{}", no_model_cli(pinned_only))]
+    NoModelCli { pinned_only: Vec<&'static str> },
+}
+
+fn no_model_cli(pinned_only: &[&str]) -> String {
     let [tried @ .., last] = FALLBACK.map(Runner::name);
     let mut msg =
         format!("no model CLI on PATH ({} or {last}): borg learn cannot turn episodes into lessons, and the conscience stays silent at Stop", tried.join(", "));
-    for r in Runner::ALL.into_iter().filter(|r| !FALLBACK.contains(r) && on_path(r.name())) {
-        let r = r.name();
+    for r in pinned_only {
         msg.push_str(&format!("; {r} answers only when pinned: set BORG_PREDICT_MODEL and BORG_LEARN_MODEL to {r}:<model>"));
     }
-    Err(msg)
+    msg
 }
 
 /// `pick` for this process: the harness from `BORG_HARNESS`, CLIs looked up on PATH.
@@ -768,14 +786,14 @@ mod tests {
 
     #[test]
     fn doctor_names_the_settings_a_pinned_only_runner_needs() {
-        let m = availability(None, &only(&["codex"])).unwrap_err();
+        let m = availability(None, &only(&["codex"])).unwrap_err().to_string();
         assert!(m.contains("no model CLI") && m.contains("BORG_PREDICT_MODEL and BORG_LEARN_MODEL to codex:<model>"), "{m}");
         let m = availability(Some("codex:gpt-5"), &only(&["codex"])).unwrap();
         assert!(m.contains("(codex)"), "a pinned codex runs: {m}");
         assert!(availability(Some("codex:gpt-5"), &only(&[])).is_err(), "pinned, but not installed");
         assert_eq!(
-            availability(None, &only(&["omp", "codex"])).as_deref(),
-            Ok("model CLI available (omp): borg learn and the consequence model at Stop can run"),
+            availability(None, &only(&["omp", "codex"])).ok().as_deref(),
+            Some("model CLI available (omp): borg learn and the consequence model at Stop can run"),
             "as before whenever a fallback CLI is installed"
         );
     }

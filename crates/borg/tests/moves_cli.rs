@@ -3,6 +3,9 @@
 //! with --apply; a correction lands in the collective it names and nowhere else; `borg doctor` names
 //! the evidence a re-routed repo left behind with the command that moves it.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 

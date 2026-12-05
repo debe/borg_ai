@@ -6,6 +6,9 @@
 //! merges (`Store::store_lines`), and presence goes both ways (live.rs). The network is what this
 //! replaces: iroh itself is not under test here.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

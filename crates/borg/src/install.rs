@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use crate::collective::{self, Route, Share};
 pub use crate::harness::Level;
-use crate::harness::wiring::Hooks;
+use crate::harness::wiring::{Hooks, WiringError};
 use crate::harness::{self, Harness, Wiring};
 use crate::{learn, outcome};
 use change::read;
@@ -79,9 +79,14 @@ impl Targets {
 /// What `action` would change for `h`: its hook config or adapter first, then each skill file
 /// (`install/skill.rs`); plus notes: things deliberately left alone, and on install the steps the harness
 /// itself asks of the engineer (`Harness::install_notes`).
-pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<(Vec<Change>, Vec<String>), String> {
+///
+/// # Errors
+///
+/// A config or skill file that exists but cannot be read, or a hook config borg cannot merge into
+/// ([`WiringError`]): nothing is planned then.
+pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<(Vec<Change>, Vec<String>), InstallError> {
     let path = t.path(h);
-    let before = read(&path).map_err(|e| format!("{}: cannot read ({e}); nothing was changed", path.display()))?;
+    let before = read(&path).map_err(|source| InstallError::Read { path: path.clone(), source })?;
     let mut notes = Vec::new();
     let after = match (Hooks::of(h), action) {
         (Some(k), Action::Install) => k.install(before.as_deref(), bin)?.map(Some),
@@ -105,6 +110,20 @@ pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<
         notes.extend(h.install_notes());
     }
     Ok((changes, notes))
+}
+
+/// Why `borg install` plans nothing for a harness: nothing was changed then.
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    /// A file the plan reads exists but cannot be read.
+    #[error("{}: cannot read ({source}); nothing was changed", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Wiring(#[from] WiringError),
 }
 
 /// UTC `YYYYMMDDTHHMMSS` for an epoch-ms time (no time crate for one format).
@@ -430,7 +449,7 @@ fn adapter_checks(h: &dyn Harness, t: &Targets, borg_found: bool) -> Vec<(Level,
 }
 
 /// Checks on the collectives config and stores.
-pub fn collective_checks(cfg: &Result<Option<collective::Config>, String>, base: &Path) -> Vec<(Level, String)> {
+pub fn collective_checks(cfg: &Result<Option<collective::Config>, collective::ConfigError>, base: &Path) -> Vec<(Level, String)> {
     let mut out = Vec::new();
     let cfg = match cfg {
         Err(e) => {
@@ -617,7 +636,7 @@ fn doctor(t: &Targets) -> i32 {
     let spec = std::env::var("BORG_PREDICT_MODEL").ok();
     checks.push(match crate::runner::availability(spec.as_deref(), &crate::runner::on_path) {
         Ok(m) => (Level::Ok, m),
-        Err(m) => (Level::Warn, m),
+        Err(m) => (Level::Warn, m.to_string()),
     });
     for (l, msg) in &checks {
         println!("{} {msg}", l.tag());
@@ -1057,7 +1076,8 @@ mod tests {
         plan(Action::Install, CLAUDE, &t, Path::new("/nonexistent/borg")).unwrap().0.iter().for_each(|c| drop(apply(c, "d").unwrap()));
         let checks = wiring_checks(&t, true);
         assert!(checks.iter().any(|(l, m)| *l == Level::Fail && m.contains("/nonexistent/borg")), "{checks:?}");
-        let bad = collective_checks(&Err("x.json: expected value".into()), &home);
+        let json = serde_json::from_str::<Value>("{ not json").unwrap_err();
+        let bad = collective_checks(&Err(collective::ConfigError::Json { path: PathBuf::from("x.json"), source: json }), &home);
         assert_eq!(bad.len(), 1);
         assert!(bad[0].0 == Level::Fail && bad[0].1.contains("EVERY repo routes OFF"));
         assert!(collective_checks(&Ok(None), &home.join("store")).iter().all(|(l, _)| *l == Level::Ok));
@@ -1133,7 +1153,7 @@ mod tests {
         let t = Targets::under(&home);
         for bin in ["/x/borg-dev", "/x/borg-ai", "/x/notborg"] {
             let e = plan(Action::Install, CLAUDE, &t, Path::new(bin)).unwrap_err();
-            assert!(e.contains("BORG_BIN"), "{e}");
+            assert!(matches!(e, InstallError::Wiring(WiringError::NotNamedBorg { .. })) && e.to_string().contains("BORG_BIN"), "{e}");
         }
         assert!(!t.path(CLAUDE).exists());
         // Named borg: installed once, however often it runs.

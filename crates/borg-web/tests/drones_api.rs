@@ -2,6 +2,9 @@
 //! in `/api/drones` with its harness and state, its collective in `/api/collectives`. The hook writes
 //! these records (presence.rs `touch`); crates/borg/tests/conformance_cli.rs proves that end to end.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

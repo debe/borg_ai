@@ -1,6 +1,9 @@
 //! `borg setup --home --yes` as a process: the collectives config, the wiring and the skill it writes,
 //! and a second run that changes nothing (install/setup.rs).
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 

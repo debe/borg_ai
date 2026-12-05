@@ -22,6 +22,7 @@ vectors = ["borg/vectors"]
 borg = { package = "borg-ai", path = "../borg", version = "=0.13.0" }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 # pinned `=` with borg-ai's, which explains why (crates/borg/Cargo.toml)
 seekstorm = { version = "=3.3.13", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }

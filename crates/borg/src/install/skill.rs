@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::InstallError;
 use super::change::{Action, Change, read};
 use crate::harness::{Harness, Level};
 
@@ -61,7 +62,7 @@ pub fn dir(h: &dyn Harness, home: &Path, var: &dyn Fn(&str) -> Option<PathBuf>) 
 }
 
 /// How the skill stands in one harness.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum State {
     /// None of its files is there.
     Absent,
@@ -72,7 +73,7 @@ pub enum State {
     /// The directory is a symlink: the engineer's, left alone.
     Linked,
     /// A file could not be read.
-    Unreadable(String),
+    Unreadable(InstallError),
 }
 
 fn linked(dir: &Path) -> bool {
@@ -80,8 +81,14 @@ fn linked(dir: &Path) -> bool {
 }
 
 /// Each file's current text, or the first read error.
-fn current(dir: &Path) -> Result<Vec<Option<String>>, String> {
-    FILES.iter().map(|(rel, _)| read(&dir.join(rel)).map_err(|e| format!("{}: cannot read ({e}); nothing was changed", dir.join(rel).display()))).collect()
+fn current(dir: &Path) -> Result<Vec<Option<String>>, InstallError> {
+    FILES
+        .iter()
+        .map(|(rel, _)| {
+            let path = dir.join(rel);
+            read(&path).map_err(|source| InstallError::Read { path, source })
+        })
+        .collect()
 }
 
 /// What `action` would change in the skill directory `dir` (None: the harness loads no skills), plus
@@ -89,7 +96,7 @@ fn current(dir: &Path) -> Result<Vec<Option<String>>, String> {
 ///
 /// # Errors
 /// A skill file that exists but cannot be read: nothing is planned, as for any config.
-pub fn plan(action: Action, dir: Option<&Path>) -> Result<(Vec<Change>, Vec<String>), String> {
+pub fn plan(action: Action, dir: Option<&Path>) -> Result<(Vec<Change>, Vec<String>), InstallError> {
     let Some(dir) = dir else { return Ok((Vec::new(), Vec::new())) };
     if linked(dir) {
         return Ok((Vec::new(), vec![format!("{}: left alone, a symlink (yours); the borg skill is not managed there", dir.display())]));
@@ -224,9 +231,9 @@ mod tests {
     fn install_copies_every_file_once_and_uninstall_removes_exactly_them() {
         let home = tmp("cycle");
         let dir = home.join("skills/borg");
-        assert_eq!(state(&dir), State::Absent);
+        assert!(matches!(state(&dir), State::Absent));
         assert_eq!(run(Action::Install, &dir, "a").0, FILES.len());
-        assert_eq!(state(&dir), State::Current);
+        assert!(matches!(state(&dir), State::Current));
         assert_eq!(run(Action::Install, &dir, "b").0, 0, "idempotent");
         assert_eq!(run(Action::Uninstall, &dir, "c").0, FILES.len());
         assert!(!dir.exists(), "the empty skill directory goes too");
@@ -239,14 +246,14 @@ mod tests {
         let dir = tmp("edited").join("borg");
         run(Action::Install, &dir, "a");
         std::fs::write(dir.join("references/team.md"), "my notes").unwrap();
-        assert_eq!(state(&dir), State::Stale);
+        assert!(matches!(state(&dir), State::Stale));
         assert!(checks("x", Some(&dir), true)[0].1.contains("borg install x --apply"), "the harness's own fix, not all");
         let (n, notes) = run(Action::Uninstall, &dir, "u");
         assert_eq!((n, notes.len()), (FILES.len() - 1, 1), "{notes:?}");
         assert_eq!(std::fs::read_to_string(dir.join("references/team.md")).unwrap(), "my notes", "left alone");
         assert_eq!(run(Action::Install, &dir, "i").0, FILES.len());
         assert_eq!(std::fs::read_to_string(dir.join("references/team.md.borg-backup-i")).unwrap(), "my notes", "backed up");
-        assert_eq!(state(&dir), State::Current);
+        assert!(matches!(state(&dir), State::Current));
     }
 
     #[test]
@@ -262,12 +269,12 @@ mod tests {
             .filter(|o| o.status.success());
         if let Some(o) = shipped {
             std::fs::write(&old, &o.stdout).unwrap();
-            assert_eq!(state(&dir), State::Stale, "a leftover of an older borg asks for a reinstall");
+            assert!(matches!(state(&dir), State::Stale), "a leftover of an older borg asks for a reinstall");
             assert_eq!(run(Action::Install, &dir, "b").0, 1);
             assert!(!old.exists());
         }
         std::fs::write(&old, "my notes").unwrap();
-        assert_eq!(state(&dir), State::Current, "the engineer's own file is not borg's");
+        assert!(matches!(state(&dir), State::Current), "the engineer's own file is not borg's");
         assert_eq!(run(Action::Install, &dir, "c").0, 0);
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "my notes");
     }
@@ -283,14 +290,14 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("SKILL.md")).unwrap();
         run(Action::Install, &dir, "a");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "checkout", "not written through");
-        assert_eq!(state(&dir), State::Current);
+        assert!(matches!(state(&dir), State::Current));
 
         let linked_dir = home.join("linked");
         std::os::unix::fs::symlink(home.join("elsewhere"), &linked_dir).unwrap();
         let (n, notes) = run(Action::Install, &linked_dir, "b");
         assert_eq!((n, notes.len()), (0, 1));
         assert!(!home.join("elsewhere").exists());
-        assert_eq!(state(&linked_dir), State::Linked);
+        assert!(matches!(state(&linked_dir), State::Linked));
     }
 
     #[test]

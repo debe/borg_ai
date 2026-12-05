@@ -12,6 +12,7 @@
 //! (`test_outcome`) leaves `fail <ms>` or `pass <ms>` in `<state>/<session>.tests`; a build that
 //! did not compile is no test run.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -22,45 +23,50 @@ pub const SUBJECT: &str = "subject";
 pub const TESTS: &str = "tests";
 pub const WORDS: &str = "words";
 
-static FIX_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+static FIX_SUBJECT: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(fix(e[sd])?|bug ?fix|hot ?fix)\b|^[a-z]+(\([^)]*\))?!?:\s*(fix|bug|hotfix)\b|\b(fix(es|ed)?|resolv(es|ed)|closes?)\s+(#\d+|[A-Z][A-Z0-9]+-\d+)|\bregression\b",
     )
-    .expect("fix subject")
+    .ok()
 });
 
-static BUG_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+static BUG_WORDS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)\b(bugs?|regress(ion|ed|es)?|broken|crash(es|ed|ing)?|panic(s|ked)?|deadlock|race condition|leak(s|ing)?|(tests?|build|ci|checks?) (is |are |keeps? )?fail(s|ed|ing)?|fail(ed|ing) (tests?|builds?|checks?)|flaky|stack ?trace|traceback|wrong (result|output|value|answer)|doesn'?t work|not working|incorrect)\b",
     )
-    .expect("bug words")
+    .ok()
 });
 
 /// Design words, not failures: "fail open", "fails fast", "fail-safe".
-static DESIGN_WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bfail(s|ing)?[ -](open|closed|fast|safe)\b").expect("design words"));
+static DESIGN_WORDS: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)\bfail(s|ing)?[ -](open|closed|fast|safe)\b").ok());
 
 /// A test runner at the start of the command or of one of its parts (after `&&`, `;`, `|`, `(`),
 /// behind environment assignments and a runner (`npx`, `uv run`, ...): `grep -rn "cargo test"`
 /// or `cat tox.ini` only mention one.
-static TEST_CMD: LazyLock<Regex> = LazyLock::new(|| {
+static TEST_CMD: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
         r"(?i)(^|[;&|(])\s*([A-Za-z_][A-Za-z0-9_]*=\S*\s+)*((time|npx|bunx|uv run|poetry run|pipenv run|bundle exec|python3? -m|\./)\s*)?(cargo (test|nextest)|pytest|py\.test|go test|(npm|pnpm|yarn|bun) (run )?test|jest|vitest|mocha|rspec|mvn\b[^;&|]*\btest|(\./)?gradlew? test|ctest|make (check|test)|dotnet test|mix test|phpunit|tox|scripts/check\.sh)(\s|$|[;&|)])",
     )
-    .expect("test command")
+    .ok()
 });
 
-static TEST_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+static TEST_FAILED: LazyLock<Option<Regex>> = LazyLock::new(|| {
     // Case matters: "0 failed" in a passing summary is no failure, "FAILED" is.
-    Regex::new(r"(?m)test result: FAILED|\b[1-9]\d* (failed|failing)\b|^FAIL\b|\bFAILED\b|Exit code:? [1-9]").expect("test failed")
+    Regex::new(r"(?m)test result: FAILED|\b[1-9]\d* (failed|failing)\b|^FAIL\b|\bFAILED\b|Exit code:? [1-9]").ok()
 });
 
 /// A build that stopped before any test ran.
-static NOT_BUILT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"error\[E\d+\]|error: could not compile|SyntaxError:|ModuleNotFoundError:").expect("not built"));
+static NOT_BUILT: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"error\[E\d+\]|error: could not compile|SyntaxError:|ModuleNotFoundError:").ok());
+
+/// Whether the detector `re` (built once, `None` when it did not build) matches `text`: a detector
+/// that did not build matches nothing.
+fn hit(re: &LazyLock<Option<Regex>>, text: &str) -> bool {
+    re.as_ref().is_some_and(|r| r.is_match(text))
+}
 
 /// A subject that says it fixes something (`fix: x`, `Fix race`, `resolves #12`, `ABC-12`).
 pub fn subject_signal(subject: &str) -> bool {
-    FIX_SUBJECT.is_match(subject.trim())
+    hit(&FIX_SUBJECT, subject.trim())
 }
 
 /// A `git revert` commit message.
@@ -71,7 +77,11 @@ pub fn revert_signal(subject: &str, body: &str) -> bool {
 
 /// The engineer's text speaks of a bug, a crash, a regression or a failure.
 pub fn words_signal(text: &str) -> bool {
-    BUG_WORDS.is_match(&DESIGN_WORDS.replace_all(text, ""))
+    let bugs = match DESIGN_WORDS.as_ref() {
+        Some(design) => design.replace_all(text, ""),
+        None => Cow::Borrowed(text),
+    };
+    hit(&BUG_WORDS, &bugs)
 }
 
 /// A test run that failed and a later one that passed, both inside one of `windows` (epoch ms) and
@@ -95,17 +105,17 @@ pub fn tests_signal(tests: &str, windows: &[(i64, i64)], before_ms: i64) -> bool
 /// Whether `command` runs tests (the hook checks this before it reads the output).
 #[must_use]
 pub fn runs_tests(command: &str) -> bool {
-    TEST_CMD.is_match(command)
+    hit(&TEST_CMD, command)
 }
 
 /// `"fail"` or `"pass"` when `command` runs tests: failed when the tool call failed (`failed`) or
 /// its output says so; `None` for any other command and for a build that did not compile.
 #[must_use]
 pub fn test_outcome(command: &str, output: &str, failed: bool) -> Option<&'static str> {
-    if !runs_tests(command) || NOT_BUILT.is_match(output) {
+    if !runs_tests(command) || hit(&NOT_BUILT, output) {
         return None;
     }
-    Some(if failed || TEST_FAILED.is_match(output) { "fail" } else { "pass" })
+    Some(if failed || hit(&TEST_FAILED, output) { "fail" } else { "pass" })
 }
 
 /// Whether `signals` make a link strong (module doc).
@@ -140,6 +150,13 @@ pub fn parse_age(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_build() {
+        for re in [&FIX_SUBJECT, &BUG_WORDS, &DESIGN_WORDS, &TEST_CMD, &TEST_FAILED, &NOT_BUILT] {
+            assert!(re.is_some());
+        }
+    }
 
     #[test]
     fn fix_subjects() {

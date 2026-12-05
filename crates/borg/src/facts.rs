@@ -79,7 +79,7 @@ type Id = u32;
 type Fp = u128;
 
 fn fp(s: &str) -> Fp {
-    u128::from_le_bytes(blake3::hash(s.as_bytes()).as_bytes()[..16].try_into().expect("16 bytes"))
+    u128::from_le_bytes(blake3::hash(s.as_bytes()).as_bytes().first_chunk::<16>().copied().unwrap_or_default())
 }
 
 /// The fold's rules (module doc "Versions"): the hash of borg's version.
@@ -721,8 +721,9 @@ pub fn rebuild(lessons: &Path) {
 /// once (borg-web's requests) never share one.
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The next number of `WRITES`.
-fn next_write() -> u64 {
+/// The next number of `WRITES`: with the pid, a temporary file name no other thread or process of
+/// this machine uses at the same time.
+pub(crate) fn next_write() -> u64 {
     WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -752,7 +753,7 @@ fn new_generation() -> u128 {
     h.update(&std::process::id().to_le_bytes());
     h.update(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()).to_le_bytes());
     h.update(&next_write().to_le_bytes());
-    u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().expect("16 bytes")).max(1)
+    u128::from_le_bytes(h.finalize().as_bytes().first_chunk::<16>().copied().unwrap_or_default()).max(1)
 }
 
 /// Saves the facts beside `lessons`: changed regrets first, as a new generation, then the snapshot that

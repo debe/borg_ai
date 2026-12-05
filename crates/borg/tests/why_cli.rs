@@ -1,6 +1,9 @@
 //! `borg why` end to end: an off repo (or a broken config) prints nothing and exits 0; a directory
 //! without git is a clear error; a note shows with its linked lesson, as text and as JSON.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

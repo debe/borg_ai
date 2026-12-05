@@ -20,6 +20,9 @@
 //! does (`BORG_CONFIG`). Criterion times them, short by default; `BORG_BENCH_ITERS=N` runs a fixed number
 //! of each instead, for callgrind, `perf stat`, heaptrack and peak RSS (runner/mod.rs).
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::hint::black_box;
 use std::io::Write;
 use std::path::Path;

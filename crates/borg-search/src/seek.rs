@@ -1,7 +1,9 @@
 //! Arms C, D and E: SeekStorm embedded in the process (lexical BM25F, vector with Model2Vec, hybrid RRF).
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use seekstorm::commit::Commit;
 use seekstorm::index::{
@@ -30,16 +32,21 @@ pub enum Mode {
     Hybrid,
 }
 
-impl Mode {
-    pub fn parse(s: &str) -> Mode {
+impl FromStr for Mode {
+    type Err = SeekError;
+
+    /// `lex`, `vec` or `hyb`.
+    fn from_str(s: &str) -> Result<Mode, SeekError> {
         match s {
-            "lex" => Mode::Lexical,
-            "vec" => Mode::Vector,
-            "hyb" => Mode::Hybrid,
-            _ => panic!("mode: lex | vec | hyb"),
+            "lex" => Ok(Mode::Lexical),
+            "vec" => Ok(Mode::Vector),
+            "hyb" => Ok(Mode::Hybrid),
+            _ => Err(SeekError::Mode { given: s.to_string() }),
         }
     }
+}
 
+impl Mode {
     fn search_mode(self) -> SearchMode {
         match self {
             Mode::Lexical => SearchMode::Lexical,
@@ -50,19 +57,30 @@ impl Mode {
 }
 
 /// The model directory under `HS_MODELS` (default ~/.local/share/borg/eval/hybrid-search/models).
-pub fn model_dir(name: &str) -> PathBuf {
-    let base = std::env::var_os("HS_MODELS").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".local/share/borg").join(["ev", "al"].concat()).join("hybrid-search/models")
-    });
-    base.join(name)
+///
+/// # Errors
+///
+/// Neither `HS_MODELS` nor `HOME` is set.
+pub fn model_dir(name: &str) -> Result<PathBuf, SeekError> {
+    let base = match std::env::var_os("HS_MODELS") {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            PathBuf::from(std::env::var_os("HOME").ok_or(SeekError::NoHome)?).join(".local/share/borg").join(["ev", "al"].concat()).join("hybrid-search/models")
+        }
+    };
+    Ok(base.join(name))
 }
 
 /// Build a persisted index of the lessons at `dir` (replacing it). `model` = a Model2Vec directory for
 /// vector fields, None for a lexical-only index. One shard: the corpora are small, and every shard is a
 /// thread and files to open at query time. Lesson ids go to a sidecar in index order.
-pub async fn build(lessons: &[Lesson], dir: &Path, model: Option<&Path>) -> Result<(), String> {
+///
+/// # Errors
+///
+/// `dir` or the id sidecar cannot be written, or SeekStorm cannot create the index.
+pub async fn build(lessons: &[Lesson], dir: &Path, model: Option<&Path>) -> Result<(), SeekError> {
     let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(at(dir))?;
     let vector = model.is_some();
     let mut schema = vec![SchemaField::new("id".into(), true, false, false, FieldType::Text, false, false, 1.0, false, false)];
     for f in FIELDS {
@@ -87,7 +105,7 @@ pub async fn build(lessons: &[Lesson], dir: &Path, model: Option<&Path>) -> Resu
             None => Inference::None,
         },
     };
-    let index = create_index(dir, meta, &schema, &Vec::new(), SEGMENT_BITS, true, Some(1)).await?;
+    let index = create_index(dir, meta, &schema, &Vec::new(), SEGMENT_BITS, true, Some(1)).await.map_err(index_at(dir))?;
     let docs: Vec<Document> = lessons
         .iter()
         .map(|l| {
@@ -104,12 +122,21 @@ pub async fn build(lessons: &[Lesson], dir: &Path, model: Option<&Path>) -> Resu
     index.commit().await;
     index.close().await;
     let ids: Vec<&str> = lessons.iter().map(|l| l.id.as_str()).collect();
-    std::fs::write(dir.join(IDS), serde_json::to_string(&ids).unwrap()).map_err(|e| e.to_string())
+    let sidecar = dir.join(IDS);
+    let json = serde_json::to_string(&ids).map_err(ids_at(&sidecar))?;
+    std::fs::write(&sidecar, json).map_err(at(&sidecar))
 }
 
-pub async fn open(dir: &Path) -> Result<(IndexArc, Vec<String>), String> {
-    let ids: Vec<String> = serde_json::from_str(&std::fs::read_to_string(dir.join(IDS)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok((open_index(dir).await?, ids))
+/// Open the index at `dir` with its lesson ids in index order.
+///
+/// # Errors
+///
+/// The id sidecar cannot be read or parsed, or SeekStorm cannot open the index.
+pub async fn open(dir: &Path) -> Result<(IndexArc, Vec<String>), SeekError> {
+    let sidecar = dir.join(IDS);
+    let text = std::fs::read_to_string(&sidecar).map_err(at(&sidecar))?;
+    let ids: Vec<String> = serde_json::from_str(&text).map_err(ids_at(&sidecar))?;
+    Ok((open_index(dir).await.map_err(index_at(dir))?, ids))
 }
 
 /// The lexical query text: words only (SeekStorm reads `+ - "` as operators), order and repeats kept, so
@@ -153,11 +180,91 @@ pub async fn stored_id(index: &IndexArc, doc_id: usize) -> Option<String> {
 pub struct Embedder(model2vec_rs::model::StaticModel);
 
 impl Embedder {
-    pub fn load(dir: &Path) -> Embedder {
-        Embedder(model2vec_rs::model::StaticModel::from_pretrained(dir, None, None, None).expect("model"))
+    /// Load the Model2Vec model in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// The model files are missing or unreadable.
+    pub fn load(dir: &Path) -> Result<Embedder, SeekError> {
+        model2vec_rs::model::StaticModel::from_pretrained(dir, None, None, None)
+            .map(Embedder)
+            .map_err(|e| SeekError::Model { dir: dir.to_path_buf(), source: e.into() })
     }
 
+    /// The query's vector; empty (it scores nothing) should the model return no row for it.
     pub fn embed(&self, text: &str) -> Vec<f32> {
-        self.0.encode_with_args(&[query_text(text)], None, 1024).remove(0)
+        self.0.encode_with_args(&[query_text(text)], None, 1024).into_iter().next().unwrap_or_default()
+    }
+}
+
+/// Why an index or a model could not be built, opened or loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum SeekError {
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// The id sidecar does not hold (or cannot take) a JSON list of ids.
+    #[error("{}: {source}", path.display())]
+    Ids {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// SeekStorm's own report: it returns its errors as text.
+    #[error("{}: {message}", dir.display())]
+    Index { dir: PathBuf, message: String },
+    #[error("model {}: {source}", dir.display())]
+    Model {
+        dir: PathBuf,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("mode: lex | vec | hyb, not {given:?}")]
+    Mode { given: String },
+    #[error("HOME is not set (nor HS_MODELS)")]
+    NoHome,
+}
+
+fn at(path: &Path) -> impl FnOnce(io::Error) -> SeekError + '_ {
+    move |source| SeekError::Io { path: path.to_path_buf(), source }
+}
+
+fn ids_at(path: &Path) -> impl FnOnce(serde_json::Error) -> SeekError + '_ {
+    move |source| SeekError::Ids { path: path.to_path_buf(), source }
+}
+
+fn index_at(dir: &Path) -> impl FnOnce(String) -> SeekError + '_ {
+    move |message| SeekError::Index { dir: dir.to_path_buf(), message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_mode_is_an_error_not_a_panic() {
+        assert_eq!("hyb".parse::<Mode>().ok(), Some(Mode::Hybrid));
+        let e = "fast".parse::<Mode>().err().map(|e| e.to_string());
+        assert_eq!(e.as_deref(), Some("mode: lex | vec | hyb, not \"fast\""));
+    }
+
+    #[test]
+    fn missing_sidecar_names_its_path() {
+        let dir = std::env::temp_dir().join(format!("hs-seek-open-{}", std::process::id()));
+        let e = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(open(&dir)).err().unwrap();
+        assert!(matches!(&e, SeekError::Io { path, .. } if path.ends_with(IDS)), "{e}");
+    }
+
+    #[test]
+    fn missing_model_is_an_error_not_a_panic() {
+        // An existing empty folder: model2vec reads it locally instead of asking the hub.
+        let dir = std::env::temp_dir().join(format!("hs-seek-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let loaded = Embedder::load(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(loaded, Err(SeekError::Model { .. })));
     }
 }

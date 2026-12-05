@@ -335,7 +335,7 @@ fn read_rollout(f: &Path, parent: Option<&Path>, a: &mut SubAgent) {
 /// Codex's own list of its hooks for `cwd` (`codex app-server`, JSON-RPC over stdio: `initialize`,
 /// `initialized`, `hooks/list`), with `CODEX_HOME` at `home`; the whole process group is killed after
 /// the answer or `timeout`.
-fn hooks_list(home: &Path, cwd: &Path, timeout: Duration) -> Result<Value, String> {
+fn hooks_list(home: &Path, cwd: &Path, timeout: Duration) -> Result<Value, CodexError> {
     use std::os::unix::process::CommandExt as _;
     let mut child = Command::new("codex")
         .arg("app-server")
@@ -346,9 +346,9 @@ fn hooks_list(home: &Path, cwd: &Path, timeout: Duration) -> Result<Value, Strin
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("codex app-server: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let stdout = child.stdout.take().ok_or("no stdout")?;
+        .map_err(CodexError::Spawn)?;
+    let mut stdin = child.stdin.take().ok_or(CodexError::NoPipe("stdin"))?;
+    let stdout = child.stdout.take().ok_or(CodexError::NoPipe("stdout"))?;
     let msgs = [
         json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "borg-doctor", "title": null, "version": env!("CARGO_PKG_VERSION")}}}),
         json!({"method": "initialized"}),
@@ -356,7 +356,7 @@ fn hooks_list(home: &Path, cwd: &Path, timeout: Duration) -> Result<Value, Strin
     ];
     let sent = msgs.iter().try_for_each(|m| writeln!(stdin, "{m}")).and_then(|_| stdin.flush());
     let answers = answer_to(2, stdout);
-    let answer = sent.map_err(|e| e.to_string()).and_then(|_| answers.recv_timeout(timeout).map_err(|_| format!("no answer within {} s", timeout.as_secs())));
+    let answer = sent.map_err(CodexError::Send).and_then(|()| answers.recv_timeout(timeout).map_err(|_| CodexError::NoAnswer { secs: timeout.as_secs() }));
     // SAFETY: a plain kill(2) of the child's own process group (the npm launcher and the native binary).
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -365,7 +365,7 @@ fn hooks_list(home: &Path, cwd: &Path, timeout: Duration) -> Result<Value, Strin
     drop(stdin);
     let answer = answer?;
     match answer.get("error") {
-        Some(e) => Err(format!("hooks/list: {e}")),
+        Some(e) => Err(CodexError::Rpc(Box::new(e.clone()))),
         None => Ok(answer),
     }
 }
@@ -409,6 +409,22 @@ pub fn trust_findings(list: &Value, hooks: &Hooks) -> Vec<(Level, String)> {
         out.push((Level::Ok, format!("codex: trusts borg's {trusted} hooks")));
     }
     out
+}
+
+/// Why Codex could not be asked for its hooks (`hooks_list`): doctor notes it, never fails on it.
+#[derive(Debug, thiserror::Error)]
+enum CodexError {
+    #[error("codex app-server: {0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("no {0}")]
+    NoPipe(&'static str),
+    #[error(transparent)]
+    Send(std::io::Error),
+    #[error("no answer within {secs} s")]
+    NoAnswer { secs: u64 },
+    /// The JSON-RPC error `hooks/list` answered.
+    #[error("hooks/list: {0}")]
+    Rpc(Box<Value>),
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
 //! `borg debug ope`: off-policy estimates of the belief's weights from a log, through the CLI: a file alone,
 //! the routed collective's store, an off repo, and bad usage.
 
+// Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
