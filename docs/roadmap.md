@@ -216,10 +216,10 @@ ask).
 - **A remote pair's first messages.** Until a remote node acknowledges one of a pair's messages, the pair
   is paced at 0.5.0's rate (one per 10 minutes); afterwards the window. Pair-local and from synced data
   by design; worth revisiting once 0.5 nodes are gone.
-- **Redact by text.** `borg memory forget --text` erases every lesson and episode whose line holds a
-  phrase, whole ([By text](learning.md#by-text)). Next: redacting only the phrase and keeping a
-  corrected lesson, and a search of the hand-off log (the members' copies of an offer too) and a codex
-  waiter's wake log.
+- **Redact by text.** `borg memory forget --text` erases every lesson and episode whose text fields
+  hold a phrase, whole, from a fixed list of fields per file, the hand-off files and a codex waiter's
+  wake log among them ([By text](learning.md#by-text)). Next: redacting only the phrase and keeping a
+  corrected lesson, and finding a phrase a cut text holds only part of.
 - **A forged line stamp.** `now - ms` in the message log's expiry overflows in a debug build for a
   forged stamp near `i64::MIN` (release wraps and keeps the line). Changing it changes which lines every
   node keeps, so it needs a protocol decision.

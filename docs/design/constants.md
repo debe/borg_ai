@@ -1,7 +1,7 @@
 # Numeric constants by kind
 
 Every numeric constant's doc comment says its kind and why it has its value. This file lists them by
-kind, as the code labels them in 0.13.0. Paths are relative to `crates/`; the adapters are under
+kind, as the code labels them in 0.14.0. Paths are relative to `crates/`; the adapters are under
 `crates/borg/assets/adapters/`. Rows name a constant or a function, never a line, because lines move.
 When a doc comment and this file disagree, the doc comment is right and this file is stale.
 
@@ -274,7 +274,6 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/fence.rs` | `ERASE_WAIT` | 10 s | `borg memory forget --apply` waiting forever for writers that hold the fences shared (each holds it around one write or one read-modify-write cycle), for all its fence directories together; past it the erase says busy, try again, and changes nothing. The mesh's quarantine (borg-mesh origin.rs `apply`) polls within one such wait for all the logs of a round, then leaves the log it is busy at and the ones after it for its next round (`borg mesh revoke`/`join` say so); the lessons' log first waits, outside that bound, for their lock while a `borg learn` run holds it |
 | `borg/src/forget.rs` | `NEEDLE_BYTES` | 12 bytes | A short line of an erased episode's task, agent text or regret ("ok", "yes") marking every line of its session's state files that holds it, and removing them |
 | `borg/src/forget.rs` | `SAID_BYTES` | 4 bytes | The same for the engineer's own words, searched only in the erased episode's own session's files: learn.rs `rejection` captures more than 3 bytes |
-| `borg/src/forget.rs` | `START_CHARS` | 4 characters (all of a shorter phrase) | `--text` counting a presence prompt or a statistics event's text whose `…` cut, or a prompt's first line, ends in one or two letters of the phrase as holding it: many texts about something else end so, a phrase found nowhere would be reported found and those texts cleared. A start counts only at a word's start too; a shorter one keeps its text, and shows no more of the phrase than a guess |
 | `borg/src/assimilate.rs` | `OPEN_CALLS` | 64 calls | Tool calls left without a result by interrupted turns growing the `.swept` state written at every turn end; a result whose call fell out keeps its id |
 
 ## Derived

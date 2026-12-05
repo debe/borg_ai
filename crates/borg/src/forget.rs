@@ -63,50 +63,54 @@
 //!   (`lessons.jsonl`, the constraints, the reasoning, the mesh's quarantine), and their copies beside
 //!   them: a line whose hash an erase named goes, whatever its rule (a peer's erase, `apply_received`, or
 //!   one stopped midway; only a synced log's own hashes go into the record); and by text
-//!   ("By text"), a line holding the phrase.
+//!   ("By text"), a line holding the phrase (the team outcomes hold no text: never searched).
 //!
-//! **By text.** `borg memory forget --text <phrase>` ([`Phrase`]: case-insensitive by Unicode simple
-//! case folding, ASCII included, matched as the phrase stands and as a JSON string holds it, the
-//! escapes `serde_json` writes; a `\u` escape of a non-ASCII character, which it never writes, is not
-//! matched; the whitespace between two words, a line end, a tab or a run of spaces, matches any run of
-//! whitespace or control characters, as text or escaped, so a message or statistics event that flattened
-//! it still matches; a state file is also searched across its lines, `Phrase::spanning`) first searches
-//! every file above but a rewrite's leftover, one pass each (`search`). A line holds the phrase in its
-//! text (`Phrase::held`): a JSON line in its string values, but those of borg's bookkeeping
-//! (`BOOKKEEPING`, and per file `Rule::bookkeeping`: ids and the ids a line lists, an outcome's among
-//! them, an engineer's address, a drone's label, a node, a collective, a repo, a session, a directory or
-//! path, hashes, check ids, commits, keys, dates, and the kinds and other words borg picks from a fixed
-//! set), never in a key, a number or a boolean, so a customer's name that is part of a repo's name, or a
-//! number inside a timestamp, an id or a hash, takes no line of them; any other line (a state file's
-//! text, the paths, commands and repo names a session touched included, or a line that does not parse)
-//! anywhere; a session's state file of bookkeeping alone (`LEDGER_FILES`) not at all. Text a model, a
-//! reviewer or a tool call wrote into a field is searched: an episode's refused tool call
-//! (`rejected_tool`, with its input) and a statistics event's `why` (a review finding's category). A
-//! line of the lessons (and `personal.jsonl`), the episode files and the constraints, and their copies,
-//! is a lesson's, episode's or constraint's own: its id is erased whole, by the rules above, as if asked
-//! for (a line whose id cannot be read goes by the phrase alone). Every other line holding the phrase
-//! goes, as the rules above remove lines, but where a rule keeps a line for its ids and counts it loses
-//! only the text that holds it: an outcome's `reasons` and `whys` entries, a statistics event's `text`,
-//! a presence record's `prompt`, an absorb's `note` (`null`, so the lesson stays absorbed: a new line,
-//! whose old one is a synced line removed); such a line whose text still holds the phrase elsewhere goes whole,
-//! and so does a hook's marker of ids that holds it. A presence prompt or a statistics event's text that
-//! borg cut with a `…` (presence.rs `first_line`, stats.rs `excerpt`) ending in a start of the phrase,
-//! its first `START_CHARS` characters or more (all of a shorter phrase) at a word's start (after the
-//! text's start or a character that is no letter or digit, `word_start`), loses its text too
-//! (`Phrase::cut_through`), also when that start began other words; and so does a presence prompt ending
-//! in the phrase's first words, as many as hold `START_CHARS` characters or more, at a word's start
-//! (`first_line` keeps a prompt's first line, which a line end typed inside the phrase ends at a gap
-//! between two of its words, a phrase spanning lines or not: `Phrase::first_line_of`), also when those
-//! words ended a prompt about something else. A shorter start, or one glued to the end of another word,
-//! counts nowhere: its text keeps it. The search counts these cut texts apart (`Phrase::cut_in`, the checks `judge` makes), so an erase that
-//! finds the phrase nowhere else clears them. Any other text borg cut through the phrase keeps its part
-//! of it and is listed out of reach: those cut without a mark (a session's task, `learn::TASK_CHARS`, in
-//! its state, episodes and reasoning excerpts; an episode's correction and a veto's reason,
-//! `learn::EXCERPT_CHARS`; a review finding's details, `review_fix::DETAIL_CHARS`; the agent's proposal,
-//! its last `learn::PROPOSAL_CHARS`; a review finding's episode's task and proposal, the builder's prompt,
-//! its first `review_fix::DETAIL_CHARS` × 2, and its account, its last as many), and a message cut with
-//! a `…` at msg.rs `WIRE_TEXT`.
-//! `reach-plan.json` goes when it holds the phrase.
+//! **By text.** `borg memory forget --text <phrase>` first searches every file above but a rewrite's
+//! leftover, and the hand-off files (the log, the members' events, the fences' refusals and each
+//! hand-off's operation logs) and a codex waiter's wake log (`listen/<session>.log`), one pass each
+//! (`search`), for the phrase in an allowlist of text fields (text.rs): per file, the fields its writers
+//! put text in, by path (a lesson's question, situations, consequence, history, overrides, facets, scope
+//! and decision question; an episode's task, agent, correction, refused tool call and regret; a
+//! constraint's, message's or directive's text and a hand-off event's note, brief head and why; a
+//! reasoning excerpt's task and proposal and its links' tasks and subjects; a cue's text; an outcome's
+//! reasons, whys and moves; an absorb's note; a queen question's question, options, default, evidence,
+//! answer, dismissal and payload; a statistics event's text, and its `why` for a queen dismissal or a
+//! review finding; a presence record's prompt; a hand-off log's note, brief head and why; a fence's
+//! refusal; a session's swept transcript carry-over; a detached check's message, proposal and scope; the
+//! reach plan's questions and whys; a quarantined line's fields of all of these). A line is matched by
+//! decoding only those fields, borrowed (`Phrase::held_keys`): its ids, names, repos, sessions, paths,
+//! hashes, keys, numbers and every field not listed are never searched, so a customer's name that is part
+//! of a repo's name, or a number inside an id, takes no JSON line, and a field a writer adds later is not
+//! searched until the table lists it. The plain-text state files (text.rs `STATE_LINES`: a session's
+//! context, prompts, task, proposal, refused call, where it worked, its turn's calls and edits) and the
+//! wake log are searched whole, the paths, commands and repo names in them included, also across their
+//! lines (`Phrase::lines_in`): a line goes when the
+//! phrase's own bytes touch it, never the line above it, and a hook's marker of ids (`id_marker`) is
+//! no text, neither searched nor taken by a match running into it. The other state files, the team outcomes, the judged candidates and the origin
+//! records are bookkeeping alone, never searched. A JSON line that does not parse, which no reader reads,
+//! is matched whole as plain text.
+//!
+//! The phrase ([`Phrase`]) matches whole, case-insensitive (Unicode simple case folding, ASCII
+//! included), at a word boundary at both ends (no letter, digit or `_` glued to its first or last
+//! character, where that is one), the whitespace between two of its words matching any run of whitespace
+//! or control characters (a message or statistics event flattened it). A plain-text line is also matched
+//! as a JSON string inside it holds the phrase (a refused call's input), escapes included.
+//!
+//! A hit on a line of the lessons (and `personal.jsonl`), the episode files and the constraints, and their
+//! copies, is a hit on its owner: that id is erased whole, by the rules above, as if asked for, in the
+//! same record (a line whose id cannot be read goes by the phrase alone). Every other line holding the
+//! phrase goes, as the rules above remove lines (a message, a queen question, a cue, a reasoning excerpt,
+//! a directive, a quarantined line, a plain-text state line), but where a rule keeps a line for its ids
+//! and counts it loses only the members that hold it (text.rs `Act::Clear`): an outcome's `reasons` and
+//! `whys` entries (made `""`, aligned with its lessons) and `moves` entries (left out); a statistics
+//! event's `text` or `why`; a presence record's `prompt`; an absorb's `note` (`null`, so the lesson stays
+//! absorbed: a new line, whose old one is a synced line removed); a hand-off line's or operation log's
+//! `note`, `brief_head` or `why`; a fence's `say`; a swept transcript's `carry` (`{}`); a check's message,
+//! proposal or scope. Text borg cut short (a task, a correction, a proposal, a presence prompt, a
+//! statistics event's text, a long message) holds the phrase only when the cut left it whole: no guess
+//! is made about a cut text, and those are listed out of reach (`out_of_reach_by_text`), with the
+//! advice to search for the part the cut kept.
+//! `reach-plan.json` goes when its questions or whys hold the phrase.
 //! The phrase is written nowhere: not in the record, nor `erasing.json`, nor an error or log; an engineer
 //! (`by`) it is part of is left out of the records (empty), this erase's and those of an erase that
 //! finishes it without the phrase (`apply_within`), not of any other erase; the dry run shows it back
@@ -114,15 +118,17 @@
 //! anyway (an id, a name, a path). What can bring it back is listed out of reach: a session still
 //! running whose transcript holds it, a model call running meanwhile (`out_of_reach`), and on a
 //! collective that syncs, a member's synced lines holding it that have not reached this machine yet (its
-//! new team lessons, a new version of a lesson the erase did not take, a constraint, message, team
-//! outcome or absorb; a member on an older protocol's too) and a member's reasoning excerpt (stored here
+//! new team lessons, a new version of a lesson the erase did not take, a constraint, message or absorb;
+//! a member on an older protocol's too) and a member's reasoning excerpt (stored here
 //! as one of its two replicas, or by `borg notes fetch`), which no erased hash or id refuses, so the next
 //! sync (or fetch) stores them here: run the same
 //! command on each member first, then here again. One record, as an erase by id writes, marked `text` while pending: an
-//! erase by text stopped midway is finished only by the same command run again (with the same phrase,
-//! which borg cannot check); another erase, an engineer's by id or the mesh's apply of a peer's, erases
-//! what it had found (its ids and hashes) and puts its `erasing.json` back, so it stays open
-//! (`Erased::open_text`, `stopped_line` for `borg status` and `borg doctor`).
+//! erase by text stopped midway resumes from the ids and hashes `erasing.json` holds, which any later
+//! erase finishes (an engineer's by id or the mesh's apply of a peer's erases them and puts its
+//! `erasing.json` back, so it stays open: `Erased::open_text`, `stopped_line` for `borg status` and
+//! `borg doctor`); the lines it changes without an owner id (a message, a statistics text, a presence
+//! prompt, a state line) are found only by the phrase, which is written nowhere, so only the same
+//! command run again (with the same phrase, which borg cannot check) reaches those it had not passed yet.
 //! A synced line it removes, a message say, is erased on the members by its hash (the team's record);
 //! a veto message among them, still held (msg.rs `TTL_MS`), takes the episode the vetoed node made of it
 //! there too (`vetoes`), alone: the lessons learned from that episode are the team's, which the sender
@@ -231,17 +237,20 @@
 //! erased episode's session (`messages.jsonl`, until msg.rs `TTL_MS`; by text, those not holding the
 //! phrase), the
 //! harness's transcripts (of the episode's session and of the sessions an erased lesson was delivered
-//! to), lessons an outside store absorbed, hand-off briefs on the repos' remotes and git notes, and the
+//! to), lessons an outside store absorbed, hand-off briefs on the repos' remotes and the copy a take
+//! keeps in the taking clone's git directory (`<git dir>/borg-handoff/<id>/`), git notes, and the
 //! other collective a lesson `borg move` took here or away holds its text in (moves.rs: it keeps its id
 //! there; this store names where it came from in `PLACED_FILE`, and only that it went for one moved away).
-//! By text, also what was not searched (`SEARCHED`: the members' drones' presence, `mesh/presence.jsonl`,
-//! among it: a member sends its signed records again at every sync, so a removal would not hold), and, on
-//! a collective that syncs, the members' copies of this machine's presence (a day), the episode a
-//! member made of a veto sent from here whose message was dropped already (msg.rs `TTL_MS`: its hash is
-//! no longer here to carry), and the offer of a hand-off (its note and brief's head) a member that took
-//! or declined it keeps in its hand-off log. Not in the dry run: a codex waiter's wake log (listen.rs, `listen/<session>.log`) that a borg before
-//! this one wrote holds the questions of the lessons its wakes asked; this one logs no lesson text. The
-//! log goes when the session stops listening, and is cut once past 64 KiB.
+//! By text, also what was searched and what not (`SEARCHED`, `NOT_SEARCHED`: the table's fields, the
+//! fields and files not listed, the members' drones' presence, `mesh/presence.jsonl`, among them: a
+//! member sends its signed records again at every sync, so a removal would not hold), the texts borg cut
+//! short, and, on a collective that syncs, the members' copies of this machine's presence (a day), the
+//! episode a member made of a veto sent from here whose message was dropped already (msg.rs `TTL_MS`:
+//! its hash is no longer here to carry), and the offer of a hand-off (its note and brief's head) a
+//! member that took or declined it keeps in its hand-off log. Not in the dry run: a codex waiter still
+//! listening writes its wake log (listen.rs, `listen/<session>.log`) through the file it opened, which
+//! the rewrite replaced: what it writes after the erase goes to that unlinked file, which goes when the
+//! waiter stops.
 //!
 //! **Safety.** `--apply` holds the store's write fence (fence.rs) exclusive for its whole rewrite: the
 //! fence of every directory it rewrites in (`fence_dirs`: the store, and `BORG_STATE` when that lies
@@ -260,7 +269,11 @@
 //! takes it, and records the change for the log's readers (msg.rs `wrote`); the lock's holders never
 //! wait for a fence under it (fence.rs "Lock order"). So no writer runs while it rewrites: no line
 //! appended meanwhile is lost, and no cycle that read a file before the erase writes it back after.
-//! Files no erase rewrites (the hand-off log, the mesh's sessions, the queen's skips and deliveries, ...)
+//! The hand-off files take no fence either: an erase by text rewrites the hand-off log, the members'
+//! hand-off events and the fences' refusals under each file's own lock, as their writers take it, and a
+//! hand-off's operation logs under that hand-off's operation lock (`lock_ops`; one an operation holds
+//! stops the erase before its first rewrite, changing nothing). Files no erase rewrites (the mesh's
+//! sessions, the queen's skips and deliveries, ...)
 //! and removals of files take no fence (fence.rs "Removals"), except the statistics' rollups, which the
 //! quarantine rewrites: their writers take the fence, as do those of the team outcomes and the absorbs,
 //! so they wait for an erase too. It also makes one erase rewrite at a time; the erase's last
@@ -314,10 +327,11 @@
 //! removed, and the team outcomes, the messages and the absorbs unless an erase names a hash or a phrase
 //! is searched for; a line of the outcome log is parsed only when it names an erased lesson. A line of a
 //! synced log is hashed only while an erase names a hash (one received, or one stopped midway): one blake3
-//! per line, O(its bytes). By text, `search` passes every file once more first, the phrase matched once
-//! per line (O(its bytes), one precompiled matcher), and no file is skipped as one a rule cannot change;
-//! a line is parsed, borrowed, for its text members (`Phrase::held`) and its id only when its bytes hold
-//! the phrase. `--apply` plans
+//! per line, O(its bytes). By text, `search` passes every searched file once more first, the phrase
+//! matched once per line (O(its bytes), precompiled matchers), and no searched file is skipped as one a
+//! rule cannot change; a JSON line is parsed, borrowed, for its listed fields (`Phrase::held_keys`) and
+//! its id only when its bytes hold the phrase somewhere; a plain-text file is read once more for the
+//! phrase across its lines. `--apply` plans
 //! once, under the fence (by text, the search too). Before writing it passes without writing only the
 //! synced logs (`lessons.jsonl`, the constraints, the reasoning, the quarantine, and those three when
 //! they are passed), for the hashes `erasing.json` holds, unless
@@ -358,6 +372,11 @@ use crate::facts::FxSet;
 use crate::jsonl::Text;
 use crate::learn;
 
+mod text;
+
+use text::{Empty, Held, Owner, Searched, Shape};
+pub use text::{Phrase, PhraseError};
+
 /// The erase records of a store: one line per erase, no text (module doc).
 pub const FILE: &str = "erased.jsonl";
 /// An erase in progress: its record before the rewrites, removed once `FILE` holds it.
@@ -373,6 +392,8 @@ const REASONING: &str = "reasoning.jsonl";
 const TMP: &str = ".forget-tmp";
 /// How the out-of-reach line of `--text` that says what was searched begins (`out_of_reach`).
 const SEARCHED: &str = "the phrase was searched for in";
+/// The start of the out-of-reach line saying what was not searched (`out_of_reach_by_text`).
+const NOT_SEARCHED: &str = "the phrase was not searched for in";
 
 // ---------------------------------------------------------------- the record
 
@@ -972,6 +993,7 @@ fn prompt_key(session: &str, prompt: &str) -> u64 {
 // ---------------------------------------------------------------- one pass over a file
 
 /// What a pass does with one line.
+#[cfg_attr(test, derive(Debug))]
 enum Edit {
     Keep,
     Drop,
@@ -1163,9 +1185,6 @@ enum Rule {
     /// A state file of an erased episode's session (`Sets::of_session`): `State`, and also each line
     /// that holds that episode's words (`Sets::words`), which its prompt lines carry without an id.
     Said,
-    /// A session's state file of borg's bookkeeping alone (`LEDGER_FILES`): `State`, but never searched
-    /// for the phrase (`Phrase::held`).
-    Ledger,
     /// A session's presence record (presence.rs): its `prompt` is cleared when it is an erased episode's
     /// (`Sets::prompts`, or its words in that session).
     Presence,
@@ -1187,23 +1206,16 @@ enum Rule {
     /// The absorbs (absorb.rs `FILE`): `Plain`, but a line whose phrase is in its note loses its note
     /// alone (`null`), so the lesson stays absorbed.
     Absorbs,
+    /// The hand-off log, the members' hand-off events and the fenced sessions' refusals: lines no id
+    /// rule changes, whose text a phrase clears, rewritten under the file's own lock, which their writers
+    /// take instead of the fence (`Erase::run`).
+    Handoffs,
+    /// A hand-off's operation log, open or closed (handoff/wal.rs): `Handoffs`, rewritten under that
+    /// hand-off's operation lock, taken before the first rewrite when the search found the phrase in it
+    /// (`lock_ops`).
+    Wal,
     /// This module's leftover temporary file: deleted whole.
     Leftover,
-}
-
-impl Rule {
-    /// The members that are borg's bookkeeping in this rule's files beside `BOOKKEEPING`, a word another
-    /// file uses for text (sorted): an outcome's `reason` and `route` (outcome.rs: a fixed word, why a
-    /// delivery took its route; a veto's `reason` and a hand-off's are the engineer's), `at` (`AT_END`),
-    /// `line` (the lesson line format) and `run` (`async`), and a presence record's `event` (the hook event
-    /// last seen; a hand-off message's `event` holds its note).
-    fn bookkeeping(self) -> &'static [&'static str] {
-        match self {
-            Rule::Outcomes => &["at", "line", "reason", "route", "run"],
-            Rule::Presence => &["event"],
-            _ => &[],
-        }
-    }
 }
 
 /// One file the erase looks at.
@@ -1216,6 +1228,8 @@ struct Target {
     /// A synced log or a copy of one beside it (`steer::rewrite`'s leftover, a copy made by hand): a line
     /// whose hash an erase named goes (`judge`), whether or not the record takes its hash (`synced`).
     by_hash: bool,
+    /// What `--text` searches of its lines (text.rs, module doc "By text").
+    text: Searched,
 }
 
 /// Whether `name` is a lock file (`<file>.lock`, live.rs `locked`).
@@ -1228,64 +1242,82 @@ fn is_tmp(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n.as_encoded_bytes().ends_with(TMP.as_bytes()))
 }
 
-/// The store's files the erase rewrites, each file's copies beside it after it, the state files and the
-/// statistics last but one, and the origin records last. A rewrite's leftover temporary file beside any
-/// of them is deleted (`Rule::Leftover`).
+/// The store's files the erase rewrites, each file's copies beside it after it, the state files, the
+/// hand-off files and the statistics last but one, and the origin records last. A rewrite's leftover
+/// temporary file beside any of them is deleted (`Rule::Leftover`). Each with what `--text` searches of
+/// it (text.rs).
 fn targets(home: &Path) -> Vec<Target> {
-    let top: [(&str, Rule, bool); 12] = [
-        (LESSONS, Rule::Lessons, true),
-        (crate::reach::PERSONAL_FILE, Rule::Lessons, false),
-        ("episodes.jsonl", Rule::Episodes, false),
-        (learn::candidates::FILE, Rule::Episodes, false),
-        (learn::candidates::JUDGED_FILE, Rule::Episodes, false),
-        (crate::veto::FILE, Rule::Constraints, true),
-        (REASONING, Rule::Reasoning, true),
-        ("cues.jsonl", Rule::Cues, false),
-        ("outcomes.jsonl", Rule::Outcomes, false),
-        (crate::outcome::TEAM_FILE, Rule::Plain, true),
-        (crate::msg::FILE, Rule::Messages, true),
-        (crate::absorb::FILE, Rule::Absorbs, true),
+    use text::{ABSORBS, CONSTRAINT, CUES, DIRECTIVES, EPISODE, EXCERPTS, FENCES, HANDOFFS, LESSON, MESSAGES, OUTCOMES, PRESENCE, QUARANTINE, QUEUE, STATS};
+    let top: [(&str, Rule, bool, Searched); 12] = [
+        (LESSONS, Rule::Lessons, true, Searched::Json(&LESSON)),
+        (crate::reach::PERSONAL_FILE, Rule::Lessons, false, Searched::Json(&LESSON)),
+        ("episodes.jsonl", Rule::Episodes, false, Searched::Json(&EPISODE)),
+        (learn::candidates::FILE, Rule::Episodes, false, Searched::Json(&EPISODE)),
+        (learn::candidates::JUDGED_FILE, Rule::Episodes, false, Searched::None),
+        (crate::veto::FILE, Rule::Constraints, true, Searched::Json(&CONSTRAINT)),
+        (REASONING, Rule::Reasoning, true, Searched::Json(&EXCERPTS)),
+        ("cues.jsonl", Rule::Cues, false, Searched::Json(&CUES)),
+        ("outcomes.jsonl", Rule::Outcomes, false, Searched::Json(&OUTCOMES)),
+        (crate::outcome::TEAM_FILE, Rule::Plain, true, Searched::None),
+        (crate::msg::FILE, Rule::Messages, true, Searched::Json(&MESSAGES)),
+        (crate::absorb::FILE, Rule::Absorbs, true, Searched::Json(&ABSORBS)),
     ];
     let names: Vec<String> = std::fs::read_dir(home)
         .map(|d| d.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| e.file_name().into_string().ok()).collect())
         .unwrap_or_default();
     let mut out = Vec::new();
-    for (name, rule, synced) in top {
-        out.push(Target { path: home.join(name), rule, synced, by_hash: synced });
+    for (name, rule, synced, text) in top {
+        out.push(Target { path: home.join(name), rule, synced, by_hash: synced, text });
         let prefix = format!("{name}.");
         let mut copies: Vec<&String> = names.iter().filter(|n| n.starts_with(&prefix) && !is_lock(Path::new(n))).collect();
         copies.sort();
         for c in copies {
             let path = home.join(c);
             let rule = if is_tmp(&path) { Rule::Leftover } else { rule };
-            out.push(Target { path, rule, synced: false, by_hash: synced });
+            out.push(Target { path, rule, synced: false, by_hash: synced, text });
         }
     }
     let mesh = crate::mesh::dir(home);
     let stats = home.join("stats");
-    for (path, rule, synced) in [
-        (home.join("queen").join("queue.jsonl"), Rule::Queen, false),
-        (home.join("steer").join("inbox.jsonl"), Rule::Named, false),
-        (mesh.join("quarantine.jsonl"), Rule::Named, true),
-        (mesh.join("directives.jsonl"), Rule::Named, false),
+    for (path, rule, synced, text) in [
+        (home.join("queen").join("queue.jsonl"), Rule::Queen, false, Searched::Json(&QUEUE)),
+        (home.join("steer").join("inbox.jsonl"), Rule::Named, false, Searched::Json(&DIRECTIVES)),
+        (mesh.join("quarantine.jsonl"), Rule::Named, true, Searched::Json(&QUARANTINE)),
+        (mesh.join("directives.jsonl"), Rule::Named, false, Searched::Json(&DIRECTIVES)),
     ] {
         leftover(&mut out, &path);
-        out.push(Target { path, rule, synced, by_hash: synced });
+        out.push(Target { path, rule, synced, by_hash: synced, text });
     }
     for dir in state_dirs(home) {
-        out.extend(files_in(&dir).into_iter().filter(|p| !ids_only(p)).map(|path| Target { rule: state_rule(&path), path, synced: false, by_hash: false }));
+        out.extend(files_in(&dir).into_iter().filter(|p| !ids_only(p)).map(|path| {
+            let (rule, text) = if is_tmp(&path) { (Rule::Leftover, Searched::None) } else { (Rule::State, text::state_text(state_kind(&path))) };
+            Target { rule, path, synced: false, by_hash: false, text }
+        }));
     }
     // presence.rs's own temporary files (`.<session>.<pid>.tmp`) are a write that stopped: left to it.
     let presence = files_in(&crate::presence::dir(home)).into_iter().filter(|p| p.extension().is_some_and(|x| x == "json"));
-    out.extend(presence.map(|path| Target { path, rule: Rule::Presence, synced: false, by_hash: false }));
+    out.extend(presence.map(|path| Target { path, rule: Rule::Presence, synced: false, by_hash: false, text: Searched::Json(&PRESENCE) }));
+    // The hand-off files: the log, the members' events and the fences, under their locks; each
+    // hand-off's operation logs, under its operation lock. A codex waiter's wake logs, plain text.
+    let (mesh_log, fences) = (crate::handoff::mesh_log_path(home), crate::handoff::fences_path(home));
+    for (path, text) in [(crate::handoff::log_path(home), &HANDOFFS), (mesh_log, &HANDOFFS), (fences, &FENCES)] {
+        leftover(&mut out, &path);
+        out.push(Target { path, rule: Rule::Handoffs, synced: false, by_hash: false, text: Searched::Json(text) });
+    }
+    for (_, path) in crate::handoff::op_logs(home) {
+        leftover(&mut out, &path);
+        out.push(Target { path, rule: Rule::Wal, synced: false, by_hash: false, text: Searched::Json(&HANDOFFS) });
+    }
+    let wake = files_in(&home.join(crate::listen::DIR)).into_iter().filter(|p| p.extension().is_some_and(|x| x == "log"));
+    out.extend(wake.map(|path| Target { path, rule: Rule::Plain, synced: false, by_hash: false, text: Searched::Lines }));
     for name in ["events.jsonl", "backfill.jsonl"] {
         let path = stats.join(name);
         leftover(&mut out, &path);
-        out.push(Target { path, rule: Rule::Stats, synced: false, by_hash: false });
+        out.push(Target { path, rule: Rule::Stats, synced: false, by_hash: false, text: Searched::Json(&STATS) });
     }
     let origins = crate::mesh::origins_path(home);
     leftover(&mut out, &origins);
-    out.push(Target { path: origins, rule: Rule::Origins, synced: false, by_hash: false });
+    out.push(Target { path: origins, rule: Rule::Origins, synced: false, by_hash: false, text: Searched::None });
     out
 }
 
@@ -1334,34 +1366,11 @@ fn state_kind(path: &Path) -> &str {
     path.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once('.')).map_or("", |(_, k)| k)
 }
 
-/// State files of borg's bookkeeping alone, by what follows the session in their name, which the phrase
-/// is not searched in (`Rule::Ledger`); an erased id on a line of theirs takes the line, as in any state
-/// file. A session's working marks (notes.rs `mark`: `prompt <ms>`, `stop <ms>`), its test runs (hook.rs:
-/// `pass <ms>`, `fail <ms>`), where it started (notes.rs `remember_start`: its repo, commit and time), the
-/// paths it wrote (handoff/mod.rs `note_written`), the stores `borg correct` recorded into (moves.rs
-/// `corrected_file`), and its detached checks' count and last result (`check_async.rs`: a number; `Checked`,
-/// a check id and the lesson ids it queued). Not `where`, which holds a Grep or Glob pattern or a short
-/// command the drone ran (hook.rs `touched`), nor `swept`, which carries the task and the drone's last
-/// text (sweep.rs, assimilate.rs `Carry`). Sorted.
-const LEDGER_FILES: [&str; 7] = ["active", "checked", "checks", "correct", "head", "tests", "wrote"];
-
-/// The rule of the state file `path`: a rewrite's leftover, a file of bookkeeping (`LEDGER_FILES`), or
-/// any other.
-fn state_rule(path: &Path) -> Rule {
-    if is_tmp(path) {
-        Rule::Leftover
-    } else if LEDGER_FILES.binary_search(&state_kind(path)).is_ok() {
-        Rule::Ledger
-    } else {
-        Rule::State
-    }
-}
-
 /// The leftover temporary file of a rewrite of `path`, when there is one, as a target.
 fn leftover(out: &mut Vec<Target>, path: &Path) {
     let tmp = tmp_of(path);
     if tmp.is_file() {
-        out.push(Target { path: tmp, rule: Rule::Leftover, synced: false, by_hash: false });
+        out.push(Target { path: tmp, rule: Rule::Leftover, synced: false, by_hash: false, text: Searched::None });
     }
 }
 
@@ -1514,46 +1523,79 @@ struct OutcomeOf<'a> {
     whys: Option<IgnoredAny>,
 }
 
-/// The outcome `line` with its `reasons` and `whys` entries cleared where they align with an erased
-/// lesson or hold the phrase (`Put`); `Keep` when it holds none of those (the line stays as its bytes).
-/// A line that does not parse, or whose `reasons` or `whys` is no array of strings, no reader counts: it
-/// goes (`Drop`). So does a line whose text still holds the phrase once those are cleared (in another
-/// field, `Phrase::held`).
-fn cleared(line: &str, lessons: &HashSet<String>, phrase: Option<&Phrase>) -> Edit {
-    let holds = |b: &[u8]| phrase.is_some_and(|p| p.hit(b));
-    let hit = phrase.is_some_and(|p| p.held(Rule::Outcomes, line.as_bytes()));
+/// The outcome `line` with its `reasons` and `whys` entries made `""` where they align with an erased
+/// lesson, and each listed array whose entries hold the phrase (`by_text`: the phrase and where the line
+/// holds it, text.rs `OUTCOMES`: those entries made `""`, or left out of `moves`) rewritten (`Put`);
+/// `Keep` when none of those (the line stays as its bytes). A line that does not parse, or whose array
+/// to clear is no array of strings, no reader counts: it goes (`Drop`).
+fn cleared(line: &str, lessons: &HashSet<String>, by_text: Option<(&Phrase, &Held)>) -> Edit {
     let Ok(o) = serde_json::from_str::<OutcomeOf>(line) else { return Edit::Drop };
     let at: Vec<usize> = o.lessons.iter().enumerate().filter(|(_, l)| lessons.contains(&***l)).map(|(i, _)| i).collect();
-    if !hit && ((o.reasons.is_none() && o.whys.is_none()) || at.is_empty()) {
+    let held = match by_text {
+        Some((_, Held::Members(keys))) => keys.as_slice(),
+        _ => &[],
+    };
+    let phrase = by_text.map(|(p, _)| p);
+    if held.is_empty() && ((o.reasons.is_none() && o.whys.is_none()) || at.is_empty()) {
         return Edit::Keep;
     }
     let mut unreadable = false;
     let new = with_members(line, |k, v| {
-        if !matches!(k, "reasons" | "whys") {
+        let aligned = matches!(k, "reasons" | "whys") && !at.is_empty();
+        let by_text = held.contains(&k);
+        if !aligned && !by_text {
             return None;
         }
-        blank(v, |i, s| at.contains(&i) || holds(s.as_bytes())).unwrap_or_else(|_| {
+        let gone = |i: usize| aligned && at.contains(&i);
+        let r = match phrase.filter(|_| by_text) {
+            Some(p) => p.entries(v, text::OUTCOMES.empty_of(k) == Empty::Without, gone),
+            None => blank(v, |i, _| gone(i)),
+        };
+        r.unwrap_or_else(|_| {
             unreadable = true;
             None
         })
     });
     match new {
-        Some(s) if phrase.is_some_and(|p| p.held(Rule::Outcomes, s.as_bytes())) => Edit::Drop,
-        Some(s) => Edit::Put(s),
-        None if unreadable || hit => Edit::Drop,
+        Some(s) if !unreadable => Edit::Put(s),
+        Some(_) => Edit::Drop,
+        None if unreadable => Edit::Drop,
         None => Edit::Keep,
     }
 }
 
-/// The JSON object `line` with its member `key` set to the raw JSON `value` (`Put`), every other member
-/// keeping its bytes: a text field cleared. The line goes whole (`Drop`) when it has no such member or
-/// cannot be rewritten, or its text still holds the phrase afterwards (in another field, `Phrase::held`):
-/// its text must go.
-fn clear(rule: Rule, line: Option<&str>, key: &str, value: &str, phrase: Option<&Phrase>) -> Edit {
-    match line.and_then(|t| with_members(t, |k, _| (k == key).then(|| value.to_string()))) {
-        Some(s) if phrase.is_some_and(|p| p.held(rule, s.as_bytes())) => Edit::Drop,
-        Some(s) => Edit::Put(s),
-        None => Edit::Drop,
+/// `line`, of a file whose rule keeps its lines for their ids and counts, with each top-level member
+/// whose listed fields hold the phrase (`by_text`: the phrase and where the line holds it,
+/// `Phrase::held_in` of `shape`) emptied (`Field::empty`), and each member `also` names set to its raw
+/// JSON value (an erased episode's text, by id), every other member keeping its bytes (`Put`); `Keep`
+/// when there is none. The line goes whole (`Drop`) when it holds the phrase but is no JSON object
+/// (`Held::Whole`), lacks a member `also` names, or cannot be rewritten: its text must go.
+fn clear(line: &[u8], shape: &Shape, by_text: Option<(&Phrase, &Held)>, also: &[(&str, &str)]) -> Edit {
+    let Ok(t) = std::str::from_utf8(line) else { return Edit::Drop };
+    let (phrase, held) = match by_text {
+        Some((_, Held::Whole)) => return Edit::Drop,
+        Some((p, Held::Members(keys))) => (Some(p), keys.as_slice()),
+        Some((p, Held::No)) => (Some(p), &[][..]),
+        None => (None, &[][..]),
+    };
+    if held.is_empty() && also.is_empty() {
+        return Edit::Keep;
+    }
+    let mut unreadable = false;
+    let new = with_members(t, |k, v| {
+        if let Some((_, value)) = also.iter().find(|(a, _)| *a == k) {
+            return Some((*value).to_string());
+        }
+        if !held.contains(&k) {
+            return None;
+        }
+        let e = phrase.and_then(|p| p.emptied(shape.empty_of(k), v));
+        unreadable |= e.is_none();
+        e
+    });
+    match new {
+        Some(s) if !unreadable => Edit::Put(s),
+        _ => Edit::Drop,
     }
 }
 
@@ -1640,361 +1682,6 @@ struct Sets {
     phrase: Option<Phrase>,
 }
 
-/// The phrase of `borg memory forget --text` as one matcher (module doc "By text"), a second for a
-/// presence prompt or statistics event's text cut through it (`cut_through`), and a third for a presence
-/// prompt, a prompt's first line, that a line end typed inside the phrase cut (`first_line_of`). It is written
-/// nowhere: no record, file or log holds it, and its `Debug` shows none of it.
-#[derive(Clone)]
-pub struct Phrase {
-    whole: regex::bytes::Regex,
-    cut: Option<regex::bytes::Regex>,
-    head: Option<regex::bytes::Regex>,
-    /// It has more than one word, so a plain-text file may hold it across its lines (`spanning`).
-    words: bool,
-}
-
-impl std::fmt::Debug for Phrase {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("Phrase(..)")
-    }
-}
-
-/// What may stand between two words of a phrase where a file holds it: a run of whitespace or control
-/// characters (msg.rs `flat` makes a control character a space, stats.rs `excerpt` collapses a run into
-/// one), as text or as `serde_json` escapes them in a JSON string (`\n`, `\t`, `\u0001`, ...).
-const GAP: &str = r"(?:[\s\p{Cc}]|\\[bfnrt]|\\u00[01][0-9a-fA-F])+";
-
-/// The members of a stored JSON line, at any depth, whose values are borg's bookkeeping in every file
-/// that is searched, never text an engineer, an agent or a model wrote: ids and the ids a line lists
-/// (`lessons`, `episodes`, `supersedes`, an outcome's `free`, `placebo`, `nofree` and `tail`, a seen
-/// message's `ids`, ...), who and where (an engineer's address, a drone's label, a node, a collective, a
-/// repo, a session, a directory, a path, the files a drone touched, a message's address), hashes,
-/// commits, check ids, signatures and keys (`check`, `seen`, `fit`, `prompt_hash`, `fix`), dates, the
-/// model and borg's version, and the kinds, channels, sources, signals and policies borg picks from a
-/// fixed set (a cue's `kind` too: cues.rs `parse` keeps only `KINDS`). A member that is bookkeeping in
-/// one file and text in another is listed for its file alone (`Rule::bookkeeping`): an outcome's
-/// `reason` is a fixed word, a veto's is the engineer's. `Phrase::held` does not search them, nor any
-/// key, number or boolean: a customer's name that is also part of a repo's name, a colleague's name in
-/// their address, a number inside a timestamp, an id or a hash takes no line. Every other member is
-/// searched, one added later included: an episode's `rejected_tool` (the refused call's input with its
-/// name), a statistics event's `why` (a review finding's category among them) and a hand-off's `event`.
-/// Sorted (`binary_search`).
-const BOOKKEEPING: [&str; 60] = [
-    "answered_by",
-    "area",
-    "by",
-    "c",
-    "cause",
-    "channel",
-    "check",
-    "chosen",
-    "collective",
-    "commit",
-    "cwd",
-    "date",
-    "day",
-    "decision_key",
-    "decision_session",
-    "disagreeing",
-    "engineer",
-    "engineers",
-    "episodes",
-    "files",
-    "fit",
-    "fix",
-    "free",
-    "groups",
-    "h",
-    "harness",
-    "harness_version",
-    "head",
-    "id",
-    "ids",
-    "key",
-    "kind",
-    "lesson",
-    "lessons",
-    "mode",
-    "model",
-    "name",
-    "node",
-    "nofree",
-    "path",
-    "placebo",
-    "policy",
-    "pool",
-    "prompt_hash",
-    "r",
-    "re",
-    "reach",
-    "repo",
-    "s",
-    "seen",
-    "session",
-    "sig",
-    "signals",
-    "source",
-    "strength",
-    "supersedes",
-    "tail",
-    "to",
-    "version",
-    "via",
-];
-
-/// Guard: the fewest characters of the phrase's start (the whole phrase when it is shorter) that make a
-/// text borg cut through it (`Phrase::cut_through`) or a presence prompt's first line (`first_line_of`)
-/// count as holding it. Method: a start of a letter or two ends many a cut text or prompt about something
-/// else ("…please run a…" for "a secret"), so a phrase found nowhere would be reported found and those
-/// texts cleared; and it shows no more of the phrase than a guess.
-const START_CHARS: usize = 4;
-
-/// What must precede a start of `phrase` (its words joined by one space) in a cut text or a prompt: the
-/// text's start or a character that is no letter or digit, so a start counts only at a word's start
-/// ("data" does not end in a start of "ta secret"). Nothing when the phrase itself begins with no letter
-/// or digit.
-fn word_start(phrase: &str) -> &'static str {
-    if phrase.chars().next().is_some_and(char::is_alphanumeric) { r"(?:\A|[^\p{L}\p{N}])" } else { "" }
-}
-
-/// Whether `c` separates a phrase's words (`GAP`).
-fn gap(c: char) -> bool {
-    c.is_whitespace() || c.is_control()
-}
-
-/// `text`'s words (split at `gap`) joined by one space: the form stats.rs `excerpt` keeps of it.
-fn collapsed(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for w in text.split(gap).filter(|w| !w.is_empty()) {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(w);
-    }
-    out
-}
-
-impl Phrase {
-    /// `text` without its leading and trailing whitespace, matched case-insensitively (Unicode simple case
-    /// folding, ASCII included: the regex crate's `(?i)`): each word as it stands or as a JSON string
-    /// holds it (a quote or a backslash escaped as `serde_json` writes them; a non-ASCII character it
-    /// writes as itself), and the whitespace or control characters between two words as any run of them
-    /// (`GAP`): a line end, a tab or a run of spaces in the phrase matches a text borg flattened or
-    /// collapsed (a message, a statistics event), and one a JSON line holds escaped. One regex, which the
-    /// regex crate searches in one pass: O(bytes) per line.
-    ///
-    /// # Errors
-    /// [`PhraseError::Empty`] when `text` is only whitespace or control characters;
-    /// [`PhraseError::TooLong`] when the matcher exceeds the regex crate's size limit.
-    pub fn new(text: &str) -> Result<Phrase, PhraseError> {
-        let t = text.trim();
-        let words: Vec<&str> = t.split(gap).filter(|w| !w.is_empty()).collect();
-        if words.is_empty() {
-            return Err(PhraseError::Empty);
-        }
-        let mut pattern = String::new();
-        for (i, w) in words.iter().enumerate() {
-            if i > 0 {
-                pattern.push_str(GAP);
-            }
-            let json = serde_json::to_string(w).map_err(|_| PhraseError::TooLong)?;
-            pattern.push_str("(?:");
-            pattern.push_str(&regex::escape(w));
-            if let Some(body) = json.get(1..json.len().saturating_sub(1)).filter(|body| body != w) {
-                pattern.push('|');
-                pattern.push_str(&regex::escape(body));
-            }
-            pattern.push(')');
-        }
-        // The error names no pattern: its text would be the phrase's.
-        let whole = regex::bytes::RegexBuilder::new(&pattern).case_insensitive(true).build().map_err(|_| PhraseError::TooLong)?;
-        // A text cut with a `…` ending in a start of the phrase: a presence prompt (presence.rs `first_line`,
-        // `PROMPT_CHARS` characters) or a statistics event's text (stats.rs `excerpt`, `FEED_CHARS`), so
-        // at most the longer of the two of it, longest first, in the form `excerpt` keeps (`collapsed`;
-        // `cut_through` collapses the text too). A start counts from `START_CHARS` characters on (its
-        // trailing space aside), and at a word's start (`word_start`). Should it not build, every cut
-        // text counts as one.
-        let one = words.join(" ");
-        let least = START_CHARS.min(one.chars().count());
-        let most = crate::presence::PROMPT_CHARS.max(crate::stats::FEED_CHARS);
-        let ends: Vec<usize> = one.char_indices().map(|(i, c)| i + c.len_utf8()).take(most).collect();
-        let starts: Vec<String> =
-            ends.iter().rev().filter_map(|&end| one.get(..end)).filter(|s| s.trim_end().chars().count() >= least).map(regex::escape).collect();
-        let anchor = word_start(&one);
-        let cut = regex::bytes::RegexBuilder::new(&format!("{anchor}(?:{})…\\z", starts.join("|"))).case_insensitive(true).build().ok();
-        // presence.rs `first_line` keeps only a prompt's first line, which may end at any gap between two
-        // of the phrase's words: the prompt was typed across a line end there (the phrase's own first line
-        // is one such start). So a prompt ending in its first words, as many as hold `START_CHARS`
-        // characters, or more, at a word's start (`word_start`), in the form `collapsed` keeps
-        // (`first_line_of` collapses the prompt too): `w1 w2(?: w3(?: w4)?)?\z`, one group per further
-        // word, O(the phrase's length). Its whole ending a prompt is a `hit` too. A prompt `first_line`
-        // did not cut holds at most `PROMPT_CHARS` characters, so only the words of a start that fits count
-        // (one that cut ends in `…`, `cut_through`'s). Should it not build, every prompt counts as one.
-        let mut fits = 0usize;
-        let mut chars = 0usize;
-        let mut need = 0usize;
-        for w in &words {
-            chars += w.chars().count() + usize::from(fits > 0);
-            if chars > crate::presence::PROMPT_CHARS {
-                break;
-            }
-            fits += 1;
-            if need == 0 && chars >= least {
-                need = fits;
-            }
-        }
-        let head = (words.len() > 1 && need > 0).then(|| {
-            let mut pattern = String::with_capacity(t.len() * 2);
-            pattern.push_str(anchor);
-            for (i, w) in words.iter().take(fits).enumerate() {
-                if i >= need {
-                    pattern.push_str("(?:");
-                }
-                if i > 0 {
-                    pattern.push(' ');
-                }
-                pattern.push_str(&regex::escape(w));
-            }
-            pattern.push_str(&")?".repeat(fits.saturating_sub(need)));
-            pattern.push_str("\\z");
-            let r = regex::bytes::RegexBuilder::new(&pattern).case_insensitive(true).build();
-            r.ok().or_else(|| regex::bytes::Regex::new("").ok())
-        });
-        Ok(Phrase { whole, cut, head: head.flatten(), words: words.len() > 1 })
-    }
-
-    /// Whether `bytes` hold the phrase, anywhere.
-    fn hit(&self, bytes: &[u8]) -> bool {
-        self.whole.is_match(bytes)
-    }
-
-    /// Whether the stored line `line` of a file under `rule` holds the phrase in its text: in a JSON
-    /// object, a string value of a member that is no `BOOKKEEPING` nor the rule's own
-    /// (`Rule::bookkeeping`), at any depth (never a key, a number or an id, name, repo, session, path,
-    /// time or hash); in a line that is no JSON object (a state file's text) or does not parse, anywhere;
-    /// in a state file of bookkeeping alone (`Rule::Ledger`), never. `hit` first, O(its bytes): only a
-    /// line holding it somewhere is parsed, borrowed (`Members`, raw values), each string matched as its
-    /// JSON holds it, each member looked up in O(log n).
-    fn held(&self, rule: Rule, line: &[u8]) -> bool {
-        if rule == Rule::Ledger || !self.hit(line) {
-            return false;
-        }
-        match std::str::from_utf8(line).map(str::trim_ascii_start) {
-            Ok(t) if t.starts_with('{') => self.in_text(t, rule.bookkeeping()).unwrap_or(true),
-            _ => true,
-        }
-    }
-
-    /// `held` of the raw JSON value `json`, the members `also` (sorted) skipped beside `BOOKKEEPING`; None
-    /// when it does not parse.
-    fn in_text(&self, json: &str, also: &[&str]) -> Option<bool> {
-        match json.as_bytes().first() {
-            Some(b'"') => Some(self.hit(json.as_bytes())),
-            Some(b'{') => {
-                let m: crate::jsonl::Members = serde_json::from_str(json).ok()?;
-                for (k, v) in &m.0 {
-                    let kept = BOOKKEEPING.binary_search(&&**k).is_ok() || also.binary_search(&&**k).is_ok();
-                    if !kept && self.in_text(v.get(), also)? {
-                        return Some(true);
-                    }
-                }
-                Some(false)
-            }
-            Some(b'[') => {
-                let items: Vec<&RawValue> = serde_json::from_str(json).ok()?;
-                for v in items {
-                    if self.in_text(v.get(), also)? {
-                        return Some(true);
-                    }
-                }
-                Some(false)
-            }
-            _ => Some(false),
-        }
-    }
-
-    /// Whether `text`, a presence record's prompt that presence.rs cut (`first_line`) or a statistics
-    /// event's text that stats.rs cut (`excerpt`), both ending in `…`, was cut through the phrase: it
-    /// ends in a start of it, which `hit` does not see, of `START_CHARS` characters or more at a word's
-    /// start (`word_start`).
-    fn cut_through(&self, text: &str) -> bool {
-        text.ends_with('…') && self.cut.as_ref().is_none_or(|r| r.is_match(collapsed(text).as_bytes()))
-    }
-
-    /// Whether `prompt`, a presence record's prompt (presence.rs `first_line`: a prompt's first line), ends
-    /// in a start of the phrase's words, its first words holding `START_CHARS` characters or more, at a
-    /// word's start (`word_start`), as a prompt typed with a line end inside the phrase shows it (a phrase
-    /// spanning lines, or one whose words the engineer broke across lines): also when its next line was
-    /// no rest of the phrase, as `cut_through` takes a start that began other words. Never for a one-word
-    /// phrase, which no line end splits.
-    fn first_line_of(&self, prompt: &str) -> bool {
-        !prompt.is_empty() && self.head.as_ref().is_some_and(|r| r.is_match(collapsed(prompt).as_bytes()))
-    }
-
-    /// Whether the presence record's `prompt` was cut through the phrase (`cut_through`, `first_line_of`).
-    fn cut_prompt(&self, prompt: &str) -> bool {
-        self.cut_through(prompt) || self.first_line_of(prompt)
-    }
-
-    /// Whether the statistics event `e`'s text was cut through the phrase (`cut_through`).
-    fn cut_event(&self, e: &EventOf) -> bool {
-        e.has_text() && e.text.and_then(|t| serde_json::from_str::<Text>(t.get()).ok()).is_some_and(|t| self.cut_through(&t))
-    }
-
-    /// Whether `line`, of a file under `rule`, holds a text borg cut through the phrase, which `hit` does
-    /// not see and `judge` clears: a presence record's prompt (`cut_prompt`) or a statistics event's text
-    /// (`cut_event`; only an event whose JSON holds `…"`, a text stats.rs cut, is parsed). `search` asks
-    /// here and `judge` the same two checks on the record it parsed, so what the dry run counts is what
-    /// `--apply` clears.
-    fn cut_in(&self, rule: Rule, line: &[u8]) -> bool {
-        match rule {
-            Rule::Presence => parsed::<PresenceOf>(line).is_some_and(|p| self.cut_prompt(or_empty(p.prompt.as_ref()))),
-            Rule::Stats => cut_mark(line) && parsed::<EventOf>(line).is_some_and(|e| self.cut_event(&e)),
-            _ => false,
-        }
-    }
-
-    /// The lines (0-based, as `pass` reads them) of the plain-text file `path` that hold part of the phrase
-    /// across a line end: a session's task (hook.rs, a raw prompt) holds its line ends as they are, and
-    /// `hit` sees one line at a time. None for a one-word phrase, which no line end splits, or when no
-    /// match spans one. One read of the file, O(its bytes); a missing file holds none.
-    ///
-    /// # Errors
-    /// A file that cannot be read.
-    fn spanning(&self, path: &Path) -> std::io::Result<Option<FxSet<usize>>> {
-        if !self.words {
-            return Ok(None);
-        }
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let mut lines = FxSet::default();
-        let (mut at, mut line) = (0usize, 0usize);
-        for m in self.whole.find_iter(&bytes) {
-            let ends = memchr::memchr_iter(b'\n', &bytes[m.start()..m.end()]).count();
-            if ends == 0 {
-                continue;
-            }
-            line += memchr::memchr_iter(b'\n', &bytes[at..m.start()]).count();
-            lines.extend(line..=line + ends);
-            line += ends;
-            at = m.end();
-        }
-        Ok((!lines.is_empty()).then_some(lines))
-    }
-}
-
-/// Why a phrase is refused (`Phrase::new`). Neither message holds the phrase.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum PhraseError {
-    #[error("--text wants a phrase")]
-    Empty,
-    #[error("the phrase is too long to search for")]
-    TooLong,
-}
-
 impl Sets {
     fn named(&self, line: &[u8]) -> bool {
         names(line, &|t: &str| self.lessons.contains(t) || self.episodes.contains(t) || self.queen.contains(t))
@@ -2076,24 +1763,21 @@ fn parsed<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Option<T> {
     std::str::from_utf8(line).ok().and_then(|t| serde_json::from_str(t).ok())
 }
 
-/// Whether the JSON line `line` holds a string ending in `…` (`…"`): a statistics event whose text
-/// stats.rs cut (`excerpt`) holds one. O(its bytes), no parse.
-fn cut_mark(line: &[u8]) -> bool {
-    memchr::memmem::find(line, "…\"".as_bytes()).is_some()
-}
-
-/// What `rule` does with `line`; the synced lines it removes or changes are hashed into `found`. A line
-/// whose projection does not parse (torn by a crash or a full disk, or not UTF-8), which every reader
-/// skips, goes when it names an erased id as a whole token: it holds nothing a reader counts, and may
-/// hold the text. A line of a synced log or of a copy of one (`by_hash`) whose hash an erase named (a
-/// peer's, or one stopped midway) goes whatever its rule; only a synced log's (`synced`) hash goes into
-/// the record. With a phrase (`--text`), a line holding it in its text (`Phrase::held`) goes, or,
-/// where the rule keeps a line's ids and counts (the outcomes, statistics, presence and absorbs), loses
-/// the text field that holds it and goes only when its text still holds it.
-fn judge(rule: Rule, line: &[u8], sets: &Sets, (synced, by_hash): (bool, bool), found: &mut Found) -> Edit {
-    let text = || std::str::from_utf8(line).ok();
+/// What `rule` does with `line`, of a file `text` says how to search (text.rs); the synced lines it
+/// removes or changes are hashed into `found`. A line whose projection does not parse (torn by a crash
+/// or a full disk, or not UTF-8), which every reader skips, goes when it names an erased id as a whole
+/// token: it holds nothing a reader counts, and may hold the text. A line of a synced log or of a copy
+/// of one (`by_hash`) whose hash an erase named (a peer's, or one stopped midway) goes whatever its
+/// rule; only a synced log's (`synced`) hash goes into the record. With a phrase (`--text`), a line
+/// holding it in a listed field (`Phrase::held`) goes (a lesson's, episode's or constraint's with its
+/// id, whose erase `search` asked for), or, where the rule keeps a line's ids and counts (the outcomes,
+/// statistics, presence, absorbs and hand-off files: text.rs `Act::Clear`), loses the members that
+/// hold it. A plain-text file's lines holding it are found over the whole file (`Phrase::lines_in`,
+/// across lines) and go before `judge` sees them: the phrase is not looked for here again.
+fn judge(rule: Rule, text: Searched, line: &[u8], sets: &Sets, (synced, by_hash): (bool, bool), found: &mut Found) -> Edit {
+    let utf8 = || std::str::from_utf8(line).ok();
     // Hashed only while an erase names a hash: O(1) per line after the hash.
-    let hash = if by_hash && !sets.hashes.is_empty() { text().map(crate::mesh::line_hash) } else { None };
+    let hash = if by_hash && !sets.hashes.is_empty() { utf8().map(crate::mesh::line_hash) } else { None };
     if let Some(h) = hash
         && sets.hashes.contains(&h)
     {
@@ -2102,9 +1786,21 @@ fn judge(rule: Rule, line: &[u8], sets: &Sets, (synced, by_hash): (bool, bool), 
         }
         return Edit::Drop;
     }
-    let phrase = sets.phrase.as_ref();
-    let hit = phrase.is_some_and(|p| p.held(rule, line));
+    let phrase = sets.phrase.as_ref().filter(|_| matches!(text, Searched::Json(_)));
+    let held = phrase.map_or(Held::No, |p| p.held_in(text, line));
+    let hit = held.any();
+    // The phrase and where this line holds it, for a rewrite of its members.
+    let by_text = phrase.map(|p| (p, &held));
     let unreadable = || sets.named(line);
+    // A session's state file of JSON whose line stays for its bookkeeping (a swept transcript's offset, a
+    // check's job) loses only the members holding the phrase (text.rs `SWEPT`, `JOB`).
+    if hit
+        && matches!(rule, Rule::State | Rule::Said)
+        && let Searched::Json(shape) = text
+        && shape.act == text::Act::Clear
+    {
+        return clear(line, shape, by_text, &[]);
+    }
     let gone = match rule {
         Rule::Lessons | Rule::Cues => hit || parsed::<IdOf>(line).map_or_else(unreadable, |l| sets.lessons.contains(&*l.id)),
         Rule::Episodes => hit || parsed::<IdOf>(line).map_or_else(unreadable, |e| sets.episodes.contains(&*e.id)),
@@ -2127,30 +1823,24 @@ fn judge(rule: Rule, line: &[u8], sets: &Sets, (synced, by_hash): (bool, bool), 
             if !hit && !names(line, &|t: &str| sets.lessons.contains(t)) {
                 return Edit::Keep;
             }
-            return text().map_or(Edit::Drop, |t| cleared(t, &sets.lessons, phrase));
+            return utf8().map_or(Edit::Drop, |t| cleared(t, &sets.lessons, by_text));
         }
         Rule::Named => hit || sets.named(line),
-        Rule::State | Rule::Ledger => hit || (sets.named(line) && !id_marker(line)),
+        Rule::State => hit || (sets.named(line) && !id_marker(line)),
         Rule::Said => hit || (!id_marker(line) && (sets.named(line) || sets.words.as_ref().is_some_and(|w| w.is_match(line)))),
         // No erased episode's prompt to clear (`Sets::erased_prompt` is false for every record): only a
         // line naming an erased id is parsed, to see whether it is unreadable.
-        // By text, every record is read: its prompt may be cut through the phrase (`Phrase::cut_through`).
-        Rule::Presence if !hit && phrase.is_none() && sets.prompts.is_empty() && (sets.sessions.is_empty() || sets.words.is_none()) && !sets.named(line) => {
-            false
-        }
+        Rule::Presence if !hit && sets.prompts.is_empty() && (sets.sessions.is_empty() || sets.words.is_none()) && !sets.named(line) => false,
         Rule::Presence => {
             let Some(p) = parsed::<PresenceOf>(line) else { return if hit || unreadable() { Edit::Drop } else { Edit::Keep } };
-            let cut = || phrase.is_some_and(|ph| ph.cut_prompt(or_empty(p.prompt.as_ref())));
-            if !hit && !sets.erased_prompt(&p) && !cut() {
-                return Edit::Keep;
-            }
+            let by_id: &[(&str, &str)] = if sets.erased_prompt(&p) { &[("prompt", "\"\"")] } else { &[] };
             // Should the line not be rewritable, it goes whole: its prompt must.
-            return clear(rule, text(), "prompt", "\"\"", phrase);
+            return clear(line, &text::PRESENCE, by_text.filter(|_| hit), by_id);
         }
         Rule::Queen => {
             // The queue is parsed per line only when a queen lesson is erased or the line holds the phrase.
             let named = hit || sets.named(line);
-            let q = (named || !sets.decisions.is_empty()).then(|| text().and_then(|t| serde_json::from_str::<QuestionOf>(t).ok())).flatten();
+            let q = (named || !sets.decisions.is_empty()).then(|| utf8().and_then(|t| serde_json::from_str::<QuestionOf>(t).ok())).flatten();
             let gone = named || q.as_ref().and_then(|q| q.decision_key.as_deref()).is_some_and(|k| sets.decisions.contains(k));
             if gone && let Some(q) = q {
                 found.queen.insert(q.id.into_owned());
@@ -2159,19 +1849,21 @@ fn judge(rule: Rule, line: &[u8], sets: &Sets, (synced, by_hash): (bool, bool), 
         }
         // Only an event's text: the event stays with its kind, ids and counts, as an outcome line does,
         // so the published rollups (stats.rs `rollup`, which never folds the text) keep their counts.
-        Rule::Stats => return stats_event(line, sets, hit),
+        Rule::Stats => return stats_event(line, sets, by_text.filter(|_| hit)),
         Rule::Origins => {
-            hit || text().and_then(crate::mesh::OriginRef::parse).and_then(|o| o.hash()).is_some_and(|h| sets.hashes.contains(&h) || found.hashes.contains(&h))
+            hit || utf8().and_then(crate::mesh::OriginRef::parse).and_then(|o| o.hash()).is_some_and(|h| sets.hashes.contains(&h) || found.hashes.contains(&h))
         }
         Rule::Plain | Rule::Messages => hit,
         // The absorb stays without its note: a new line, which travels as this node's; the line it
-        // replaces is removed, by its hash, here and on the members.
-        Rule::Absorbs => {
+        // replaces is removed, by its hash, here and on the members. A hand-off line keeps its ids and
+        // state: the hand-off goes on, without the words.
+        Rule::Absorbs | Rule::Handoffs | Rule::Wal => {
+            let Searched::Json(shape) = text else { return Edit::Keep };
             if !hit {
                 return Edit::Keep;
             }
-            let edit = clear(rule, text(), "note", "null", phrase);
-            if synced && let Some(t) = text() {
+            let edit = clear(line, shape, by_text, &[]);
+            if synced && let Some(t) = utf8() {
                 found.hashes.insert(hash.unwrap_or_else(|| crate::mesh::line_hash(t)));
             }
             return edit;
@@ -2181,35 +1873,32 @@ fn judge(rule: Rule, line: &[u8], sets: &Sets, (synced, by_hash): (bool, bool), 
     if !gone {
         return Edit::Keep;
     }
-    if synced && let Some(t) = text() {
+    if synced && let Some(t) = utf8() {
         found.hashes.insert(hash.unwrap_or_else(|| crate::mesh::line_hash(t)));
     }
     Edit::Drop
 }
 
-/// `judge` of a statistics event (`Rule::Stats`): its `text` cleared when it names an erased id, is an
-/// erased episode's own event, holds the phrase in its text (`hit`, `Phrase::held`) or was cut through it; the line goes whole when
+/// `judge` of a statistics event (`Rule::Stats`): its `text` cleared when it names an erased id or is
+/// an erased episode's own event, and its members holding the phrase (`by_text`, given when the line
+/// holds it: its text, and a dismissal's or review finding's `why`) cleared; the line goes whole when
 /// it cannot be rewritten, or when it names an erased id and does not parse.
-fn stats_event(line: &[u8], sets: &Sets, hit: bool) -> Edit {
-    let phrase = sets.phrase.as_ref();
-    let named = hit || sets.named(line);
-    // By text, an event whose text stats.rs cut (`excerpt`: it ends in `…`, so its JSON in `…"`) is
-    // parsed: it may be cut through the phrase (`Phrase::cut_through`).
-    let cut = phrase.filter(|_| cut_mark(line));
-    if !named && cut.is_none() && sets.events.is_empty() && sets.subjects.is_empty() {
+fn stats_event(line: &[u8], sets: &Sets, by_text: Option<(&Phrase, &Held)>) -> Edit {
+    let named = sets.named(line);
+    if by_text.is_none() && !named && sets.events.is_empty() && sets.subjects.is_empty() {
         return Edit::Keep;
     }
-    // An event that names an erased id but does not parse is counted by no rollup: it goes.
-    let Some(t) = std::str::from_utf8(line).ok() else { return if named { Edit::Drop } else { Edit::Keep } };
-    let gone = match serde_json::from_str::<EventOf>(t) {
-        Ok(e) => hit || (e.has_text() && (named || sets.own_event(&e) || cut.is_some_and(|ph| ph.cut_event(&e)))),
-        Err(_) => return if named { Edit::Drop } else { Edit::Keep },
+    // An event that names an erased id or holds the phrase but does not parse is counted by no rollup:
+    // it goes.
+    let gone = if by_text.is_some() || named { Edit::Drop } else { Edit::Keep };
+    let Some(t) = std::str::from_utf8(line).ok() else { return gone };
+    let by_id = match serde_json::from_str::<EventOf>(t) {
+        Ok(e) => e.has_text() && (named || sets.own_event(&e)),
+        Err(_) => return gone,
     };
-    if !gone {
-        return Edit::Keep;
-    }
+    let also: &[(&str, &str)] = if by_id { &[("text", "\"\"")] } else { &[] };
     // Should the line not be rewritable, it goes whole: its text must.
-    clear(Rule::Stats, Some(t), "text", "\"\"", phrase)
+    clear(line, &text::STATS, by_text, also)
 }
 
 // ---------------------------------------------------------------- the plan
@@ -2339,7 +2028,7 @@ pub enum Deleted {
     Cache,
     /// A temporary file of an erase that stopped.
     Leftover,
-    /// A reach plan naming an erased lesson.
+    /// A reach plan naming an erased lesson or holding the phrase.
     ReachPlan,
 }
 
@@ -2348,7 +2037,7 @@ impl std::fmt::Display for Deleted {
         f.write_str(match self {
             Deleted::Cache => "derived, rebuilt from the logs",
             Deleted::Leftover => "a temporary file of an erase that stopped",
-            Deleted::ReachPlan => "a reach plan naming an erased lesson",
+            Deleted::ReachPlan => "a reach plan naming an erased lesson or holding the phrase",
         })
     }
 }
@@ -2430,11 +2119,8 @@ pub struct Plan {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hit {
     pub path: PathBuf,
-    /// How many of its lines hold it in their text (`Phrase::held`).
+    /// How many of its lines hold it in a listed field (`Phrase::held`).
     pub lines: usize,
-    /// How many of its other lines hold a text borg cut through it, a presence prompt or a statistics
-    /// event's text ending in a start of it (`Phrase::cut_in`), which loses that text.
-    pub cut: usize,
     /// What the ids are: "lesson", "episode" or "constraint"; None for a file whose lines are no
     /// lesson's, episode's or constraint's own (their text alone goes).
     pub of: Option<&'static str>,
@@ -2458,9 +2144,10 @@ impl Plan {
     fn hits_lines(&self, hits: &[Hit], out: &mut Vec<String>) -> bool {
         if hits.is_empty() && self.pending.is_none() {
             out.push("  not found: the phrase is in no file this erase searches (below); nothing changes".into());
-            out.extend(self.out_of_reach.iter().filter(|l| l.starts_with(SEARCHED)).map(|l| format!("  {l}")));
+            let about = |l: &&String| l.starts_with(SEARCHED) || l.starts_with(NOT_SEARCHED);
+            out.extend(self.out_of_reach.iter().filter(about).map(|l| format!("  {l}")));
             // Not here is not gone: a member's store, a session still running or a cut text may hold it.
-            let rest: Vec<String> = self.out_of_reach.iter().filter(|l| !l.starts_with(SEARCHED)).map(|l| format!("  {l}")).collect();
+            let rest: Vec<String> = self.out_of_reach.iter().filter(|l| !about(l)).map(|l| format!("  {l}")).collect();
             if !rest.is_empty() {
                 out.push("out of borg's reach here, where the phrase may still be:".into());
                 out.extend(rest);
@@ -2468,18 +2155,13 @@ impl Plan {
             return true;
         }
         let n: usize = hits.iter().map(|h| h.lines).sum();
-        let cut: usize = hits.iter().map(|h| h.cut).sum();
         out.push(format!("  the phrase is in {n} line(s); a lesson's, episode's or constraint's line takes it whole, any other line goes or loses its text:"));
-        if cut > 0 {
-            out.push(format!("  and {cut} cut text(s) end in a start of it (a presence prompt, a statistics event's text): each loses its text"));
-        }
         for h in hits {
             let of = match h.of {
                 Some(what) if !h.ids.is_empty() => format!(", of {what}(s) {}", h.ids.iter().map(String::as_str).collect::<Vec<_>>().join(", ")),
                 _ => String::new(),
             };
-            let cut = if h.cut > 0 { format!(", {} cut text(s) ending in a start of it", h.cut) } else { String::new() };
-            out.push(format!("    {}: {} line(s){of}{cut}", self.shown(&h.path), h.lines));
+            out.push(format!("    {}: {} line(s){of}", self.shown(&h.path), h.lines));
         }
         false
     }
@@ -2781,7 +2463,7 @@ fn asked(home: &Path, ask: Ask, targets: &[Target], from: Source) -> Result<Eras
     match ask {
         Ask::Ids(ids) => Ok(prepare(home, ids, targets, from, None)),
         Ask::Text(phrase) => {
-            let hits = search(targets, phrase)?;
+            let hits = search(home, targets, phrase)?;
             let ids: BTreeSet<&str> = hits.iter().flat_map(|h| h.ids.iter().map(String::as_str)).collect();
             let ids: Vec<&str> = ids.into_iter().collect();
             let mut e = prepare(home, &ids, targets, from, Some(phrase));
@@ -2791,57 +2473,74 @@ fn asked(home: &Path, ask: Ask, targets: &[Target], from: Source) -> Result<Eras
     }
 }
 
-/// The files of `targets` holding `phrase` (`--text`), one pass each, O(its bytes): per file, how many
-/// lines hold it in their text (`Phrase::held`), and, in the lessons, episode and constraint files (and their copies), the ids of the
-/// lines that do (a lesson's or episode's `id`, a constraint's own). A state file is read once more for
-/// the phrase across its lines (`Phrase::spanning`): each line holding part of it counts. Apart, the
-/// presence records and statistics events whose text borg cut through it (`Phrase::cut_in`, as `judge`
-/// asks): an erase that finds the phrase only there still clears them. A rewrite's leftover is not
-/// searched: it is deleted whole; nor is a state file of bookkeeping alone (`LEDGER_FILES`).
+/// The files of `targets` holding `phrase` (`--text`) in a field the allowlist lists (text.rs), one
+/// pass each, O(its bytes): per file, how many lines hold it (`Phrase::held`), and, in the files whose
+/// shape erases its lines' owners (text.rs `Act::Erase`: the lessons, episode and constraint files and
+/// their copies), the ids of the lines that do (a lesson's or episode's `id`, a constraint's own). A
+/// plain-text file is read whole for the phrase, also across its lines (`Phrase::lines_in`): each line
+/// holding it or part of it counts. Then `borg reach`'s plan (`reach_plan_holds`). A rewrite's leftover is not searched (it is deleted whole), nor
+/// is a file of bookkeeping alone (`Searched::None`).
 ///
 /// # Errors
 /// A file that cannot be read.
-fn search(targets: &[Target], phrase: &Phrase) -> Result<Vec<Hit>, FileError> {
+fn search(home: &Path, targets: &[Target], phrase: &Phrase) -> Result<Vec<Hit>, FileError> {
     let mut out = Vec::new();
-    for t in targets.iter().filter(|t| !matches!(t.rule, Rule::Leftover | Rule::Ledger)) {
-        let of = match t.rule {
-            Rule::Lessons => Some("lesson"),
-            Rule::Episodes => Some("episode"),
-            Rule::Constraints => Some("constraint"),
-            _ => None,
+    for t in targets.iter().filter(|t| t.rule != Rule::Leftover && t.text != Searched::None) {
+        let erases = match t.text {
+            Searched::Json(shape) => shape.erases(),
+            Searched::Lines | Searched::None => None,
         };
-        let mut hit = Hit { path: t.path.clone(), of, ..Hit::default() };
-        let spans = if t.rule == Rule::State { phrase.spanning(&t.path).map_err(at_file(&t.path))? } else { None };
-        let mut n = 0usize;
-        pass(&t.path, false, |line| {
-            let spanned = spans.as_ref().is_some_and(|s| s.contains(&n));
-            n += 1;
-            if spanned || phrase.held(t.rule, line) {
-                hit.lines += 1;
-                if let Some(id) = of.and_then(|_| owner(t.rule, line)) {
-                    hit.ids.insert(id);
+        let mut hit = Hit { path: t.path.clone(), of: erases.map(Owner::label), ..Hit::default() };
+        if t.text == Searched::Lines {
+            hit.lines = phrase.lines_in(&t.path).map_err(at_file(&t.path))?.len();
+        } else {
+            pass(&t.path, false, |line| {
+                if phrase.held(t.text, line) {
+                    hit.lines += 1;
+                    if let Some(id) = erases.and_then(|o| owner(o, line)) {
+                        hit.ids.insert(id);
+                    }
                 }
-            } else if phrase.cut_in(t.rule, line) {
-                hit.cut += 1;
-            }
-            Edit::Keep
-        })
-        .map_err(at_file(&t.path))?;
-        if hit.lines > 0 || hit.cut > 0 {
+                Edit::Keep
+            })
+            .map_err(at_file(&t.path))?;
+        }
+        if hit.lines > 0 {
             out.push(hit);
         }
+    }
+    let plan = home.join(REACH_PLAN);
+    if reach_plan_holds(&plan, phrase).map_err(at_file(&plan))? {
+        out.push(Hit { path: plan, lines: 1, ..Hit::default() });
     }
     Ok(out)
 }
 
-/// The id of the lesson, episode or constraint whose line `line` of a file under `rule` is: its `id`
-/// (a constraint's trimmed, as conscience.rs reads it). None for a line that does not parse or names
-/// none; it goes by the phrase alone.
-fn owner(rule: Rule, line: &[u8]) -> Option<String> {
+/// `borg reach`'s plan (reach.rs `save_plan`), a pretty-printed JSON array, deleted when it names an
+/// erased lesson or holds the phrase.
+const REACH_PLAN: &str = "reach-plan.json";
+
+/// Whether the reach plan at `path` holds `phrase` in a listed field (text.rs `REACH_PLAN`): one read,
+/// O(its bytes). A missing plan holds none.
+///
+/// # Errors
+/// A plan that cannot be read.
+fn reach_plan_holds(path: &Path, phrase: &Phrase) -> std::io::Result<bool> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(phrase.in_document(&text::REACH_PLAN, &String::from_utf8_lossy(&b))),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The id of the lesson, episode or constraint (`owner`, text.rs `Act::Erase`) whose own line `line`
+/// is: its `id` (a constraint's trimmed, as conscience.rs reads it). None for a line that does not
+/// parse or names none; it goes by the phrase alone.
+fn owner(owner: Owner, line: &[u8]) -> Option<String> {
     let t = std::str::from_utf8(line).ok()?;
-    let id = match rule {
-        Rule::Constraints => serde_json::from_str::<ConstraintOf>(t).ok()?.id.trim().to_string(),
-        _ => serde_json::from_str::<IdOf>(t).ok()?.id.into_owned(),
+    let id = match owner {
+        Owner::Constraint => serde_json::from_str::<ConstraintOf>(t).ok()?.id.trim().to_string(),
+        Owner::Lesson | Owner::Episode => serde_json::from_str::<IdOf>(t).ok()?.id.into_owned(),
     };
     (!id.trim().is_empty()).then_some(id)
 }
@@ -3201,33 +2900,34 @@ impl Erase {
         };
         // No erased lesson, or no erased episode: no line of these can change; nor of the logs only a
         // hash or the phrase changes. No synced line removed: no origin record can go (the synced logs
-        // are passed before it). Unless a phrase is searched for, or an erased hash is looked for in a
-        // synced log or a copy of one. A state file of bookkeeping (`Ledger`), which the phrase is not
-        // searched in, changes only by an erased id.
+        // are passed before it). Unless a phrase is searched for in the file (text.rs), or an erased hash
+        // is looked for in a synced log or a copy of one. A state file the phrase is not searched in
+        // changes only by an erased id.
+        let ids = !(self.sets.lessons.is_empty() && self.sets.episodes.is_empty() && self.sets.queen.is_empty());
         let idle = match rule {
             Rule::Lessons | Rule::Cues | Rule::Constraints | Rule::Outcomes => self.sets.lessons.is_empty(),
             Rule::Episodes | Rule::Reasoning => self.sets.episodes.is_empty(),
             Rule::Origins => self.sets.hashes.is_empty() && self.found.hashes.is_empty(),
-            Rule::Plain | Rule::Messages | Rule::Absorbs => true,
-            Rule::Ledger => self.sets.lessons.is_empty() && self.sets.episodes.is_empty() && self.sets.queen.is_empty(),
+            Rule::Plain | Rule::Messages | Rule::Absorbs | Rule::Handoffs | Rule::Wal => true,
+            Rule::State => !ids,
             _ => false,
         };
-        if idle && (self.sets.phrase.is_none() || rule == Rule::Ledger) && (!t.by_hash || self.sets.hashes.is_empty()) {
+        if idle && (self.sets.phrase.is_none() || t.text == Searched::None) && (!t.by_hash || self.sets.hashes.is_empty()) {
             return Ok(());
         }
-        // A state file holding the phrase across its lines loses each line holding part of it (no state file
-        // is synced: no hash to record).
-        let spans = match (&self.sets.phrase, rule) {
-            (Some(p), Rule::State | Rule::Said) => p.spanning(&t.path).map_err(at_file(&t.path))?,
+        // A plain-text file loses each line holding the phrase or part of it, found over the whole file
+        // (`Phrase::lines_in`; no such file is synced: no hash to record).
+        let lines = match (&self.sets.phrase, t.text) {
+            (Some(p), Searched::Lines) => Some(p.lines_in(&t.path).map_err(at_file(&t.path))?),
             _ => None,
         };
         let (sets, found, plan) = (&self.sets, &mut self.found, &mut self.plan);
         let judged = |found: &mut Found| {
             let mut n = 0usize;
             pass(&t.path, writes, |line| {
-                let spanned = spans.as_ref().is_some_and(|s| s.contains(&n));
+                let held = lines.as_ref().is_some_and(|s| s.contains(&n));
                 n += 1;
-                if spanned { Edit::Drop } else { judge(rule, line, sets, (t.synced, t.by_hash), found) }
+                if held { Edit::Drop } else { judge(rule, t.text, line, sets, (t.synced, t.by_hash), found) }
             })
             .map_err(at_file(&t.path))
         };
@@ -3237,9 +2937,12 @@ impl Erase {
         // records the change for the log's readers (msg.rs `wrote`: a removed message is a cut). Those
         // writers may have appended since the dry passes, so this pass can remove lines `erasing.json`
         // does not name yet: it is written again with their hashes before the lock goes, so a peer's line
-        // stored again after it (`store_messages`, which decides under that lock) is refused.
-        let (count, len) = match record.filter(|_| rule == Rule::Messages) {
-            Some(record) => {
+        // stored again after it (`store_messages`, which decides under that lock) is refused. The
+        // hand-off files' writers take the file's own lock (handoff/log.rs `append`, fence.rs `refresh`):
+        // their rewrite runs under it. A hand-off's operation log runs under its operation lock, which
+        // `apply_within` holds already.
+        let (count, len) = match record {
+            Some(record) if rule == Rule::Messages => {
                 let log = t.path.with_file_name(crate::msg::FILE);
                 crate::live::locked(&log, || {
                     let before = crate::msg::mark_of(&log);
@@ -3255,7 +2958,8 @@ impl Erase {
                     Ok(done)
                 })?
             }
-            None => judged(found)?,
+            Some(_) if rule == Rule::Handoffs => crate::live::locked(&t.path, || judged(found))?,
+            _ => judged(found)?,
         };
         if t.rule == Rule::Queen {
             self.sets.queen.extend(self.found.queen.drain());
@@ -3297,9 +3001,10 @@ impl Erase {
     fn derived(&mut self) {
         self.plan.hashes.extend(self.found.hashes.iter().copied());
         let home = &self.plan.home;
-        let reach_plan = home.join("reach-plan.json");
+        let reach_plan = home.join(REACH_PLAN);
         let phrase = self.sets.phrase.as_ref();
-        if std::fs::read(&reach_plan).is_ok_and(|b| self.sets.named(&b) || phrase.is_some_and(|p| p.hit(&b))) {
+        let held = || phrase.is_some_and(|p| reach_plan_holds(&reach_plan, p).unwrap_or(true));
+        if std::fs::read(&reach_plan).is_ok_and(|b| self.sets.named(&b)) || held() {
             self.plan.deleted.push((reach_plan, Deleted::ReachPlan));
         }
         self.plan.vectors = crate::vectors::names_any(&home.join("lessons.jsonl"), &|id| self.sets.lessons.contains(id));
@@ -3365,8 +3070,7 @@ impl Erase {
     fn in_ids(&mut self) {
         let Some(p) = &self.sets.phrase else { return };
         let gones = self.plan.episodes.values().flat_map(|g| [g.id.as_str(), g.session.as_str()]);
-        let ids: BTreeSet<&str> =
-            self.plan.lessons.keys().chain(&self.plan.constraints).map(String::as_str).chain(gones).filter(|id| p.hit(id.as_bytes())).collect();
+        let ids: BTreeSet<&str> = self.plan.lessons.keys().chain(&self.plan.constraints).map(String::as_str).chain(gones).filter(|id| p.part_of(id)).collect();
         if !ids.is_empty() {
             // As `travels` decides: an `observe` member writes no team's record.
             let travels = !self.plan.observer && ids.iter().any(|id| self.plan.team.contains(*id)) && syncs(&self.plan.home);
@@ -3471,7 +3175,7 @@ fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, mov
         held.sort_by(|a, b| a.id.cmp(&b.id));
         for r in held {
             // A note holding the phrase is cleared by this erase, and never shown.
-            let note = r.note.as_deref().filter(|n| !phrase.is_some_and(|p| p.hit(n.as_bytes())));
+            let note = r.note.as_deref().filter(|n| !phrase.is_some_and(|p| p.part_of(n)));
             let note = note.map_or_else(String::new, |n| format!(" (held in {})", crate::stats::excerpt(n, 80)));
             out.push(format!("lesson {} is absorbed by a store outside borg{note}: that copy is not borg's to erase", r.id));
         }
@@ -3501,7 +3205,7 @@ fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, mov
     // A dry pass, O(the file's bytes); `messages.jsonl` holds 8 days at most (msg.rs `bound`). A message
     // holding the phrase goes, and is not counted.
     let _ = pass(&messages, false, |line| {
-        n += usize::from(names(line, &|t: &str| sessions.contains(t)) && !phrase.is_some_and(|p| p.held(Rule::Messages, line)));
+        n += usize::from(names(line, &|t: &str| sessions.contains(t)) && !phrase.is_some_and(|p| p.held(Searched::Json(&text::MESSAGES), line)));
         Edit::Keep
     });
     if n > 0 {
@@ -3528,31 +3232,29 @@ fn out_of_reach(home: &Path, sets: &Sets, episodes: &BTreeMap<String, Gone>, mov
 /// no erased hash or id refuses (borg-mesh sync.rs `store_lines`), so their next sync brings it back.
 fn out_of_reach_by_text(home: &Path) -> Vec<String> {
     let mut out = Vec::new();
+    out.push(format!("{SEARCHED}{}", text::searched_line()));
+    out.push(
+        "the phrase was not searched for in every other field of those lines (ids, email addresses, names, repos, sessions, paths, hashes, check ids, \
+         dates, fixed words, keys and numbers), a field a newer borg added that this list does not name, and the files of \
+         bookkeeping alone: the team outcomes, the judged candidates, the origin records, a session's state files of ids and \
+         marks (its queue, cost, working marks, test runs, start, the paths it wrote, its checks' count and result), the vector \
+         index, and those that hold names, email addresses and repo, clone and collective names (for example the statistics \
+         rollups in `stats.jsonl`, `stats/ignores.jsonl`, `names.json`, `handoff/clones.json`, `experts.jsonl`, \
+         `assimilated.jsonl`, `placed.jsonl`, `queen/sessions.jsonl`, `messages/dropped.jsonl`, the mesh's member files, the \
+         erase records); nor the members' drones' presence (`mesh/presence.jsonl`: the first line of each one's latest prompt, \
+         signed by its member, sent again at every sync and kept a day), the harness's transcripts, git notes, hand-off briefs \
+         on the repos' remotes, or the copy of a taken hand-off's brief in the taking clone's git directory \
+         (`<git dir>/borg-handoff/<id>/HANDOFF.md`, which `borg handoff done` leaves)"
+            .to_string(),
+    );
     out.push(format!(
-        "{SEARCHED} every file this erase rewrites (the lessons, episodes, candidates, constraints, cues, reasoning, outcomes, queen \
-         questions, inbox, session state, presence, statistics and the mesh's quarantine and directives, and their copies), the \
-         team outcomes, the messages and the absorbs, in the text their lines hold, not in the ids, email addresses, names, \
-         repos, sessions, paths, hashes, check ids, dates, fixed words, field names or numbers among it (a session's state lines of \
-         plain text are searched whole, the paths, commands and repo names it touched among them, and so are an episode's refused \
-         tool call and a statistics event's reason); not borg's bookkeeping: the files of ids and counts alone (a session's queue \
-         and cost files, the vector index), a session's state files of bookkeeping (its working marks, test runs, start, the paths \
-         it wrote, the stores `borg correct` recorded into, its detached checks' count and result), nor those that hold names, email addresses and repo, clone and collective names (for \
-         example the statistics rollups in `stats.jsonl`, which name each engineer, `stats/ignores.jsonl`, `names.json`, \
-         `handoff/clones.json`, `experts.jsonl`, `assimilated.jsonl`, `placed.jsonl`, `queen/sessions.jsonl`, \
-         `messages/dropped.jsonl`, the mesh's member files, the engineer of each other erase record in `{FILE}`, and every \
-         other file of ids, counts, names and email addresses); \
-         not the members' drones' presence (`mesh/presence.jsonl`: the first line of each one's latest prompt, signed by its \
-         member, sent again at every sync and kept a day), the hand-off log, a codex waiter's wake log, the harness's transcripts, \
-         git notes, or hand-off briefs on the repos' remotes"
-    ));
-    out.push(format!(
-        "a long text borg cut where the phrase straddles the cut keeps the part of the phrase on its side of the cut, which the \
-         search does not see; among them, cut without a mark: a session's task (its prompt's first {} characters, in its state, \
+        "a text borg cut short holds the phrase only when it holds it whole: a phrase the cut went through is not matched (the \
+         search makes no guess about a cut text). Cut texts: a session's task (its prompt's first {} characters, in its state, \
          the episodes made in it and the reasoning excerpts of its commits), an episode's correction and a veto's reason (the \
          first {}), a review finding's details (the first {}), the agent's proposal kept with an episode (its last {} \
-         characters: the end of the phrase stays), and a review finding's episode's task and proposal: the builder's prompt (its \
-         first {} characters) and its account of the work (its last {}); and a message longer than {} characters, cut with a `…`, \
-         which syncs",
+         characters), a review finding's episode's task and proposal (the first {} characters of the builder's prompt, the last \
+         {} of its account of the work), a presence prompt and a statistics event's text (cut with a `…`), and a message longer \
+         than {} characters (cut with a `…`), which syncs. Search for a shorter phrase, a part the cut kept, to reach them",
         learn::TASK_CHARS,
         learn::EXCERPT_CHARS,
         crate::review_fix::DETAIL_CHARS,
@@ -3588,7 +3290,7 @@ fn out_of_reach_by_text(home: &Path) -> Vec<String> {
         );
         out.push(
             "what can bring the phrase back here by sync: a member's synced lines holding it that have not reached this machine yet \
-             (its new team lessons, a new version of a lesson this erase did not take, a constraint, message, team outcome or absorb; \
+             (its new team lessons, a new version of a lesson this erase did not take, a constraint, message or absorb; \
              also those of a member on an older protocol), and a member's reasoning excerpt holding it, which the mesh stores here \
              when this machine is one of the excerpt's two replicas or a `borg notes fetch` run here receives it: this erase names \
              no hash or id of them, so they arrive at the next sync (or fetch) and are stored here. \
@@ -3597,7 +3299,8 @@ fn out_of_reach_by_text(home: &Path) -> Vec<String> {
         );
         out.push(
             "the members that took or declined a hand-off keep its offer (its note and the head of its brief) in their hand-off log, \
-             which no erase searches; the message that carried it goes, by its hash"
+             which an erase received from here does not search; the message that carried it goes, by its hash. An erase by text run \
+             there clears it"
                 .to_string(),
         );
     }
@@ -3784,7 +3487,7 @@ fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Dura
         Pending::Unreadable => return Err(ForgetError::Unreadable { path: pending_path }),
         Pending::None | Pending::Open(_) => {}
     }
-    let targets = targets(home);
+    let mut targets = targets(home);
     let mut e = asked(home, ask, &targets, from).map_err(ForgetError::Unchanged)?;
     if let Some(path) = e.plan.blocked.take() {
         return Err(ForgetError::Unreadable { path });
@@ -3794,7 +3497,7 @@ fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Dura
     // erase that finishes, without the phrase, what such an erase stopped midway had found (by id, or a
     // peer's), whose pending record left the engineer out.
     let by = match ask {
-        Ask::Text(p) if p.hit(by.as_bytes()) => "",
+        Ask::Text(p) if p.part_of(by) => "",
         _ if e.plan.pending.as_ref().is_some_and(|p| p.text && p.by.is_empty()) => "",
         _ => by,
     };
@@ -3826,6 +3529,13 @@ fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Dura
     // writers take the log's lock instead and may append meanwhile, so their pass writes it again with
     // what it removed beyond these before it lets that lock go (`Erase::run`).
     e.plan.hashes.extend(dry.found.hashes);
+    // By text, the operation logs the phrase was found in are rewritten under their hand-offs'
+    // operation locks (`lock_ops`), taken here, before the first rewrite, and held to the end.
+    let ops = if e.sets.phrase.is_some() {
+        lock_ops(home, &mut targets, e.plan.hits.as_deref().unwrap_or_default()).map_err(ForgetError::Unchanged)?
+    } else {
+        Vec::new()
+    };
     let record = |p: &Plan| p.record(now, by);
     write_pending(home, &record(&e.plan)).map_err(|source| ForgetError::Unchanged(FileError { path: pending_path.clone(), source }))?;
     step(Step::Rewrite);
@@ -3839,6 +3549,7 @@ fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Dura
         remove(p).map_err(at_file(p)).map_err(stopped)?;
     }
     e.plan.skipped = skipped(&dirs).saturating_sub(skipped_before);
+    drop(ops);
     drop(fences);
     // The vector index (ids and vectors, no text) under its own lock, which a rebuild holds while it
     // embeds: the fences are let go first, so no writer waits for that rebuild. Whether it holds an
@@ -3855,6 +3566,38 @@ fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Dura
         crate::vectors::refresh(&lessons);
     }
     Ok(plan)
+}
+
+/// By text, the operation locks (handoff/wal.rs `Op`) of the hand-offs whose operation logs the search
+/// found the phrase in (`hits`), taken in id order and held by the caller to the end of the erase; and
+/// `targets`' operation logs listed again under them: those hand-offs' logs as they are now (an
+/// operation that ended between the search and its lock closed its open log into a `.done` one, which
+/// the rewrite must reach), and no other hand-off's. A log the phrase was not found in is not
+/// rewritten, so a hand-off operation running meanwhile on another hand-off does not refuse the erase;
+/// what such an operation writes after the search is text written after the erase.
+///
+/// # Errors
+/// A lock that cannot be taken, or one an operation holds (`WouldBlock`): the erase changes nothing.
+fn lock_ops(home: &Path, targets: &mut Vec<Target>, hits: &[Hit]) -> Result<Vec<std::fs::File>, FileError> {
+    let ids: BTreeSet<String> = {
+        let logs: FxSet<&Path> = targets.iter().filter(|t| t.rule == Rule::Wal).map(|t| t.path.as_path()).collect();
+        hits.iter().filter(|h| logs.contains(h.path.as_path())).filter_map(|h| crate::handoff::op_log_id(&h.path)).map(str::to_string).collect()
+    };
+    let mut held = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let lock = crate::handoff::op_lock_path(home, id);
+        match crate::handoff::try_op_lock(home, id).map_err(at_file(&lock))? {
+            Some(f) => held.push(f),
+            None => return Err(FileError { path: lock, source: std::io::Error::new(std::io::ErrorKind::WouldBlock, "a hand-off operation holds it") }),
+        }
+    }
+    let at = targets.iter().position(|t| t.rule == Rule::Wal).unwrap_or(targets.len());
+    targets.retain(|t| t.rule != Rule::Wal);
+    let logs = crate::handoff::op_logs(home).into_iter().filter(|(id, _)| ids.contains(id));
+    let logs: Vec<Target> =
+        logs.map(|(_, path)| Target { path, rule: Rule::Wal, synced: false, by_hash: false, text: Searched::Json(&text::HANDOFFS) }).collect();
+    targets.splice(at..at, logs);
+    Ok(held)
 }
 
 /// Where a test's step runs in `apply_within` (`STEPS`): before the first rewrite, once `erasing.json`
@@ -4094,7 +3837,7 @@ pub fn main_text(collective: &str, home: &Path, cwd: &str, text: &str, apply_it:
             format!("  phrase: {:?}, case-insensitive (shown on this terminal only; borg writes it nowhere)", text.trim())
         } else if in_ids {
             "  phrase: not shown, but it is part of an id this output names (below), as the erase record names it".to_string()
-        } else if phrase.hit(HIDDEN.as_bytes()) || lines.iter().any(|l| phrase.hit(l.as_bytes())) {
+        } else if phrase.part_of(HIDDEN) || lines.iter().any(|l| phrase.part_of(l)) {
             "  phrase: not shown, but this output holds it (below: in a name, a path or borg's own words); borg writes it nowhere".to_string()
         } else {
             HIDDEN.to_string()
@@ -4415,7 +4158,8 @@ mod tests {
         write_pending(&home, &p.record(50, "ann@example.com")).unwrap();
         // Only the lessons rewritten, as a run killed then would leave them.
         let sets = Sets { lessons: p.lessons.keys().cloned().collect(), ..Sets::default() };
-        pass(&home.join("lessons.jsonl"), true, |l| judge(Rule::Lessons, l, &sets, (false, false), &mut Found::default())).unwrap();
+        pass(&home.join("lessons.jsonl"), true, |l| judge(Rule::Lessons, Searched::Json(&text::LESSON), l, &sets, (false, false), &mut Found::default()))
+            .unwrap();
         assert!(learn::Known::read(&home).holds(&episode("e1", "s1", 1000, "x")), "guarded while pending");
         let done = apply(&home, &["Lsec"], "bob@example.com", 99).unwrap();
         assert!(!done.is_empty());
@@ -4617,84 +4361,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(home.join("presence").join("s2.json")).unwrap(), other + "\n");
     }
 
-    /// By text, a presence prompt presence.rs cut through the phrase (only its start before the `…`) is
-    /// cleared too, though it does not hold the phrase whole; one cut elsewhere stays.
+    /// By text, a text borg cut through the phrase (a presence prompt, a statistics event's text) holds
+    /// only part of it and is not matched: no guess is made about a cut text. The dry run finds nothing
+    /// and lists cut texts out of reach; the same text holding the phrase whole is found.
     #[test]
-    fn a_presence_prompt_cut_through_the_phrase_is_cleared() {
-        let home = store("text-presence-cut");
-        put(
-            &home.join(crate::msg::FILE),
-            &[serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "all", "ms": 5,
-            "text": format!("the {PHRASE} ships")})
-            .to_string()],
-        );
-        let record = |session: &str, prompt: String| {
-            serde_json::json!({"session": session, "prompt": crate::presence::first_line(&prompt), "event": "prompt", "ms": 9}).to_string()
-        };
-        let through = record("s7", format!("{} {PHRASE} again", "x".repeat(94)));
-        let elsewhere = record("s8", format!("{} {PHRASE} again", "y".repeat(120)));
-        assert!(through.contains("Zebra…") && !through.contains(PHRASE), "{through}");
-        put(&home.join("presence").join("s7.json"), std::slice::from_ref(&through));
-        put(&home.join("presence").join("s8.json"), std::slice::from_ref(&elsewhere));
-        apply_text(&home, &Phrase::new("zebra project").unwrap(), "ann@example.com", 99).unwrap();
-        assert!(holding(&home, "Zebra").is_empty(), "{:?}", holding(&home, "Zebra"));
-        assert_eq!(std::fs::read_to_string(home.join("presence").join("s8.json")).unwrap(), elsewhere + "\n");
-    }
-
-    /// By text, a statistics event whose text stats.rs cut (`excerpt` at `FEED_CHARS`) through the phrase
-    /// (a message sent, msg.rs `send`) loses its text, though it does not hold the phrase whole; one cut
-    /// elsewhere keeps it, and the message itself goes.
-    #[test]
-    fn a_statistics_text_cut_through_the_phrase_is_cleared() {
-        let home = store("text-stats-cut");
-        let long = format!("{} TOKEN-abc123xyz", "x".repeat(137));
-        let message = serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "collective", "ms": 5, "text": long}).to_string();
-        put(&home.join(crate::msg::FILE), std::slice::from_ref(&message));
-        let event = |session: &str, text: String| {
-            serde_json::json!({"kind": crate::stats::MSG_SENT, "session": session, "ms": 9, "why": "tell",
-                "text": crate::stats::excerpt(&text, crate::stats::FEED_CHARS)})
-            .to_string()
-        };
-        let through = event("s7", format!("to collective: {long}"));
-        let elsewhere = event("s8", format!("to collective: {} TOKEN-abc123xyz", "y".repeat(200)));
-        assert!(through.contains("TOKEN-") && !through.contains("TOKEN-abc123xyz") && through.contains("…"), "{through}");
-        assert!(!elsewhere.contains("TOKEN"), "{elsewhere}");
-        append(&home.join("stats").join("events.jsonl"), &[through, elsewhere.clone()]);
-        apply_text(&home, &Phrase::new("token-abc123xyz").unwrap(), "ann@example.com", 99).unwrap();
-        assert!(holding(&home, "TOKEN-").is_empty(), "{:?}", holding(&home, "TOKEN-"));
-        let events = std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap();
-        assert!(events.lines().any(|l| l == elsewhere), "{events}");
-        assert!(events.contains(r#""session":"s7""#), "the event stays, without its text: {events}");
-    }
-
-    /// By text, the phrase found only in texts borg cut through it, a statistics event of a message
-    /// msg.rs dropped since and a presence prompt whose first line ends inside a one-line phrase, is
-    /// found: the dry run counts them, exits 0, and `--apply` clears both, the records staying.
-    #[test]
-    fn a_phrase_left_only_in_cut_texts_is_found_and_cleared() {
-        let home = store("text-cut-only");
+    fn a_text_cut_through_the_phrase_is_a_listed_limit() {
+        let home = store("text-cut");
         let event = serde_json::json!({"kind": crate::stats::MSG_SENT, "session": "s7", "ms": 9, "why": "tell",
             "text": crate::stats::excerpt(&format!("to collective: {} quokka alpha", "x".repeat(135)), crate::stats::FEED_CHARS)})
         .to_string();
         assert!(event.contains("quokka al") && !event.contains("quokka alpha"), "{event}");
         append(&home.join("stats").join("events.jsonl"), std::slice::from_ref(&event));
-        let presence =
-            serde_json::json!({"session": "s8", "prompt": crate::presence::first_line("please check quokka\nalpha ridge"), "event": "prompt", "ms": 9});
+        let presence = serde_json::json!({"session": "s8", "prompt": crate::presence::first_line(&format!("{} quokka alpha", "y".repeat(94))),
+            "event": "prompt", "ms": 9});
+        assert!(!presence.to_string().contains("quokka alpha"), "{presence}");
         put(&home.join("presence").join("s8.json"), &[presence.to_string()]);
         let phrase = Phrase::new("quokka alpha").unwrap();
         let p = plan_text(&home, &phrase);
-        let hits = p.hits.clone().unwrap();
-        assert_eq!(hits.iter().map(|h| (h.lines, h.cut)).collect::<Vec<_>>(), [(0, 1), (0, 1)], "{hits:?}");
+        assert_eq!(p.hits.as_deref().map(<[Hit]>::len), Some(0), "{:?}", p.hits);
         let (shown, code) = outcome(&p, "default", false);
-        assert_eq!(code, 0, "{shown:?}");
-        assert!(shown.iter().any(|l| l.contains("2 cut text(s) end in a start of it")), "{shown:?}");
-        assert!(!shown.iter().any(|l| l.contains("not found")), "{shown:?}");
-        let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
-        assert_eq!(outcome(&done, "default", true).1, 0);
-        assert!(holding(&home, "quokka").is_empty(), "{:?}", holding(&home, "quokka"));
-        let events = std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap();
-        assert!(events.contains(r#""session":"s7""#), "the event stays, without its text: {events}");
-        assert!(std::fs::read_to_string(home.join("presence").join("s8.json")).unwrap().contains(r#""session":"s8""#));
+        assert_eq!(code, 1, "{shown:?}");
+        assert!(shown.iter().any(|l| l.contains("a text borg cut short holds the phrase only when it holds it whole")), "{shown:?}");
+        let whole = serde_json::json!({"kind": crate::stats::MSG_SENT, "session": "s9", "ms": 9, "why": "tell", "text": "to collective: quokka alpha"});
+        append(&home.join("stats").join("events.jsonl"), &[whole.to_string()]);
+        assert_eq!(plan_text(&home, &phrase).hits.as_deref().map(<[Hit]>::len), Some(1));
     }
 
     /// The hooks' id-only state lines (`#borg-p`/`#borg-pf` propensities that hook.rs `tagged_p` needs for
@@ -5468,46 +5158,51 @@ mod tests {
         out
     }
 
-    /// The phrase matches case-insensitively, as it stands and as a JSON string holds it, and is shown by
-    /// nothing: its `Debug` and its errors hold none of it.
+    /// The phrase matches case-insensitively in a listed field (decoded) and in a plain-text line (as it
+    /// stands and as a JSON string holds it), and is shown by nothing: its `Debug` and its errors hold
+    /// none of it.
     #[test]
     fn the_phrase_matches_in_any_case_and_in_json_and_shows_nowhere() {
         let p = Phrase::new("  say \"Hi\" to ÄRGER ").unwrap();
-        assert!(p.hit("we SAY \"hi\" TO ärger".as_bytes()), "as it stands");
-        assert!(!p.hit(br#"{"text":"we say \"HI\" to \u00c4rger"}"#), "a \\u escape, which serde_json never writes, is not matched");
-        assert!(p.hit(r#"{"text":"we say \"HI\" to Ärger"}"#.as_bytes()), "as a JSON string holds it");
-        assert!(!p.hit(b"say hi to aerger"));
+        let message = Searched::Json(&text::MESSAGES);
+        assert!(p.held(Searched::Lines, "we SAY \"hi\" TO ärger".as_bytes()), "as it stands");
+        assert!(p.held(message, r#"{"text":"we SAY \"hi\" TO\tÄrger"}"#.as_bytes()), "a field is decoded, its escapes too");
+        assert!(!p.held(message, br#"{"text":"we say \"HI\" to \u00c4rger"}"#), "a \\u escape of a non-ASCII character, which serde_json never writes, is not");
+        assert!(p.held(Searched::Lines, r#"call {"text":"we say \"HI\" to Ärger"}"#.as_bytes()), "as a JSON string holds it");
+        assert!(!p.held(message, br#"{"text":"say hi to aerger"}"#));
         assert!(!format!("{p:?}").contains("Hi") && !format!("{p:?}").to_lowercase().contains("rger"), "{p:?}");
         assert_eq!(Phrase::new(" \n ").unwrap_err(), PhraseError::Empty);
-        assert_eq!(Phrase::new(" \u{1} ").unwrap_err(), PhraseError::Empty);
         assert!(!PhraseError::TooLong.to_string().contains("Hi"));
     }
 
     /// The whitespace inside a phrase matches any run of whitespace or control characters, as text or as
     /// a JSON string escapes it: a phrase spanning lines matches a text msg.rs flattened or stats.rs
-    /// collapsed, and its JSON line; other words between do not.
+    /// collapsed, and its JSON line; other words between do not, nor a word glued to either end.
     #[test]
     fn whitespace_inside_the_phrase_matches_any_whitespace() {
         let p = Phrase::new("ACME Corp\n  Berlin").unwrap();
-        for held in ["acme corp berlin", "ACME\tCorp   Berlin", r#"{"text":"ACME Corp\n  Berlin"}"#, r#"{"text":"acme\r\ncorp\u0001berlin"}"#] {
-            assert!(p.hit(held.as_bytes()), "{held}");
+        let message = Searched::Json(&text::MESSAGES);
+        for held in [
+            r#"{"text":"acme corp berlin"}"#,
+            r#"{"text":"ACME\tCorp   Berlin"}"#,
+            r#"{"text":"ACME Corp\n  Berlin"}"#,
+            r#"{"text":"acme\r\ncorp\u0001berlin"}"#,
+        ] {
+            assert!(p.held(message, held.as_bytes()), "{held}");
         }
-        for not in ["ACME Corp Munich", "ACMECorp Berlin", "ACME, Corp Berlin"] {
-            assert!(!p.hit(not.as_bytes()), "{not}");
+        for held in ["acme corp berlin", r#"Bash {"command":"ACME Corp\n  Berlin"}"#, r#"x {"t":"acme\r\ncorp\u0001berlin"}"#] {
+            assert!(p.held(Searched::Lines, held.as_bytes()), "{held}");
         }
-        assert!(p.cut_through("to all: ACME  Corp Ber…") && p.cut_through("to all: ACME …") && !p.cut_through("to all: ACME Corp Mun…"));
-        // A prompt's first line ends at any gap a line end typed inside the phrase falls on: after its
-        // first word or more, the phrase spanning lines or not.
-        assert!(p.first_line_of("see ACME corp") && p.first_line_of("see acme") && p.first_line_of("see ACME\tCorp  "));
-        assert!(!p.first_line_of("see Corp") && !p.first_line_of("see ACME Corp Munich") && !p.first_line_of(""));
-        let one = Phrase::new("quokka alpha").unwrap();
-        assert!(one.first_line_of(&crate::presence::first_line("please check quokka\nalpha ridge")) && !one.first_line_of("please check alpha"));
-        assert!(!Phrase::new("ACME").unwrap().first_line_of("see ACME"), "a one-word phrase no line end splits");
+        for not in ["ACME Corp Munich", "ACMECorp Berlin", "ACME, Corp Berlin", "XACME Corp Berlin", "ACME Corp Berliner"] {
+            assert!(!p.held(Searched::Lines, not.as_bytes()), "{not}");
+            assert!(!p.held(message, serde_json::json!({ "text": not }).to_string().as_bytes()), "{not}");
+        }
     }
 
     /// A phrase spanning lines, as pasted on stdin: the message sent with it (msg.rs flattens it to one
-    /// line), its `MSG_SENT` event (stats.rs collapses it), a session's task holding it across its lines
-    /// and the presence prompt showing its first line all lose it; the task's other lines stay.
+    /// line), its `MSG_SENT` event (stats.rs collapses it) and a session's task holding it across its lines
+    /// all lose it; the task's other lines stay. The presence prompt showing only its first line, a text
+    /// presence.rs cut, holds only part of it and stays (a documented limit).
     #[test]
     fn a_phrase_spanning_lines_is_erased_where_borg_flattened_it() {
         let home = store("text-lines");
@@ -5530,8 +5225,11 @@ mod tests {
             assert!(hits.iter().any(|h| h.path.ends_with(f)), "{f}: {hits:?}");
         }
         assert!(hits.iter().any(|h| h.path.ends_with("s7.task") && h.lines == 2), "{hits:?}");
+        assert!(!hits.iter().any(|h| h.path.ends_with("s7.json")), "a first line holding a part of it is no hit: {hits:?}");
         apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
-        assert!(holding(&home, "uokka").is_empty(), "{:?}", holding(&home, "uokka"));
+        let presence_file = home.join("presence").join("s7.json");
+        assert_eq!(holding(&home, "uokka"), std::slice::from_ref(&presence_file), "only the prompt's first line, a cut text, keeps a part");
+        assert_eq!(std::fs::read_to_string(&presence_file).unwrap(), presence.to_string() + "\n");
         assert_eq!(std::fs::read_to_string(home.join("state").join("s7.task")).unwrap(), "first, a word\nthe rest\n");
         let events = std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap();
         assert!(events.contains(r#""session":"s7""#), "the event stays, without its text: {events}");
@@ -5571,7 +5269,7 @@ mod tests {
         let shown = p.describe("default").join("\n");
         assert!(shown.contains("the phrase is in 4 line(s)") && shown.contains("episodes.jsonl: 1 line(s), of episode(s) e7"), "{shown}");
         assert!(!shown.to_lowercase().contains("zebra"), "the plan never shows the phrase: {shown}");
-        assert!(shown.contains("the phrase was searched for in every file this erase rewrites"), "{shown}");
+        assert!(shown.contains("the phrase was searched for in these fields alone"), "{shown}");
 
         let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
         assert!(done.lessons.contains_key("L7") && done.episodes.contains_key("e7"));
@@ -5616,7 +5314,8 @@ mod tests {
     /// A phrase in a message: the message goes here, and its hash in the team's record, which names no
     /// lesson and travels; a member that receives the record removes the same line, by its hash, writes
     /// only its own record and applies it once. An absorb's note holding it is cleared, the absorb
-    /// staying; the line it replaces goes on the member too. The team outcomes lose their line.
+    /// staying; the line it replaces goes on the member too. The team outcomes hold no text: never
+    /// searched, their line stays.
     #[test]
     fn a_phrase_in_a_message_is_erased_here_and_on_the_peer() {
         let here = store("text-message");
@@ -5625,7 +5324,7 @@ mod tests {
             serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "all", "ms": 5, "text": format!("the {PHRASE} ships friday")}).to_string();
         let other = serde_json::json!({"v": 1, "id": "m2", "kind": "tell", "by": "s2", "to": "all", "ms": 6, "text": KEEP}).to_string();
         let absorb = serde_json::json!({"id": "Lkeep", "kind": "absorb", "ms": 7, "by": "ann@example.com", "note": "zebra project wiki"}).to_string();
-        let team = serde_json::json!({"kind": "graded", "node": "n1", "lessons": ["Lkeep"], "ms": 8, "why": "zebra project"}).to_string();
+        let team = serde_json::json!({"kind": "graded", "s": "zebra project", "node": "n1", "lessons": ["Lkeep"], "ms": 8}).to_string();
         let lines = |home: &Path| {
             put(&home.join(crate::msg::FILE), &[said.clone(), other.clone()]);
             put(&home.join(crate::absorb::FILE), std::slice::from_ref(&absorb));
@@ -5637,15 +5336,16 @@ mod tests {
         assert!(p.lessons.is_empty() && p.episodes.is_empty(), "no lesson or episode holds it: {p:?}");
         let shown = p.describe("default").join("\n");
         assert!(shown.contains("append two records") && shown.contains("those hashes alone"), "{shown}");
-        assert!(p.out_of_reach.join("\n").contains("the hashes of the 3 synced line(s) it removes travel"), "{:?}", p.out_of_reach);
+        assert!(p.out_of_reach.join("\n").contains("the hashes of the 2 synced line(s) it removes travel"), "{:?}", p.out_of_reach);
         let reach = p.out_of_reach.join("\n");
         assert!(reach.contains("`mesh/presence.jsonl`") && reach.contains("the members' copies of this machine's drones' presence"), "{reach}");
         assert!(reach.contains("the members' own stores") && reach.contains("never the phrase: its own copies stay"), "{reach}");
         assert!(reach.contains("what can bring the phrase back here by sync"), "{reach}");
         apply_text(&here, &phrase, "ann@example.com", 99).unwrap();
-        assert_eq!(holding_phrase(&here), Vec::<PathBuf>::new());
+        let team_file = here.join(crate::outcome::TEAM_FILE);
+        assert_eq!(holding_phrase(&here), std::slice::from_ref(&team_file), "a team outcome's bookkeeping alone");
         assert_eq!(std::fs::read_to_string(here.join(crate::msg::FILE)).unwrap(), format!("{other}\n"), "the other message stays");
-        assert_eq!(std::fs::read_to_string(here.join(crate::outcome::TEAM_FILE)).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(&team_file).unwrap(), format!("{team}\n"));
         let held = crate::absorb::latest(&crate::absorb::path(&here), None);
         assert!(held.get("Lkeep").is_some_and(|r| r.absorbed() && r.note.is_none()), "absorbed still, its note gone: {held:?}");
         let records = std::fs::read_to_string(here.join(FILE)).unwrap();
@@ -5653,7 +5353,7 @@ mod tests {
         assert_eq!(carried.len(), 1, "{records}");
         let r = parse(carried[0]).unwrap();
         let hex = |l: &str| blake3::Hash::from_bytes(crate::mesh::line_hash(l)).to_hex().to_string();
-        let mut want = vec![hex(&said), hex(&absorb), hex(&team)];
+        let mut want = vec![hex(&said), hex(&absorb)];
         want.sort();
         assert_eq!((r.lessons.len(), r.hashes.iter().map(|h| h.to_string()).collect::<Vec<_>>()), (0, want));
 
@@ -5663,11 +5363,11 @@ mod tests {
         append(&peer.join(FILE), &[carried[0].to_string()]);
         let e = Erased::read(&peer);
         assert!(e.refuses(crate::msg::FILE, &said, &crate::mesh::line_hash(&said)), "the mesh refuses it from now on");
-        assert_eq!(e.unapplied().hashes.len(), 3);
+        assert_eq!(e.unapplied().hashes.len(), 2);
         assert!(e.any_unapplied());
         let applied = apply_received(&peer, "bob@example.com", 120).unwrap().expect("applied");
         assert!(applied.lessons.is_empty());
-        assert_eq!(holding_phrase(&peer), Vec::<PathBuf>::new(), "the member holds the phrase nowhere");
+        assert_eq!(holding_phrase(&peer), [peer.join(crate::outcome::TEAM_FILE)], "the member holds the phrase in no text");
         assert_eq!(std::fs::read_to_string(peer.join(crate::msg::FILE)).unwrap(), format!("{other}\n"));
         let records = std::fs::read_to_string(peer.join(FILE)).unwrap();
         assert_eq!(records.lines().filter(|l| travels(l, 120)).count(), 1, "the member's own record never travels: {records}");
@@ -5798,7 +5498,8 @@ mod tests {
         assert!(pending.text && p.lessons.contains_key("L7"), "{pending:?}");
         write_pending(&home, &pending).unwrap();
         let sets = Sets { lessons: p.lessons.keys().cloned().collect(), ..Sets::default() };
-        pass(&home.join("lessons.jsonl"), true, |l| judge(Rule::Lessons, l, &sets, (true, true), &mut Found::default())).unwrap();
+        pass(&home.join("lessons.jsonl"), true, |l| judge(Rule::Lessons, Searched::Json(&text::LESSON), l, &sets, (true, true), &mut Found::default()))
+            .unwrap();
         let read = Erased::read(&home);
         assert!(read.open && read.open_text && !read.any_unapplied(), "open, but not the mesh's to finish");
         assert!(stopped_line(&home, "c").is_some_and(|l| l.contains("--text")));
@@ -6121,15 +5822,6 @@ mod tests {
         assert!(!travels(&peer, 10), "a peer's mark is this machine's own");
     }
 
-    /// `Phrase::held` looks members and state kinds up by `binary_search`: every list is sorted.
-    #[test]
-    fn the_bookkeeping_lists_are_sorted() {
-        let rules = [Rule::Outcomes, Rule::Presence, Rule::Stats];
-        for list in [&BOOKKEEPING[..], &LEDGER_FILES[..]].into_iter().chain(rules.map(Rule::bookkeeping)) {
-            assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
-        }
-    }
-
     /// By text, the phrase is searched in the text a line holds, not in its bookkeeping: a customer's
     /// name that is part of a repo's name and an engineer's address, and a number inside a timestamp,
     /// take no lesson, episode, constraint, outcome or statistics event; found nowhere else, nothing
@@ -6204,15 +5896,17 @@ mod tests {
             assert_eq!(report("default", Ok(done), true, None), 1, "{phrase}");
         }
         // A state file of bookkeeping is never searched, but a line naming an erased id goes, as in any
-        // state file; with the phrase alone it is not even read.
-        assert_eq!(state_rule(&state.join("acme-s9.checked")), Rule::Ledger);
-        assert_eq!(state_rule(&state.join("acme-s9.where")), Rule::State);
+        // state file; with the phrase alone it stays.
+        assert_eq!(text::state_text(state_kind(&state.join("acme-s9.checked"))), Searched::None);
+        assert_eq!(text::state_text(state_kind(&state.join("acme-s9.where"))), Searched::Lines);
         let checked = std::fs::read(state.join("acme-s9.checked")).unwrap();
         let sets = Sets { lessons: [id.to_string()].into(), phrase: Some(Phrase::new("4826").unwrap()), ..Sets::default() };
-        assert!(matches!(judge(Rule::Ledger, checked.trim_ascii_end(), &sets, (false, false), &mut Found::default()), Edit::Drop));
-        let sets = Sets { phrase: Some(Phrase::new("4826").unwrap()), ..Sets::default() };
-        assert!(matches!(judge(Rule::Ledger, checked.trim_ascii_end(), &sets, (false, false), &mut Found::default()), Edit::Keep));
-        assert!(!Phrase::new("acme").unwrap().held(Rule::Ledger, b"/w/acme-portal") && Phrase::new("acme").unwrap().held(Rule::State, b"/w/acme-portal"));
+        assert!(matches!(judge(Rule::State, Searched::None, checked.trim_ascii_end(), &sets, (false, false), &mut Found::default()), Edit::Drop));
+        let sets = Sets { phrase: Some(Phrase::new("ab4826cd0e1f").unwrap()), ..Sets::default() };
+        assert!(matches!(judge(Rule::State, Searched::None, checked.trim_ascii_end(), &sets, (false, false), &mut Found::default()), Edit::Keep));
+        assert!(sets.phrase.as_ref().is_some_and(|p| p.held(Searched::Lines, checked.trim_ascii_end())), "in a plain-text file it is text");
+        let acme = Phrase::new("acme").unwrap();
+        assert!(!acme.held(Searched::None, b"/w/acme-portal") && acme.held(Searched::Lines, b"/w/acme-portal"));
         // A word that is bookkeeping in an outcome is text elsewhere: an episode's refused tool call (with
         // its input) is searched.
         let tool = Episode { rejected_tool: Some("Edit {\"new_string\":\"route 4826\"}".into()), ..episode("e7", "s7", 7000, "not there") };
@@ -6228,23 +5922,22 @@ mod tests {
         assert_eq!((lessons.lines, lessons.ids.iter().map(String::as_str).collect::<Vec<_>>()), (1, vec!["L6"]), "{hits:?}");
     }
 
-    /// A start of the phrase counts in a cut text or a prompt's first line only from `START_CHARS`
-    /// characters on and at a word's start: an event cut after one letter of it, or a prompt ending in a
-    /// word whose last letters spell its first word, is no hit; found nowhere else, the phrase is not
-    /// found, exits 1 and changes nothing.
+    /// The phrase matches only whole, at word boundaries: a text cut after a start of it, a prompt ending
+    /// in a word whose last letters spell its first word, or the phrase glued into a longer word, is no
+    /// hit; found nowhere else, the phrase is not found, exits 1 and changes nothing.
     #[test]
-    fn a_short_or_glued_start_of_the_phrase_is_no_cut_hit() {
-        let a = Phrase::new("a secret").unwrap();
-        let ta = Phrase::new("ta secret").unwrap();
-        assert!(!a.first_line_of("fix the bug in the data") && !ta.first_line_of("fix the bug in the data"), "a suffix of another word");
-        assert!(!a.first_line_of("keep a") && !ta.first_line_of("we keep ta"), "a start shorter than START_CHARS");
-        let corp = Phrase::new("acme corp berlin").unwrap();
-        assert!(corp.first_line_of("see acme") && corp.first_line_of("see (acme corp") && !corp.first_line_of("see xacme corp"), "at a word's start");
+    fn a_part_of_the_phrase_or_one_glued_to_a_word_is_no_hit() {
+        let message = Searched::Json(&text::MESSAGES);
+        let line = |t: &str| serde_json::json!({ "text": t }).to_string();
         let key = Phrase::new("nebula-key-77").unwrap();
-        assert!(!key.cut_through("please run n…") && !key.cut_through("please run neb…") && !key.cut_through("the xnebula…"));
-        assert!(key.cut_through("please run nebu…") && key.cut_through("token=nebula-k…") && key.cut_through("nebula-…"));
-        assert!(Phrase::new("ab").unwrap().cut_through("see ab…"), "a phrase shorter than START_CHARS counts whole");
-        assert!(Phrase::new("--key9").unwrap().cut_through("a--ke…"), "a phrase that starts with no letter or digit needs no word start");
+        for not in ["please run nebu…", "token=nebula-k…", "xnebula-key-77", "nebula-key-777", "nebula-key-77_b"] {
+            assert!(!key.held(message, line(not).as_bytes()) && !key.held(Searched::Lines, not.as_bytes()), "{not}");
+        }
+        for held in ["token=nebula-key-77", "(NEBULA-KEY-77)", "nebula-key-77…", "nebula-key-77-b"] {
+            assert!(key.held(message, line(held).as_bytes()) && key.held(Searched::Lines, held.as_bytes()), "{held}");
+        }
+        let ta = Phrase::new("ta secret").unwrap();
+        assert!(!ta.held(message, line("fix the data secret").as_bytes()) && ta.held(message, line("see ta secret.").as_bytes()));
 
         let home = store("text-short-start");
         let event = serde_json::json!({"kind": crate::stats::MSG_SENT, "session": "s7", "ms": 9, "why": "tell",
@@ -6265,6 +5958,489 @@ mod tests {
             let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
             assert_eq!(report("default", Ok(done), true, None), 1);
             assert_eq!(without_locks(snapshot(&home)), before, "nothing changed, no record written");
+        }
+    }
+
+    /// The canary of `--text` (text.rs): the phrase planted in every text field the allowlist lists, in
+    /// three spellings (as typed, in another case, with a gap JSON-escaped), across lines in a session's
+    /// context, beside decoys holding its words in bookkeeping alone (ids, a repo, an engineer, a check, a
+    /// session, a path, a decision key, a name, ledger state files) and a text presence.rs cut through it.
+    /// The dry run lists every planted file; `--apply` leaves no line outside the decoys with a word of
+    /// it, erases every lesson, episode and constraint whose own text held it in all versions, keeps the
+    /// lines a rule keeps for their ids and counts with their text emptied, keeps every decoy line and
+    /// bookkeeping file byte for byte, and a second `--apply` finds nothing.
+    #[test]
+    fn forget_text_reaches_every_text_field() {
+        use serde_json::json;
+        let home = temp("canary");
+        let n = std::cell::Cell::new(0usize);
+        // A text holding the phrase, each call in the next spelling.
+        let t = || {
+            let i = n.replace(n.get() + 1);
+            format!("about {} today", ["Zebra Quartz Harbor", "zebra QUARTZ harbor", "Zebra\nQuartz\u{1}Harbor"][i % 3])
+        };
+        // A plain-text line holding it: the third spelling JSON-escaped, as a refused call's input holds it.
+        let plain = || {
+            let i = n.replace(n.get() + 1);
+            ["see Zebra Quartz Harbor now", "see zebra QUARTZ harbor now", r#"Bash {"command":"echo Zebra\nQuartz\u0001Harbor"}"#][i % 3].to_string()
+        };
+        let with = |base: &str, key: &str, value: serde_json::Value| {
+            let mut v: serde_json::Value = serde_json::from_str(base).unwrap();
+            v[key] = value;
+            v.to_string()
+        };
+        let plain_lesson = |id: &str, version: u32| lesson(id, version, "keep the build green", &[]);
+        let ep = |id: &str, ms: i64, key: &str, value: serde_json::Value| {
+            with(&serde_json::to_string(&episode(id, "s-p", ms, "no, not like that")).unwrap(), key, value)
+        };
+        let state = home.join("state");
+        let (lessons, episodes, outcomes, events) =
+            (home.join("lessons.jsonl"), home.join("episodes.jsonl"), home.join("outcomes.jsonl"), home.join("stats").join("events.jsonl"));
+
+        // The decoys: the phrase's words in bookkeeping alone.
+        let decoy_lesson = with(
+            &with(&lesson("L-zebra-quartz-harbor", 1, KEEP, &["zebra-quartz-harbor-1"]), "repo", "Zebra Quartz Harbor".into()),
+            "engineers",
+            json!(["zebra.quartz.harbor@example.com"]),
+        );
+        let decoy_lister = lesson("Lother", 1, "prefer short functions", &["zebra-quartz-harbor-1"]);
+        let decoy_episode = with(
+            &with(&serde_json::to_string(&episode("zebra-quartz-harbor-1", "zebra-quartz-harbor", 9000, KEEP)).unwrap(), "repo", "Zebra Quartz Harbor".into()),
+            "engineer",
+            "zebra.quartz.harbor@example.com".into(),
+        );
+        let decoy_constraint = json!({"id": "c-k", "text": KEEP, "lesson": "L-zebra-quartz-harbor", "by": "zebra.quartz.harbor@example.com", "ms": 7,
+            "repo": "Zebra Quartz Harbor"})
+        .to_string();
+        let decoy_outcome = json!({"kind": "graded", "session": "zebra-quartz-harbor", "lessons": ["L-zebra-quartz-harbor"], "ms": 8,
+            "repo": "Zebra Quartz Harbor", "check": "zebraquartzharbor0123abcd", "reasons": ["fine"]})
+        .to_string();
+        let decoy_message =
+            json!({"v": 1, "id": "m9", "kind": "tell", "by": "zebra-quartz-harbor", "to": "all", "ms": 9, "re": "m-zebra-quartz-harbor", "text": KEEP})
+                .to_string();
+        let decoy_question = json!({"id": "q9", "question": KEEP, "decision_key": "dk-zebra-quartz-harbor"}).to_string();
+        let decoy_event = json!({"kind": crate::stats::CORRECTION, "session": "zebra-quartz-harbor", "ms": 9, "repo": "Zebra Quartz Harbor",
+            "engineer": "zebra.quartz.harbor@example.com", "text": KEEP})
+        .to_string();
+        let decoy_offer = json!({"kind": "offer", "id": "h0123456789ad", "session": "zebra-quartz-harbor", "node": "n1", "ms": 3, "note": "see the wiki",
+            "brief_head": "b", "repo": "Zebra Quartz Harbor"})
+        .to_string();
+        let decoy_lines = [
+            (lessons.clone(), decoy_lesson.clone()),
+            (lessons.clone(), decoy_lister.clone()),
+            (episodes.clone(), decoy_episode.clone()),
+            (home.join(crate::veto::FILE), decoy_constraint.clone()),
+            (outcomes.clone(), decoy_outcome.clone()),
+            (home.join(crate::msg::FILE), decoy_message.clone()),
+            (home.join("queen").join("queue.jsonl"), decoy_question.clone()),
+            (events.clone(), decoy_event.clone()),
+            (crate::handoff::log_path(&home), decoy_offer.clone()),
+        ];
+        let decoy_files: Vec<(PathBuf, Vec<String>)> = vec![
+            (home.join("names.json"), vec![json!({"zebra.quartz.harbor@example.com": "Zebra Quartz Harbor"}).to_string()]),
+            (
+                home.join(crate::outcome::TEAM_FILE),
+                vec![json!({"kind": "graded", "s": "zebra-quartz-harbor", "lessons": ["L-zebra-quartz-harbor"], "ms": 8, "node": "n1"}).to_string()],
+            ),
+            (
+                home.join("presence").join("zebra-quartz-harbor.json"),
+                vec![
+                    json!({"session": "zebra-quartz-harbor", "repo": "Zebra Quartz Harbor", "files": ["src/zebra quartz harbor.rs"], "prompt": KEEP,
+                    "event": "prompt", "ms": 9})
+                    .to_string(),
+                ],
+            ),
+            // A prompt presence.rs cut through the phrase holds only a part of it: a documented limit.
+            (home.join("presence").join("s-c.json"), vec![json!({"session": "s-c", "prompt": format!("{} Zebra Qua…", "y".repeat(80)), "ms": 9}).to_string()]),
+            (state.join("zebra-quartz-harbor.head"), vec![json!({"repo": "/w/Zebra Quartz Harbor", "head": "4826ab", "ms": 1}).to_string()]),
+            (state.join("zebra-quartz-harbor.wrote"), vec!["/w/Zebra Quartz Harbor/src/lib.rs".into()]),
+            (state.join("zebra-quartz-harbor.tests"), vec!["pass 1700000048260".into()]),
+        ];
+        for (path, lines) in &decoy_files {
+            put(path, lines);
+        }
+
+        // The plants, by file, each with the decoys of its file.
+        let planted = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let plant = |path: PathBuf, mut lines: Vec<String>| {
+            lines.extend(decoy_lines.iter().filter(|(p, _)| *p == path).map(|(_, l)| l.clone()));
+            put(&path, &lines);
+            planted.borrow_mut().push(path);
+        };
+        let lesson_plants = vec![
+            with(&plain_lesson("Lq", 1), "question", t().into()),
+            with(&plain_lesson("Ls", 1), "situations", json!(["on a release", t()])),
+            with(&plain_lesson("Lc", 1), "consequence", t().into()),
+            plain_lesson("Lh", 1),
+            with(&plain_lesson("Lh", 2), "history", json!([{"question": "older", "notes": [t()]}])),
+            with(&plain_lesson("Lo", 1), "overrides", t().into()),
+            with(&plain_lesson("Lf", 1), "facets", json!([t()])),
+            with(&plain_lesson("Lsc", 1), "scope", json!(["billing", t()])),
+            with(&plain_lesson("Ldq", 1), "decision_question", t().into()),
+            lesson("Lfe", 1, "keep codenames out of commits", &["Ec"]),
+        ];
+        plant(home.join("lessons.jsonl.bak-1"), vec![lesson_plants[0].clone(), decoy_lesson.clone()]);
+        plant(lessons.clone(), lesson_plants);
+        plant(home.join(crate::reach::PERSONAL_FILE), vec![with(&plain_lesson("Lpers", 1), "question", t().into())]);
+        let regret = |k: usize| {
+            let mut r = json!({"decision_task": "x", "decision_proposal": "x", "fix_subject": "x", "diff": "x", "fix_why": "x"});
+            let key = ["decision_task", "decision_proposal", "fix_subject", "diff", "fix_why"][k];
+            r[key] = t().into();
+            r
+        };
+        plant(
+            episodes.clone(),
+            vec![
+                ep("Et", 7001, "task", t().into()),
+                ep("Ea", 7002, "agent", t().into()),
+                ep("Ec", 7003, "correction", t().into()),
+                ep("Er", 7004, "rejected_tool", format!("Edit {}", json!({"new_string": t()})).into()),
+                ep("Eg0", 7010, "regret", regret(0)),
+                ep("Eg1", 7011, "regret", regret(1)),
+                ep("Eg2", 7012, "regret", regret(2)),
+                ep("Eg3", 7013, "regret", regret(3)),
+                ep("Eg4", 7014, "regret", regret(4)),
+            ],
+        );
+        plant(home.join(learn::candidates::FILE), vec![with(&ep("Ecand", 7020, "correction", t().into()), "kind", learn::candidates::KIND.into())]);
+        plant(
+            home.join(crate::veto::FILE),
+            vec![json!({"id": "c-p", "text": t(), "lesson": "Lnone", "by": "ann@example.com", "ms": 7, "repo": "app"}).to_string()],
+        );
+        let excerpt = |key: &str, value: serde_json::Value| {
+            with(
+                &json!({"kind": "excerpt", "session": "s-r", "commit": "", "repo": "app", "episodes": [], "task": "t", "proposal": "p", "ms": 8}).to_string(),
+                key,
+                value,
+            )
+        };
+        let link = |side: &str, key: &str| {
+            let mut v = json!({"kind": "regress", "commit": "", "fix": "c6", "decision": {"session": "s-r", "task": "x", "subject": "y"},
+                "fixed": {"session": "s-r", "task": "x", "subject": "y"}, "files": []});
+            v[side][key] = t().into();
+            v.to_string()
+        };
+        plant(
+            home.join(REASONING),
+            vec![
+                excerpt("task", t().into()),
+                excerpt("proposal", t().into()),
+                excerpt("fixed_by", json!([{"commit": "c9", "task": t()}])),
+                excerpt("fixes", json!([{"commit": "c8", "task": t()}])),
+                link("decision", "task"),
+                link("decision", "subject"),
+                link("fixed", "task"),
+                link("fixed", "subject"),
+            ],
+        );
+        plant(home.join("cues.jsonl"), vec![json!({"id": "Lk0", "version": 1, "key": "k", "cues": [{"kind": "prompt", "text": t()}], "ms": 3}).to_string()]);
+        plant(
+            outcomes.clone(),
+            vec![
+                json!({"kind": "asked_then_changed", "session": "s-o", "lessons": ["Lk0", "Lk1"], "ms": 5, "repo": "app", "reasons": [t(), "fine"], "judge": 3})
+                    .to_string(),
+                json!({"kind": "graded", "session": "s-o", "lessons": ["Lk0", "Lk1"], "ms": 6, "repo": "app", "whys": ["fine", t()], "check": "c1"}).to_string(),
+                json!({"kind": "graded", "session": "s-o", "lessons": ["Lk0"], "ms": 7, "repo": "app", "moves": ["split the module", t()], "check": "c2"})
+                    .to_string(),
+            ],
+        );
+        let handoff_message = |key: &str| {
+            let mut v = json!({"v": 1, "id": format!("m-{key}"), "kind": "handoff", "by": "s-m", "to": "all", "ms": 6,
+                "event": {"kind": "offer", "id": "h0123456789ab", "note": "n", "brief_head": "b", "why": ""}});
+            v["event"][key] = t().into();
+            v.to_string()
+        };
+        plant(
+            home.join(crate::msg::FILE),
+            vec![
+                json!({"v": 1, "id": "m1", "kind": "tell", "by": "s-m", "to": "all", "ms": 5, "text": t()}).to_string(),
+                handoff_message("note"),
+                handoff_message("brief_head"),
+                handoff_message("why"),
+            ],
+        );
+        plant(home.join(crate::absorb::FILE), vec![json!({"id": "Lk0", "kind": "absorb", "ms": 7, "by": "ann@example.com", "note": t()}).to_string()]);
+        plant(
+            home.join("queen").join("queue.jsonl"),
+            vec![
+                json!({"id": "q1", "question": t()}).to_string(),
+                json!({"id": "q2", "question": "q", "options": [t(), "no"]}).to_string(),
+                json!({"id": "q3", "question": "q", "default": t()}).to_string(),
+                json!({"id": "q4", "question": "q", "evidence": [t()]}).to_string(),
+                json!({"id": "q5", "question": "q", "answer": t()}).to_string(),
+                json!({"id": "q6", "question": "q", "dismissed": t()}).to_string(),
+                json!({"id": "q7", "question": "q", "payload": {"task": {"text": t()}}}).to_string(),
+            ],
+        );
+        plant(home.join("steer").join("inbox.jsonl"), vec![json!({"text": t(), "sig": "x"}).to_string()]);
+        plant(crate::mesh::dir(&home).join("directives.jsonl"), vec![json!({"text": t(), "sig": "x"}).to_string()]);
+        plant(
+            crate::mesh::dir(&home).join("quarantine.jsonl"),
+            vec![
+                with(&plain_lesson("Lqq", 1), "question", t().into()),
+                json!({"v": 1, "id": "m7", "kind": "tell", "by": "s-m", "to": "all", "ms": 5, "text": t()}).to_string(),
+            ],
+        );
+        // The statistics through their writer: the text of each kind that holds one, and the why of a
+        // dismissal and a review finding.
+        for kind in [
+            crate::stats::CORRECTION,
+            crate::stats::VETO,
+            crate::stats::QUEEN_ANSWERED,
+            crate::stats::MSG_SENT,
+            crate::stats::MSG_DELIVERED,
+            crate::stats::REVIEW_FINDING,
+        ] {
+            crate::stats::count(&home, kind, "s-st", |e| e.text = t());
+        }
+        crate::stats::count(&home, crate::stats::REVIEW_FINDING, "s-st", |e| e.why = t());
+        crate::stats::count(&home, crate::stats::QUEEN_DISMISSED, "s-st", |e| e.why = t());
+        append(&events, std::slice::from_ref(&decoy_event));
+        planted.borrow_mut().push(events.clone());
+        plant(home.join("stats").join("backfill.jsonl"), vec![json!({"kind": crate::stats::CORRECTION, "session": "s-st", "ms": 3, "text": t()}).to_string()]);
+        plant(home.join("presence").join("s-p.json"), vec![json!({"session": "s-p", "prompt": t(), "event": "prompt", "ms": 9}).to_string()]);
+        let offer = |key: &str| {
+            let mut v = json!({"kind": "offer", "id": "h0123456789ab", "session": "s-h", "node": "n1", "ms": 1, "note": "", "brief_head": "b"});
+            v[key] = t().into();
+            v.to_string()
+        };
+        plant(
+            crate::handoff::log_path(&home),
+            vec![offer("note"), offer("brief_head"), json!({"kind": "abort", "id": "h0123456789ab", "session": "s-h", "ms": 2, "why": t()}).to_string()],
+        );
+        plant(crate::handoff::mesh_log_path(&home), vec![json!({"kind": "offer", "id": "h0123456789ab", "node": "n2", "ms": 1, "note": t()}).to_string()]);
+        let wal = crate::handoff::wal_dir(&home);
+        plant(wal.join("h0123456789ab.wal"), vec![json!({"op": "o1", "step": "offer", "note": t(), "brief_head": "b"}).to_string()]);
+        plant(wal.join("h0123456789ab.1.done"), vec![json!({"op": "o0", "step": "abort", "why": t()}).to_string()]);
+        plant(
+            crate::handoff::fences_path(&home),
+            vec![json!({"id": "h0123456789ab", "session": "s-h", "root": "/w/app", "claim": "c", "say": t()}).to_string()],
+        );
+        let swept = |key: &str, value: serde_json::Value| {
+            let mut v = json!({"session": "s-w", "harness": "claude", "path": "/t", "offset": 1, "before": 0,
+                "carry": {"cwd": "/w/app", "version": "1", "task": ["", ""], "said": ["", ""], "calls": []}});
+            v["carry"][key] = value;
+            v.to_string()
+        };
+        plant(state.join("s-w1.swept"), vec![swept("task", json!([t(), "h"]))]);
+        plant(state.join("s-w2.swept"), vec![swept("said", json!([t(), "h"]))]);
+        plant(state.join("s-w3.swept"), vec![swept("denied", json!([t(), "Bash", "h"]))]);
+        plant(state.join("s-w4.swept"), vec![swept("calls", json!([["c1", {"input": {"command": t()}}]]))]);
+        plant(state.join("s-j.job.next"), vec![json!({"message": t(), "proposal": "p", "scope": "s", "cwd": "/w/app"}).to_string()]);
+        plant(state.join("s-j.job.c1"), vec![json!({"message": "m", "proposal": t(), "scope": "s"}).to_string()]);
+        plant(state.join("s-j.job.c1.123"), vec![json!({"message": "m", "proposal": "p", "scope": t()}).to_string()]);
+        // A session's plain-text state: a prompt typed across two lines, and one line per file.
+        plant(state.join("s-p.ctx"), vec!["the plan for Zebra Quartz".into(), "Harbor is late".into(), "#borg-asked Lk0".into()]);
+        for kind in ["prompts", "lastprompt", "task", "where", "turn", "edits", "denied", "first-task", "hive-plan"] {
+            plant(state.join(format!("s-p.{kind}")), vec![plain()]);
+        }
+        crate::notes::remember_proposal(&state, "s-p", &plain());
+        planted.borrow_mut().push(state.join("s-p.proposal"));
+        plant(home.join(crate::listen::DIR).join("s-l.log"), vec![plain()]);
+        let plan_json = json!([{"id": "Lk0", "repo": "app", "question": t(), "reach": "repo", "confident": true, "why": "w"}]);
+        std::fs::write(home.join(REACH_PLAN), serde_json::to_string_pretty(&plan_json).unwrap()).unwrap();
+        planted.borrow_mut().push(home.join(REACH_PLAN));
+
+        let before = snapshot(&home);
+        let phrase = Phrase::new("Zebra Quartz Harbor").unwrap();
+        let p = plan_text(&home, &phrase);
+        assert_eq!(snapshot(&home), before, "the dry run changes nothing");
+        let hits = p.hits.clone().unwrap();
+        for f in planted.borrow().iter() {
+            assert!(hits.iter().any(|h| h.path == *f), "{} not found: {hits:?}", f.display());
+        }
+        for (f, _) in &decoy_files {
+            assert!(!hits.iter().any(|h| h.path == *f), "a decoy file is no hit: {}", f.display());
+        }
+        let ctx = hits.iter().find(|h| h.path.ends_with("s-p.ctx")).unwrap();
+        assert_eq!(ctx.lines, 2, "both lines of the prompt typed across them");
+
+        let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        let mut erased: Vec<&str> = done.lessons.keys().map(String::as_str).collect();
+        erased.sort_unstable();
+        assert_eq!(
+            erased,
+            ["Lc", "Ldq", "Lf", "Lfe", "Lh", "Lo", "Lpers", "Lq", "Ls", "Lsc"],
+            "every lesson whose own text held it, and the one learned from Ec"
+        );
+        let mut eps: Vec<&str> = done.episodes.keys().map(String::as_str).collect();
+        eps.sort_unstable();
+        assert_eq!(eps, ["Ea", "Ec", "Ecand", "Eg0", "Eg1", "Eg2", "Eg3", "Eg4", "Er", "Et"]);
+        assert!(done.constraints.contains("c-p"), "{:?}", done.constraints);
+
+        // No line outside the decoys holds a word of the phrase, in any spelling; the decoys are byte for
+        // byte as they were.
+        let decoy_text: HashSet<&str> = decoy_lines.iter().map(|(_, l)| l.as_str()).collect();
+        let after = snapshot(&home);
+        for (path, bytes) in &after {
+            if let Some((_, lines)) = decoy_files.iter().find(|(p, _)| p == path) {
+                assert_eq!(String::from_utf8_lossy(bytes), lines.iter().map(|l| format!("{l}\n")).collect::<String>(), "{}", path.display());
+                continue;
+            }
+            for l in String::from_utf8_lossy(bytes).lines().filter(|l| !decoy_text.contains(l)) {
+                assert!(!l.to_lowercase().contains("quartz"), "{}: {l}", path.display());
+            }
+        }
+        for (path, line) in &decoy_lines {
+            assert!(std::fs::read_to_string(path).unwrap().lines().any(|l| l == line), "{}: {line}", path.display());
+        }
+        // The lines a rule keeps for their ids and counts stay, without the text.
+        let outcome_lines = std::fs::read_to_string(&outcomes).unwrap();
+        assert!(outcome_lines.contains(r#""reasons":["","fine"]"#) && outcome_lines.contains(r#""whys":["fine",""]"#), "{outcome_lines}");
+        assert!(outcome_lines.contains(r#""moves":["split the module"]"#), "{outcome_lines}");
+        let event_lines = std::fs::read_to_string(&events).unwrap();
+        assert_eq!(event_lines.lines().filter(|l| l.contains(r#""session":"s-st""#)).count(), 8, "every event stays: {event_lines}");
+        let presence = std::fs::read_to_string(home.join("presence").join("s-p.json")).unwrap();
+        assert!(presence.contains(r#""prompt":"""#) && presence.contains(r#""session":"s-p""#), "{presence}");
+        let held = crate::absorb::latest(&crate::absorb::path(&home), None);
+        assert!(held.get("Lk0").is_some_and(|r| r.absorbed() && r.note.is_none()), "absorbed still, its note gone: {held:?}");
+        let log = std::fs::read_to_string(crate::handoff::log_path(&home)).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("h0123456789ab")).count(), 3, "the hand-off goes on, without the words: {log}");
+        assert_eq!(std::fs::read_to_string(state.join("s-p.ctx")).unwrap(), "#borg-asked Lk0\n", "a hook's marker of ids stays");
+        let w4 = std::fs::read_to_string(state.join("s-w4.swept")).unwrap();
+        assert!(w4.contains(r#""carry":{}"#), "{w4}");
+        assert!(!home.join(REACH_PLAN).exists());
+
+        // Again: found nowhere, nothing changes.
+        let without_locks = |m: BTreeMap<PathBuf, Vec<u8>>| m.into_iter().filter(|(p, _)| !is_lock(p)).collect::<BTreeMap<_, _>>();
+        let settled = without_locks(snapshot(&home));
+        let again = apply_text(&home, &phrase, "ann@example.com", 100).unwrap();
+        assert_eq!(again.hits, Some(Vec::new()));
+        assert_eq!(without_locks(snapshot(&home)), settled);
+    }
+
+    /// By text, a hand-off's operation log is rewritten only under its operation lock: while a hand-off
+    /// operation holds it, `--apply` changes nothing (no record, no rewrite); once it is let go, the log
+    /// loses the words and keeps its steps.
+    #[test]
+    fn a_running_hand_off_operation_leaves_its_log_and_the_store_unchanged() {
+        let home = store("text-wal");
+        let wal = crate::handoff::wal_dir(&home).join("h0123456789ab.wal");
+        put(&wal, &[serde_json::json!({"op": "o1", "step": "offer", "note": format!("the {PHRASE} brief"), "brief_head": "b"}).to_string()]);
+        put(
+            &home.join(crate::msg::FILE),
+            &[serde_json::json!({"v": 1, "id": "m1", "kind": "tell", "by": "s2", "to": "all", "ms": 5, "text": PHRASE}).to_string()],
+        );
+        let without_locks = |m: BTreeMap<PathBuf, Vec<u8>>| m.into_iter().filter(|(p, _)| !is_lock(p)).collect::<BTreeMap<_, _>>();
+        let phrase = Phrase::new(PHRASE).unwrap();
+        let held = crate::handoff::try_op_lock(&home, "h0123456789ab").unwrap().unwrap();
+        let before = without_locks(snapshot(&home));
+        let err = apply_text(&home, &phrase, "ann@example.com", 99).unwrap_err();
+        assert!(matches!(&err, ForgetError::Unchanged(f) if f.path.ends_with("h0123456789ab.op.lock")), "{err:?}");
+        assert_eq!(without_locks(snapshot(&home)), before, "nothing changed");
+        drop(held);
+        apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        let log = std::fs::read_to_string(&wal).unwrap();
+        assert!(log.contains(r#""step":"offer""#) && log.contains(r#""note":"""#) && !log.contains("Zebra"), "{log}");
+    }
+
+    /// By text, only the hand-offs whose operation logs hold the phrase are locked: another hand-off's
+    /// running operation does not refuse the erase, and its log is not rewritten. A log the search found
+    /// open and an operation closed before the lock (`<id>.wal` now `<id>.<n>.done`) is the one rewritten.
+    #[test]
+    fn only_the_hand_offs_holding_the_phrase_are_locked_and_listed_again() {
+        let home = temp("text-ops");
+        let wal = crate::handoff::wal_dir(&home);
+        let (found, other) = ("h0123456789ab", "h0123456789ac");
+        put(&wal.join(format!("{found}.wal")), &[serde_json::json!({"op": "o1", "step": "offer", "note": format!("the {PHRASE} brief")}).to_string()]);
+        put(&wal.join(format!("{other}.wal")), &[serde_json::json!({"op": "o2", "step": "offer", "note": "unrelated"}).to_string()]);
+        let phrase = Phrase::new(PHRASE).unwrap();
+        let mut ts = targets(&home);
+        let hits = search(&home, &ts, &phrase).unwrap();
+        // The operation running on the found hand-off ends meanwhile: its log is closed.
+        std::fs::rename(wal.join(format!("{found}.wal")), wal.join(format!("{found}.0.done"))).unwrap();
+        let busy = crate::handoff::try_op_lock(&home, other).unwrap().unwrap();
+        let held = lock_ops(&home, &mut ts, &hits).unwrap();
+        assert_eq!(held.len(), 1);
+        let logs: Vec<&Path> = ts.iter().filter(|t| t.rule == Rule::Wal).map(|t| t.path.as_path()).collect();
+        assert_eq!(logs, [wal.join(format!("{found}.0.done")).as_path()]);
+        drop(held);
+        let done = apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        assert!(done.files.iter().any(|(f, _)| f.ends_with(format!("{found}.0.done"))), "{done:?}");
+        assert!(!std::fs::read_to_string(wal.join(format!("{found}.0.done"))).unwrap().contains("Zebra"));
+        drop(busy);
+    }
+
+    /// A plain-text state line just above the phrase (a hook's marker of ids, another prompt) stays
+    /// byte for byte, whether the phrase starts its line or spans two from a line's start, and is no
+    /// hit; a match through a marker of ids takes neither line.
+    #[test]
+    fn the_line_above_a_phrase_stays() {
+        let home = temp("text-above");
+        let state = home.join("state");
+        put(&state.join("s9.ctx"), &["#borg-asked L1 L2".into(), "Zebra Project is late".into(), "#borg-p L1 3".into()]);
+        put(
+            &state.join("s9.prompts"),
+            &["an unrelated prompt".into(), "Zebra Project is late".into(), "another one".into(), "Zebra".into(), "Project again".into()],
+        );
+        put(&state.join("s9.where"), &["#borg-asked Zebra".into(), "Project is late".into()]);
+        let phrase = Phrase::new(PHRASE).unwrap();
+        let p = plan_text(&home, &phrase);
+        let hits = p.hits.clone().unwrap();
+        let lines = |f: &str| hits.iter().find(|h| h.path.ends_with(f)).map_or(0, |h| h.lines);
+        assert_eq!((lines("s9.ctx"), lines("s9.prompts"), lines("s9.where")), (1, 3, 0), "{hits:?}");
+        apply_text(&home, &phrase, "ann@example.com", 99).unwrap();
+        assert_eq!(std::fs::read_to_string(state.join("s9.ctx")).unwrap(), "#borg-asked L1 L2\n#borg-p L1 3\n");
+        assert_eq!(std::fs::read_to_string(state.join("s9.prompts")).unwrap(), "an unrelated prompt\nanother one\n");
+        assert_eq!(std::fs::read_to_string(state.join("s9.where")).unwrap(), "#borg-asked Zebra\nProject is late\n");
+    }
+
+    /// The allowlist and the rules agree on what a hit does (text.rs `Act`): for every file the search
+    /// reads as JSON, a line holding the phrase in any one of its listed fields goes (`Erase`, `Drop`) or
+    /// stays without it (`Clear`) as its rule passes it, and a line of a shape that erases its owner
+    /// names that owner's id. Every shape but the reach plan's (deleted whole) is some file's.
+    #[test]
+    fn every_searched_file_does_what_its_shape_says() {
+        use serde_json::{Map, Value, json};
+        let home = temp("text-acts");
+        let state = home.join("state");
+        let wal = crate::handoff::wal_dir(&home).join("h0123456789ab.wal");
+        for p in [state.join("s1.swept"), state.join("s1.job.next"), home.join("presence").join("s1.json"), wal] {
+            put(&p, &[]);
+        }
+        let phrase = Phrase::new("Zebra Quartz Harbor").unwrap();
+        let sets = Sets { phrase: Some(phrase.clone()), ..Sets::default() };
+        let mut seen: Vec<&str> = Vec::new();
+        for t in targets(&home).iter().filter(|t| t.rule != Rule::Leftover) {
+            let Searched::Json(shape) = t.text else { continue };
+            seen.push(shape.files);
+            for field in shape.fields {
+                let mut v = Value::from("about Zebra Quartz Harbor");
+                for seg in field.path.iter().rev() {
+                    v = match *seg {
+                        "**" => v,
+                        "*" => json!([v]),
+                        n if n.bytes().all(|b| b.is_ascii_digit()) => {
+                            let mut items = vec![Value::from("x"); n.parse::<usize>().unwrap()];
+                            items.push(v);
+                            Value::Array(items)
+                        }
+                        key => Value::Object(Map::from_iter([(key.to_string(), v)])),
+                    };
+                }
+                let Value::Object(members) = v else { panic!("{}: {:?}", shape.files, field.path) };
+                let mut line = json!({"id": "X1", "session": "s1", "ms": 1});
+                for (k, x) in members {
+                    line[k] = x;
+                }
+                if let Some(kind) = field.kinds.first() {
+                    line["kind"] = (*kind).into();
+                }
+                let line = line.to_string();
+                let edit = judge(t.rule, t.text, line.as_bytes(), &sets, (t.synced, t.by_hash), &mut Found::default());
+                let what = format!("{} {:?} ({:?}): {line}", shape.files, field.path, t.rule);
+                match shape.act {
+                    text::Act::Clear => assert!(matches!(&edit, Edit::Put(s) if !phrase.part_of(s) && s.contains("\"X1\"")), "{what}: {edit:?}"),
+                    text::Act::Drop | text::Act::Erase(_) => assert!(matches!(edit, Edit::Drop), "{what}: {edit:?}"),
+                    text::Act::Delete => panic!("only the reach plan is deleted whole: {what}"),
+                }
+                if let Some(o) = shape.erases() {
+                    assert_eq!(owner(o, line.as_bytes()).as_deref(), Some("X1"), "{what}");
+                }
+            }
+        }
+        for s in text::SHAPES.iter().filter(|s| s.act != text::Act::Delete) {
+            assert!(seen.contains(&s.files), "no file of {}", s.files);
         }
     }
 }

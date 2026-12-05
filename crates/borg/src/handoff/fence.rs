@@ -53,7 +53,8 @@ pub(crate) struct Fence<'a> {
     pub say: Cow<'a, str>,
 }
 
-fn path(home: &Path) -> PathBuf {
+/// `<store>/handoff/fences.jsonl`: the fenced sessions and their refusals.
+pub(crate) fn path(home: &Path) -> PathBuf {
     wal::dir(home).join("fences.jsonl")
 }
 

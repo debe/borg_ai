@@ -329,8 +329,11 @@ same file in `BORG_STATE` when that lies outside the store) for its whole rewrit
 a file the erase changes takes the fence around its write, so nothing borg writes meanwhile is lost or
 brings erased text back. The messages take no fence: an erase, like the mesh's quarantine, rewrites
 `messages.jsonl` under the log's own lock, so a writer of messages (a hook's acknowledgement too) waits
-only for that one file's rewrite. The hand-off log and removals take no fence, so an erase never holds
-them up. The mesh's synced logs that the quarantine rewrites (the statistics rollups) and those an
+only for that one file's rewrite. The hand-off files take no fence either: an erase by text rewrites
+the hand-off log, the members' hand-off events and the fences' refusals under each file's own lock, and
+a hand-off's operation logs under that hand-off's operation lock; a hand-off operation running on one
+the phrase is in stops the erase before it changes anything (run it again once the operation is done).
+Removals take no fence, so an erase never holds them up. The mesh's synced logs that the quarantine rewrites (the statistics rollups) and those an
 erase by hash or text rewrites (the team outcomes, the absorbs) take it, so their writers wait for an
 erase too:
 
@@ -387,7 +390,8 @@ Learning, the transcript sweep, `borg assimilate`, the regret links of git histo
 findings and delivery consult it: an erased episode read again from a transcript, a fix link or a
 workflow's log is not captured, and an erased lesson that arrives again is never delivered.
 An erase that stops midway leaves `erasing.json`; it guards the same way, and a run again finishes it
-(an erase by text: only the same command again, [By text](#by-text)).
+(an erase by text: the lines it found by the phrase alone need the same command again,
+[By text](#by-text)).
 
 **Replay.** The erase rewrites the outcome log, so the checks logged before it name bytes that are
 gone. `borg debug select` counts them as before an erase, like imported records, and does not fail
@@ -400,61 +404,80 @@ borg memory forget --text -           # type the phrase, then Ctrl-D: a dry run
 borg memory forget --text - --apply   # erase it
 ```
 
-`--text` searches for a phrase in every file an erase rewrites, and in the team outcomes, the messages
-and the absorbs, one pass per file. The match ignores case (Unicode case folding: `Vault` matches
-`vault`, `ÄRGER` matches `ärger`) and finds the phrase as written and as a JSON line stores it, with
-quotes and line ends escaped. Whitespace inside the phrase matches any whitespace: a line end, a tab or
-a run of spaces between two words matches any run of them, so a phrase spanning lines is found in a
-message or a statistics event, which keep a text on one line with single spaces, and in a session's
-task, which keeps the prompt's line ends (each line holding part of it goes). The phrase is searched
-in the text a line holds: a lesson's question, situations and consequence, an episode's correction,
-task and agent text, a message, a reason, a note, every text field. Borg's bookkeeping inside a line
-is not searched: ids and the ids a line lists (an outcome's too), an engineer's email address, a
-drone's label, a node, a collective, a repo's name, a session, a directory or path, hashes, check ids,
-commits, dates, and the kinds and other words borg picks from a fixed set (an outcome's route and its
-reason), nor any field name or number. So a customer's name that is also part of a repo's name, or a
-colleague's name in their email address, takes only the lines whose text holds it (the lesson stays,
-its repo's name with it), and a number is not found inside a timestamp, an id or a hash; such a name or
-number stays where it is bookkeeping. Text a tool call, a model or a reviewer wrote is searched: an
-episode's refused tool call (its input) and a statistics event's reason (a review finding's category).
-A line of plain text (most of a session's state) is searched whole, the paths, commands and repo names
-the session touched included, so such a line goes from the session's state too. A session's state files
-of bookkeeping alone are not searched: its working marks, test runs and start, the paths it wrote, the
-stores `borg correct` recorded into, and its detached checks' count and result. A lesson, episode or constraint whose own line holds the phrase in its text is erased
-whole, as if you had named its id, with everything that takes along (a lesson's episodes, an episode's
-lessons). Every other line holding it goes; where borg keeps a line for its ids and counts, the line
-loses only the text that holds it: an outcome's reasons and whys, a statistics event's text, a
-session's presence prompt, an absorb's note (the lesson stays absorbed). Such a line that still holds
-the phrase in another text field goes whole. Borg cuts a presence prompt at 100 characters and a statistics
-event's text (a message sent, say) at 160, and marks the cut with `…`; when the cut runs through the
-phrase, only its start is left, and such a text loses it too: every one that ends in `…` right after a
-start of the phrase of at least 4 characters (all of a shorter phrase) that begins a word (at the
-text's start, or after a space or punctuation), also when that start began other words. A presence
-prompt shows only a prompt's first line, so when a line end falls inside the phrase (a phrase spanning
-lines, or one typed across a line end), a presence prompt ending in its first words, as many as hold 4
-characters or more, at a word's start, loses its text too, also when those words ended a prompt about
-something else. A shorter start, or one that ends another word ("data" for "ta secret"), counts
-nowhere: that text keeps it. The search counts these cut texts
-apart, so an erase that finds the phrase nowhere else still clears them. Other texts borg cuts keep the part of the phrase on their side of the cut,
-which the search does not find, and the dry run lists them: cut without a mark, a session's task (the
-first 3,000 characters of its prompt, kept in its state and copied into its episodes and the reasoning
-excerpts of its commits), an episode's correction and a veto's reason (the first 1,500), a review
-finding's details (the first 800), the agent's proposal kept with an episode (its last 2,000: the
-end of the phrase stays), and a review finding's episode, which keeps the builder's prompt (its first
-1,600 characters) and its account of the work (its last 1,600); and a message longer than 16,384
-characters, cut with a `…`. The dry run groups the lines by file, with the ids of the
-lessons, episodes and constraints they belong to, and says what was not searched: borg's bookkeeping,
-the files of ids and counts alone, a session's state files of bookkeeping and those that hold names, email addresses and repo, clone and
-collective names (for example the statistics rollups in `stats.jsonl`, which name each engineer,
-`stats/ignores.jsonl`, `names.json`, `handoff/clones.json`, `experts.jsonl`, `assimilated.jsonl`,
-`placed.jsonl`, `queen/sessions.jsonl`, `messages/dropped.jsonl`, the mesh's member files, the engineer
-of every other erase record in `erased.jsonl`, and every other file of ids, counts, names and email
-addresses); the members' drones' presence
+`--text` searches for a phrase in a fixed list of text fields, one pass per file. Each file borg writes
+has its list, in code (`crates/borg/src/forget/text.rs`), and the dry run prints it whole. A line is
+read by decoding only those fields; nothing else of it is ever searched.
+
+| File | Fields searched |
+|---|---|
+| `lessons.jsonl`, `personal.jsonl` (and their copies) | question, situations, consequence, every string in history, overrides, facets, scope, a queen lesson's decision question |
+| `episodes.jsonl`, `candidates.jsonl` | task, agent text, correction, refused tool call (with its input), a regret's decision task, decision proposal, fix subject, diff and fix reason |
+| `constraints.jsonl` | text |
+| `reasoning.jsonl` | an excerpt's task and proposal and the tasks of the commits it fixed or that fixed it; a link record's decision and fix task and subject |
+| `cues.jsonl` | each cue's text |
+| `outcomes.jsonl` | the judge's reasons, the check's whys, the check's design moves |
+| `messages.jsonl` | text; a hand-off message's note, brief head and reason |
+| `absorbed.jsonl` | note |
+| `queen/queue.jsonl` | question, options, default, evidence, answer, dismissal, every string in a payload |
+| `steer/inbox.jsonl`, `mesh/directives.jsonl` | text |
+| `stats/events.jsonl`, `stats/backfill.jsonl` | text; the reason of a queen dismissal or a review finding |
+| `presence/<session>.json` | prompt |
+| `handoffs.jsonl`, `handoff/mesh.jsonl`, `handoff/<id>.wal`, `handoff/<id>.<n>.done` | note, brief head, reason |
+| `handoff/fences.jsonl` | the refusal a fenced session gets |
+| `state/<session>.swept` | the carried task, last words, refused call and tool calls' input |
+| `state/<session>.job.*` | a detached check's message, proposal and scope |
+| `reach-plan.json` | each question and reason |
+| `mesh/quarantine.jsonl` | the fields above of every synced log |
+| a session's plain-text state (`.ctx`, `.prompts`, `.lastprompt`, `.task`, `.proposal`, `.denied`, `.where`, `.turn`, `.edits`, and the files of older borgs) and a codex waiter's wake log (`listen/<session>.log`) | every line, but a hook's line of ids; and across lines |
+
+Not searched: every other field (ids, email addresses, names, repos, sessions, paths, hashes, check
+ids, dates, fixed words, field names and numbers), a field a newer borg adds until the list names it,
+and the files of bookkeeping alone: the team outcomes, the judged candidates, the origin records, a
+session's state files of marks and ids (its queue, cost, working marks, test runs, start, the paths it
+wrote, its checks' count and result), the vector index, and those that hold names, email addresses and
+repo, clone and collective names (for example the statistics rollups in `stats.jsonl`, `names.json`,
+`handoff/clones.json`, `experts.jsonl`, the mesh's member files, the erase records). So a customer's
+name that is also part of a repo's name, or a colleague's name in their email address, takes only the
+lines whose text holds it, and a number is not found inside a timestamp, an id or a hash. The
+plain-text files in the table are the exception: a line of a session's plain-text state or of a wake log
+is searched whole, the paths, commands and repo names the session touched included, so such a line
+goes too. A line that does not parse (torn by a crash), which no reader reads, is searched whole.
+
+The phrase matches whole, at word boundaries: no letter, digit or `_` may touch its first or last
+character, so `ta secret` is not found in `data secret` and `nebula-key-77` not in `nebula-key-777`.
+The match ignores case (Unicode simple case folding, ASCII included: `Vault` matches `vault`, `ÄRGER`
+matches `ärger`). Whitespace inside the phrase matches any run of whitespace or control characters, so
+a phrase spanning lines is found in a message or a statistics event, which keep a text on one line,
+and in a session's task, which keeps the prompt's line ends (each line holding part of it goes). The
+line above the phrase stays, another prompt or a hook's line of ids, and a hook's line of ids is never
+taken by a match running into it. In a plain-text line it is also found as a JSON string inside it
+holds it (a refused call's input), escapes included.
+
+A lesson, episode or constraint whose own line holds the phrase is erased whole, as if you had named
+its id, with everything that takes along (a lesson's episodes, an episode's lessons), in the same
+record. Every other line holding it goes (a message, a queen question, a cue, a reasoning excerpt, a
+plain-text state line); where borg keeps a line for its ids and counts, the line loses only the fields
+that hold it: an outcome's reasons and whys (emptied, so they stay aligned with its lessons) and moves
+(left out), a statistics event's text or reason, a presence prompt, an absorb's note (the lesson stays
+absorbed), a hand-off's note, brief head or reason (the hand-off goes on), a fence's refusal, a swept
+transcript's carry-over, a check's message. `reach-plan.json` is deleted when it holds the phrase.
+
+Borg makes no guess about a text it cut short. A text cut through the phrase holds only part of it and
+is not found: a presence prompt (its first line, at most 100 characters, marked `…`), a statistics
+event's text (at most 160, marked `…`), a session's task (the first 3,000 characters of its prompt,
+kept in its state and copied into its episodes and reasoning excerpts), an episode's correction and a
+veto's reason (the first 1,500), a review finding's details (the first 800), the agent's proposal kept
+with an episode (its last 2,000), a review finding's episode (the first 1,600 characters of the
+builder's prompt, the last 1,600 of its account of the work), and a message longer than 16,384
+characters. The dry run lists them; search for the part the cut kept to reach them. The dry run groups
+the lines found by file, with the ids of the lessons, episodes and constraints they belong to, prints
+the list of fields searched and what was not: the above, the members' drones' presence
 (`mesh/presence.jsonl`: the first line of each one's latest prompt, which its member signs and sends
-again at every sync, kept a day), the hand-off log, a codex waiter's wake log, and everything outside
-borg. In a team collective it also names the members' copies of this machine's presence, kept a day,
-and the offers of hand-offs the members took or declined (the note and the head of the brief), which
-their hand-off log keeps.
+again at every sync, kept a day), and everything outside borg. In a team collective it also names the
+members' copies of this machine's presence, kept a day, and the offers of hand-offs the members took or
+declined (the note and the head of the brief), which their hand-off log keeps. A codex waiter still
+listening writes on into the wake log it opened, which the erase replaced: what it writes after the
+erase is gone when it stops.
 
 It also says what can bring the phrase back after `--apply`: a session still running, or not swept yet,
 whose transcript holds it. Borg reads that transcript again at the session's next turn end or when it
@@ -464,8 +487,8 @@ during the erase (a session's judge, a check) may write the phrase into a reason
 the phrase, so nothing guards against it: end those sessions, let them be swept, then run the same
 `--text - --apply` again. In a team collective, a member's synced lines holding the phrase that have
 not reached this machine yet bring it back at that member's next sync: its new team lessons, a new
-version of a lesson the erase did not take, a constraint, a message, a team outcome or an absorb (a
-member on `borg/mesh/15` too), and a member's reasoning excerpt holding it, which your machine stores
+version of a lesson the erase did not take, a constraint, a message or an absorb (a member on
+`borg/mesh/15` too), and a member's reasoning excerpt holding it, which your machine stores
 as one of the excerpt's two replicas or when `borg notes fetch` receives it. The erase names no hash or
 id of them, so nothing refuses them. Run the
 same command on each member first, or once each has synced here, then here again.
@@ -482,14 +505,16 @@ session's transcript, and borg's notes of the session's turn may hold it again a
 the record names stay, and the output names them: when the phrase is part of an id the dry run says so
 (and that the team's record carries a team id to the members), and its phrase line says the phrase is
 shown there, also when the output is not a terminal and with `--apply`. The erase writes one
-record, as an erase by id does. One that stopped midway finishes only when you run the same command
-again with the same phrase: borg keeps no copy of the phrase to finish it with, and cannot tell a
-different one. Until then it stays open, and what it had found stays guarded: `borg status` and `borg
-doctor` say so, the error says so, and an erase by id or a peer's erase applied meanwhile erases what it
-had found and leaves it open. A phrase found nowhere changes nothing and exits 1.
+record, as an erase by id does. One that stopped midway resumes from the ids and hashes it had found,
+which stay guarded: an erase by id or a peer's erase applied meanwhile erases them. The lines it found
+by the phrase alone, with no lesson, episode or constraint to own them (a message, a statistics text, a
+presence prompt, a state line), only the phrase finds again, and borg keeps no copy of it: run the same
+command again with the same phrase (borg cannot tell a different one). Until then the erase stays open:
+`borg status` and `borg doctor` say so, and so does the error. A phrase found nowhere changes nothing
+and exits 1.
 
-In a team collective, each synced line the phrase took (a message, a team outcome, an absorb's old
-line, a reasoning excerpt) travels as its hash in the team's record, which names no lesson when the
+In a team collective, each synced line the phrase took (a message, an absorb's old line, a reasoning
+excerpt, a quarantined line) travels as its hash in the team's record, which names no lesson when the
 erase took none, and each member on `borg/mesh/16` removes the same line
 ([Across the mesh](#across-the-mesh)). A veto you sent to a drone on another machine (`borg no
 --session`) made an episode of your words there, and its statistics event; the member that removes the
@@ -561,7 +586,7 @@ banner names, per member, the erases it has not carried, with the commands that 
 
 **Peers.** A member on `borg/mesh/15` or older keeps the erased lines of the synced logs
 (`lessons.jsonl` with every version and its question, `constraints.jsonl`, `reasoning.jsonl`, and the
-messages, team outcomes and absorbs' notes an erase by text removed) and offers them again until it is
+messages and absorbs' notes an erase by text removed) and offers them again until it is
 upgraded and syncs ([Across the mesh](#across-the-mesh)); the upgraded members never take them back.
 The id of a personal lesson that was never on the team does not travel, and needs not: its lines never
 left the machine (one withdrawn from the team travels, [Across the mesh](#across-the-mesh)). A reasoning
@@ -575,13 +600,14 @@ erase, and keeps it. An erase
 by id does not change `messages.jsonl`: a message to or from an erased episode's session (a veto sent
 from another machine carries the engineer's words) stays, here and on the peers, until it is dropped 7
 days after it was sent, unless an erase by text finds its phrase in it. A member that took or declined
-a hand-off keeps its offer (the note and the head of the brief) in its hand-off log, which no erase
-searches; an erase by text removes the message that carried it, by its hash. An erase by text
+a hand-off keeps its offer (the note and the head of the brief) in its hand-off log, which an erase
+received from here does not search (an erase by text run there does); an erase by text removes the
+message that carried it, by its hash. An erase by text
 carries no phrase: a member removes the team lessons and synced lines the record names, and keeps its
 own lines that hold the phrase (its sessions' episodes, candidates, state, outcome reasons, statistics
 and presence, and the reasoning it has not replicated) until the same erase by text runs there. Its
 synced lines that hold the phrase and have not reached your machine yet (a new team lesson, a new
-version of a lesson the erase did not take, a constraint, a message, a team outcome, an absorb), and
+version of a lesson the erase did not take, a constraint, a message, an absorb), and
 its reasoning excerpts holding it (your machine stores one as one of its two replicas, or when `borg
 notes fetch` receives it), are named by no hash or id of the erase, so its next sync (or a fetch)
 brings the phrase back to your machine; run the
@@ -594,10 +620,13 @@ lesson was delivered to, where the agent saw its question; lessons an outside st
 ([above](#handing-a-lesson-to-an-outside-store)); git notes of reasoning excerpts, which borg leaves
 alone, local and pushed: the dry run prints the command that removes each one locally, and the notes
 ref's history and any remote keep it; hand-off briefs on the repos' remotes (`borg handoff done` removes
-those); and a session's presence the mesh already carried to peers. The dry run lists each one it can
-name. One it does not: the wake log of a codex session's waiter (`<store>/listen/<session>.log`) that a
-borg before this release wrote holds the questions of the lessons its wakes asked. This release logs no
-lesson text there; the log goes when the session stops listening, and is cut once past 64 KiB.
+those), and the copy of a taken hand-off's brief in the taking clone's git directory
+(`<git dir>/borg-handoff/<id>/HANDOFF.md`), which `borg handoff done` leaves: delete it by hand; and a
+session's presence the mesh already carried to peers. The dry run lists each one it can name. One an
+erase by id does not: the wake log of a codex session's waiter (`<store>/listen/<session>.log`) that a
+borg before this release wrote holds the questions of the lessons its wakes asked. An erase by text
+searches that log ([By text](#by-text)). This release logs no lesson text there; the log goes when the
+session stops listening, and is cut once past 64 KiB.
 
 **Other collectives.** `borg move` keeps a lesson's id in the collective it moves the lesson to, and an
 erase reaches one store. Erased where it was moved to, its older versions, the episodes it was learned

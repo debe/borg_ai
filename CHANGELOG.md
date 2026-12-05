@@ -3,6 +3,33 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.14.0 (2026-12-05)
+
+### Added
+
+- `borg memory forget <id>` erases a lesson or episode, with the episodes and lessons it links to, from
+  this machine's store, text and all; a dry run by default, `--apply` to erase. [Details](https://github.com/debe/borg_ai/blob/main/docs/learning.md#forgetting)
+- `borg memory forget --text -` erases what holds a phrase read from stdin, searched in a fixed list
+  of text fields per file. [By text](https://github.com/debe/borg_ai/blob/main/docs/learning.md#by-text)
+- Erases travel on `borg/mesh/16`: any member but an `observe` one erases for the team; `borg status`
+  and `borg doctor` name the older members that keep the lines. [Across the mesh](https://github.com/debe/borg_ai/blob/main/docs/learning.md#across-the-mesh)
+- A store write fence: hooks wait at most 1 s for an erase, then skip the write and count it in
+  `.write.skipped`. [What waits](https://github.com/debe/borg_ai/blob/main/docs/learning.md#forgetting)
+
+### Changed
+
+- Typed errors and no panics in production code: messages and exit codes stay, a former panic is a
+  clean error. [Conventions](https://github.com/debe/borg_ai/blob/main/docs/design/errors.md)
+
+### Fixed
+
+- The mesh's records of peers' versions, protocols and sync times get a temporary name per write, so
+  concurrent sessions no longer write through one temporary file.
+
+### Upgrading
+
+- Upgrade every member: one on 0.13 or older (`borg/mesh/15`) syncs as before but gets no erase.
+
 ## 0.13.0 (2026-11-28)
 
 ### Added

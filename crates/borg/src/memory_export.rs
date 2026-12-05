@@ -477,8 +477,9 @@ const USAGE: &str = "usage: borg memory export [--json] [--dir DIR] [--absorbed]
   export: each lesson's evidence (0 tokens); absorb: a lesson is now held outside Borg, which stops
   delivering it; release: Borg delivers it again; forget: erases lessons and episodes from borg's store
   on this machine, text and all, for good (a dry run without --apply), and in a team collective the
-  members erase the team lessons and synced lines too; --text: everything holding the phrase,
-  case-insensitive (- reads it from stdin, out of the shell's history)";
+  members erase the team lessons and synced lines too; --text: everything whose text fields hold
+  the phrase, whole, case-insensitive (the dry run lists the fields searched; - reads it from stdin,
+  out of the shell's history)";
 
 /// The parsed arguments after the subcommand.
 #[derive(Debug, Default, PartialEq)]

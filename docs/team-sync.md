@@ -322,7 +322,8 @@ its own record of the erase names (one that session attached later has new bytes
 no line of the lesson learns no episode from the team's record, and refuses such an excerpt by its hash
 alone ([What it cannot reach](learning.md#what-it-cannot-reach)).
 An erase that stops midway, received or your own, is finished after the next session; one by text
-only by the same command again ([By text](learning.md#by-text)). A lesson is named in the team's
+resumes from the ids it had found, but the lines it found by the phrase alone need the same command
+again ([By text](learning.md#by-text)). A lesson is named in the team's
 record only when a line of it is in the team's `lessons.jsonl` there: a personal lesson that was never on
 the team keeps its id on this machine, while one withdrawn from the team (`borg reach` to personal, or
 learned into a team lesson that was yours alone) has a tombstone there, so its id travels and the members

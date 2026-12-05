@@ -353,7 +353,17 @@ pub(crate) struct Op {
 
 /// The lock of hand-off `id`'s operations; `wait`: block until it is free, else None when held.
 fn lock(home: &Path, id: &str, wait: bool) -> std::io::Result<Option<std::fs::File>> {
-    lock_at(home, &format!("{id}.op.lock"), wait)
+    lock_at(home, &lock_name(id), wait)
+}
+
+/// The name of the lock file of hand-off `id`'s operations, in `dir`.
+fn lock_name(id: &str) -> String {
+    format!("{id}.op.lock")
+}
+
+/// The lock file of hand-off `id`'s operations (`try_lock`), as an error names it.
+pub(crate) fn lock_path(home: &Path, id: &str) -> PathBuf {
+    dir(home).join(lock_name(id))
 }
 
 /// The lock of the background `borg handoff` of this store (mod.rs `background`): held while one runs,
@@ -490,6 +500,41 @@ pub(crate) fn prune(home: &Path, id: &str) {
     for p in closed(home, id) {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// Every hand-off's operation logs on this machine, open (`<id>.wal`) and closed (`<id>.<n>.done`),
+/// each with its hand-off's id; sorted by path. For `borg memory forget --text` (forget.rs), which
+/// rewrites them under `try_lock`.
+pub(crate) fn logs(home: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(dir(home)) else { return Vec::new() };
+    let mut v: Vec<(String, PathBuf)> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let path = e.path();
+            Some((log_id(&path)?.to_string(), path))
+        })
+        .collect();
+    v.sort_by(|a, b| a.1.cmp(&b.1));
+    v
+}
+
+/// The id of the hand-off whose operation log `path` is, by its name (`<id>.wal`, `<id>.<n>.done`);
+/// None for any other file.
+pub(crate) fn log_id(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let id = match name.strip_suffix(".wal") {
+        Some(id) => id,
+        None => name.strip_suffix(".done")?.rsplit_once('.').filter(|(_, n)| n.parse::<u64>().is_ok())?.0,
+    };
+    super::is_id(id).then_some(id)
+}
+
+/// The lock of hand-off `id`'s operations (`Op`), None while an operation holds it.
+///
+/// # Errors
+/// The lock file cannot be opened or locked.
+pub(crate) fn try_lock(home: &Path, id: &str) -> std::io::Result<Option<std::fs::File>> {
+    lock(home, id, false)
 }
 
 /// The ids of the hand-offs with an open log on this machine.

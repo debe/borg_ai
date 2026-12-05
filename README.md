@@ -478,7 +478,7 @@ excerpts, presence and messages. Lessons skip it: the model writes them as gener
 `lessons.jsonl` before you share a collective that handled secrets. A lesson or correction that took in
 a secret by accident is removed with `borg memory forget <id>`, or with `borg memory forget --text -`
 by the secret itself (read from stdin): its text goes from the store's lessons, episodes, logs and
-backups (their text: ids, hashes, email addresses and repo names in a record are bookkeeping, and not searched; a session's state is searched whole). In a collective that syncs, the erase travels to the members, which erase
+backups (by text, a fixed list of text fields per file is searched, the phrase whole and at word boundaries: ids, hashes, email addresses and repo names are bookkeeping, and not searched, but a session's plain-text state is searched whole; a text borg cut through the phrase holds only part of it and is not found). In a collective that syncs, the erase travels to the members, which erase
 it too and refuse it from then on. By text, the phrase does not travel: the members drop the same team
 lessons and synced lines (and the episode a veto you sent to their drones in the last 7 days made of your
 words), not their own copies of the phrase, so run the same erase on each member; a member on an older borg keeps it until it is upgraded (`borg status` names
@@ -487,7 +487,7 @@ session keeps it, and so do messages to or from the session until they expire (u
 phrase of an erase by text). By text, a session still running whose transcript holds the phrase brings
 it back as a new correction at its next turn end: end such sessions, then run the erase again. So does
 a member's synced line holding the phrase that has not reached your machine yet (a new team lesson or
-version, a constraint, a message, a team outcome, an absorb, or a reasoning excerpt your machine keeps
+version, a constraint, a message, an absorb, or a reasoning excerpt your machine keeps
 as a replica or fetches): its next sync stores it here, so run the
 erase on each member first, then here again. Names
 and emails in borg's bookkeeping (repo, clone and collective names, the statistics rollups) are not

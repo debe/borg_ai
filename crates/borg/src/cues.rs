@@ -122,8 +122,8 @@ pub struct Cue {
 
 /// The cues in a model answer: flattened, clipped, unique, in `KINDS` order (stable within a kind), at
 /// most `MAX_CUES`. None when fewer than `MIN_CUES` remain. A cue of a kind outside `KINDS` is kept last
-/// with an empty kind: the stored kind is always one borg chose, never the model's words (forget.rs
-/// `BOOKKEEPING` does not search it).
+/// with an empty kind: the stored kind is always one borg chose, never the model's words (`borg memory
+/// forget --text` searches a cue's text alone, forget/text.rs `CUES`).
 #[must_use]
 pub fn parse(v: &Value) -> Option<Vec<Cue>> {
     let mut rows: Vec<(usize, Cue)> = Vec::new();

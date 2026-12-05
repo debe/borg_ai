@@ -71,10 +71,16 @@ pub use close::doctor;
 pub use log::Kind;
 
 pub(crate) use clones::note as note_clone;
+/// The hand-off files `borg memory forget --text` rewrites (forget.rs).
+pub(crate) use fence::path as fences_path;
 pub(crate) use fence::{active as fenced, refusal};
 /// The hand-off log's text (log.rs `read`): which offers an erased episode's session made (forget.rs).
 pub(crate) use log::read as log_text;
 pub(crate) use log::{Event, LINE_BYTES};
+pub(crate) use log::{mesh_path as mesh_log_path, path as log_path};
+#[cfg(test)]
+pub(crate) use wal::dir as wal_dir;
+pub(crate) use wal::{lock_path as op_lock_path, log_id as op_log_id, logs as op_logs, try_lock as try_op_lock};
 
 /// Protocol: the hand-off protocol this borg speaks, as its machine record tells the team
 /// (presence.rs `Machine`); an ask goes only to a machine that speaks it.

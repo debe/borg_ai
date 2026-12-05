@@ -744,3 +744,74 @@ fn a_message_erased_by_text_on_one_node_is_erased_on_the_other() {
         let _ = std::fs::remove_dir_all(&m.root);
     }
 }
+
+/// Every line under `dir` holding `word` in any case, but those `but` holds: (file, line).
+fn lines_holding(dir: &Path, word: &str, but: &[&str]) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().map(Result::unwrap) {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+                continue;
+            }
+            let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+            out.extend(text.lines().filter(|l| l.to_lowercase().contains(word) && !but.contains(l)).map(|l| (p.clone(), l.to_string())));
+        }
+    }
+    out
+}
+
+/// The canary of `--text` across two nodes: a message and a team lesson holding the phrase on node A,
+/// synced to B, and on B a decoy lesson holding its words in bookkeeping alone (its id, repo and
+/// engineer), which syncs to A, and a session state line of B's own holding the phrase. The real
+/// `borg memory forget --text - --apply` on A erases A's copies, and B's after the next sync (the lesson
+/// by its id, the message by its hash, never the phrase); B's own state line stays until the same
+/// command runs on B. Then no line of either node but the decoy holds a word of the phrase, the decoy is
+/// byte for byte as it was on both, and the command again finds nothing.
+#[test]
+fn a_phrase_erased_by_text_on_each_node_leaves_neither_a_word_of_it() {
+    const PHRASE: &str = "Zebra Quartz Harbor";
+    let (a, b) = (Machine::new("canary-a"), Machine::new("canary-b"));
+    let mut m = Membership::found(COLLECTIVE, &a.me);
+    m.invite(&a.me, &b.key(), "member").unwrap();
+    m.save(&a.home).unwrap();
+    m.save(&b.home).unwrap();
+    a.tell(&["collective", "the", "zebra", "QUARTZ", "harbor", "ships", "friday"], &[]).unwrap();
+    let planted = json!({"id": "Lzqh", "origin_ms": 1, "version": 1, "question": format!("Is the {PHRASE} rollout flagged?")}).to_string();
+    let kept = json!({"id": "Lkept", "origin_ms": 1, "version": 1, "question": "Do retries use jittered backoff, never a fixed delay?"}).to_string();
+    std::fs::write(a.home.join("lessons.jsonl"), format!("{planted}\n{kept}\n")).unwrap();
+    let decoy = json!({"id": "L-zebra-quartz-harbor", "origin_ms": 1, "version": 1, "question": "Are the release notes written first?",
+        "repo": "Zebra Quartz Harbor", "engineers": ["zebra.quartz.harbor@example.com"]})
+    .to_string();
+    std::fs::write(b.home.join("lessons.jsonl"), format!("{decoy}\n")).unwrap();
+    let ctx = b.home.join("state").join("s-b.ctx");
+    std::fs::create_dir_all(ctx.parent().unwrap()).unwrap();
+    std::fs::write(&ctx, "the zebra quartz harbor plan\n#borg-asked Lkept\n").unwrap();
+    session_all(&a, &b);
+    assert!(!holding(&b.home, PHRASE).is_empty() && !holding(&a.home, "L-zebra-quartz-harbor").is_empty(), "both lessons synced");
+
+    let forget = |on: &Machine, extra: &[&str]| {
+        let args: Vec<&str> = ["memory", "forget", "--text", "-"].into_iter().chain(extra.iter().copied()).collect();
+        on.borg(&args, &[], "zebra quartz HARBOR\n")
+    };
+    let (code, out, err) = forget(&a, &["--apply"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(lines_holding(&a.root, "quartz", &[&decoy]), Vec::new(), "A holds the phrase's words in the decoy alone");
+    session_all(&a, &b);
+    assert!(borg::forget::Erased::read(&b.home).unapplied().is_empty(), "B applied A's erase");
+    assert_eq!(lines_holding(&b.root, "quartz", &[&decoy]), [(ctx.clone(), "the zebra quartz harbor plan".to_string())], "B's own copy stays");
+    let (code, out, err) = forget(&b, &["--apply"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    for n in [&a, &b] {
+        assert_eq!(lines_holding(&n.root, "quartz", &[&decoy]), Vec::new(), "{}", n.root.display());
+        let lessons = std::fs::read_to_string(n.home.join("lessons.jsonl")).unwrap();
+        assert!(lessons.lines().any(|l| l == decoy) && lessons.contains("Lkept"), "the decoy and the other lesson stay: {lessons}");
+        assert_eq!(forget(n, &["--apply"]).0, Some(1), "found nowhere again");
+    }
+    assert_eq!(std::fs::read_to_string(&ctx).unwrap(), "#borg-asked Lkept\n");
+    for n in [a, b] {
+        let _ = std::fs::remove_dir_all(&n.root);
+    }
+}

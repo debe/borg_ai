@@ -19,7 +19,7 @@ name = "borg-mesh"
 path = "src/main.rs"
 
 [dependencies]
-borg = { package = "borg-ai", path = "../borg", version = "=0.13.0" }
+borg = { package = "borg-ai", path = "../borg", version = "=0.14.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

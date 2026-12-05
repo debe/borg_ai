@@ -51,7 +51,11 @@
 //! **The erase** ([`exclusive`]) polls for at most [`ERASE_WAIT`], then fails with [`FenceError::Busy`]:
 //! busy, try again. It holds the fence of every directory it rewrites in, sorted, for its whole rewrite;
 //! forget.rs takes them all within one [`ERASE_WAIT`]. Under them it takes one lock more, the messages'
-//! (`messages.jsonl`'s), around that log's rewrite: the messages' writers append under it, unfenced. The
+//! (`messages.jsonl`'s), around that log's rewrite: the messages' writers append under it, unfenced. By
+//! text it also rewrites the hand-off files under their own locks, as their writers take them, unfenced:
+//! each hand-off log's lock around its rewrite, and the operation lock of each hand-off whose operation
+//! logs it rewrites, tried once (one an operation holds stops the erase, nothing changed) and held to
+//! the end. The
 //! mesh's quarantine (borg-mesh origin.rs
 //! `quarantine`) takes its store's fence exclusive the same way, for one log's read and rename (a synced
 //! log or the reasoning), and the log's own lock inside it: the messages' writers append under that
@@ -69,7 +73,8 @@
 //! that took them. A thread that holds a fence shared cannot take it exclusive ([`FenceError::Upgrade`]).
 //!
 //! **Lock order.** Only an erase and the mesh's quarantine take a fence exclusive. The erase takes only
-//! fences (sorted by directory) and, under them, the messages' lock while it rewrites that log. The
+//! fences (sorted by directory) and, under them, the messages' lock while it rewrites that log (by text
+//! also a hand-off log's lock while it rewrites that log, and hand-offs' operation locks, tried once). The
 //! quarantine holds one fence and, under it, the lock of the log it rewrites (not the lessons': it takes
 //! theirs before the fence). A
 //! writer takes the fence before its file locks:
@@ -87,7 +92,8 @@
 //! messages' lock, ends that sync session with the error, nothing written, and the peer offers the
 //! lines again at the next round).
 //! None of that can form a cycle: shared holders never block each other, an erase holds no file lock but
-//! the messages' (taken last), and the erase and the quarantine wait under their fences only for a log's
+//! the messages' and the hand-off files' (taken last; an operation lock is only tried), and the erase and
+//! the quarantine wait under their fences only for a log's
 //! lock, whose holder never waits for a fence
 //! (one taken under a counted lock tries once; the lessons' lock, whose holder may wait, it takes
 //! before its fence, and polls the fence for at most [`ERASE_WAIT`] under it). The commands that wait
