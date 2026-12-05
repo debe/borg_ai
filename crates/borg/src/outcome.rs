@@ -208,11 +208,12 @@ pub const UNJUDGED_LATER: &str = "later";
 
 /// Why a `graded` record's check took the fixed rule instead of the learned policy in force (`reason`;
 /// empty when it decided by the policy in force, hook.rs `decide`). Protocol: another check held the
-/// store's decision lock past hook.rs `DECIDE_WAIT`, the lock could not be taken at all, or the learned
-/// decision's record would not or did not land in the log its gate is folded from (learning off, a
-/// `BORG_CONSCIENCE` outside the store the hook records to, a failed append), so its gate would never be
-/// debited for it. Only the learned policy reads the gate and takes the lock; such a record carries
-/// `policy` fixed and is replayed as the fixed rule.
+/// store's decision lock past hook.rs `DECIDE_WAIT` (`DECIDED_BUSY`, also when an erase held the store's
+/// write fence past the check's wait, fence.rs `HOOK_WAIT` for a hook's or a detached check), the lock
+/// could not be taken at all, or the learned decision's record would not or did not land in the log its
+/// gate is folded from (learning off, a `BORG_CONSCIENCE` outside the store the hook records to, a failed
+/// append), so its gate would never be debited for it. Only the learned policy reads the gate and takes
+/// the lock; such a record carries `policy` fixed and is replayed as the fixed rule.
 pub const DECIDED_BUSY: &str = "lock_busy";
 pub const DECIDED_NO_LOCK: &str = "lock_failed";
 pub const DECIDED_NO_RECORD: &str = "unrecorded";
@@ -681,13 +682,10 @@ pub fn publish(home: &Path) -> usize {
         let _ = std::fs::write(&mark, mine.len().to_string());
         return 0;
     }
-    use std::io::Write;
     let open = text.as_bytes().last().is_some_and(|c| *c != b'\n');
-    let written = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&team)
-        .and_then(|mut f| f.write_all(format!("{}{out}", if open { "\n" } else { "" }).as_bytes()));
+    // Under the store's write fence (fence.rs `append`): the mesh's quarantine rewrites this log. One the
+    // fence refused leaves the mark as it was, so the next run publishes it.
+    let written = crate::fence::append(&team, format!("{}{out}", if open { "\n" } else { "" }).as_bytes());
     if written.is_err() {
         return 0;
     }
@@ -1022,14 +1020,53 @@ pub fn read(path: &Path) -> Vec<Outcome> {
     std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// Appends `o` in one write (learn.rs `append_line`: concurrent writers never tear a record), and
-/// counts it in the usage statistics (`count_result`).
+/// Appends `o` ([`append_uncounted`]), and counts it in the usage statistics (`count_result`).
+///
+/// # Errors
+/// The store's write fence's, or the write's.
 pub fn append(path: &Path, o: &Outcome) -> std::io::Result<()> {
-    crate::learn::append_jsonl(path, o)?;
+    append_uncounted(path, o)?;
     if let Some(home) = path.parent() {
         count_result(home, o);
     }
     Ok(())
+}
+
+/// Appends `o` in one write (learn.rs `append_line`: concurrent writers never tear a record), under
+/// the store's write fence, with the judge's `reasons` and the check's `whys` cleared where they align
+/// with a lesson an erase took (forget.rs `Erased`, read under the fence when `o` has any): a judge or
+/// check whose model call spanned an erase never writes that lesson's text back. As forget.rs clears
+/// them: the entry becomes empty, the others keep their place.
+///
+/// # Errors
+/// The store's write fence's, or the write's.
+pub fn append_uncounted(path: &Path, o: &Outcome) -> std::io::Result<()> {
+    let _fence = crate::fence::around(path)?;
+    if o.reasons.is_empty() && o.whys.is_empty() {
+        return crate::learn::append_jsonl(path, o);
+    }
+    match cleared(o, &crate::forget::Erased::current_beside(path).lessons) {
+        Some(c) => crate::learn::append_jsonl(path, &c),
+        None => crate::learn::append_jsonl(path, o),
+    }
+}
+
+/// `o` with its `reasons` and `whys` entries emptied where they align with a lesson of `erased`; None,
+/// and no copy, when none does.
+fn cleared(o: &Outcome, erased: &HashSet<String>) -> Option<Outcome> {
+    if !o.lessons.iter().any(|l| erased.contains(l)) {
+        return None;
+    }
+    let mut c = o.clone();
+    for (i, _) in o.lessons.iter().enumerate().filter(|(_, l)| erased.contains(*l)) {
+        if let Some(r) = c.reasons.get_mut(i) {
+            r.clear();
+        }
+        if let Some(w) = c.whys.get_mut(i) {
+            w.clear();
+        }
+    }
+    Some(c)
 }
 
 /// `o` in the usage statistics of the store `home`: one event of its result kind with its lessons and
@@ -2089,6 +2126,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A judge whose call spanned an erase writes its verdict, without the reason or why it gave about
+    /// the erased lesson: the erase's own rule, applied at the append.
+    #[test]
+    fn an_outcome_appended_after_an_erase_keeps_no_text_of_the_erased_lesson() {
+        let home = tmp("erased-reasons");
+        for id in ["Lsec", "Lkeep"] {
+            crate::learn::append_jsonl(&home.join("lessons.jsonl"), &crate::learn::Lesson { id: id.into(), question: format!("{id}?"), ..Default::default() })
+                .unwrap();
+        }
+        crate::forget::apply(&home, &["Lsec"], "ann@x", 5).unwrap();
+        let o = Outcome {
+            kind: "asked_ignored".into(),
+            lessons: vec!["Lsec".into(), "Lkeep".into()],
+            reasons: vec!["it kept the vault code".into(), "kept".into()],
+            whys: vec!["vault".into(), "ok".into()],
+            ..Default::default()
+        };
+        append_uncounted(&home.join("outcomes.jsonl"), &o).unwrap();
+        let text = std::fs::read_to_string(home.join("outcomes.jsonl")).unwrap();
+        assert!(!text.contains("vault") && text.contains(r#""reasons":["","kept"]"#) && text.contains(r#""whys":["","ok"]"#), "{text}");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     fn lines(path: &Path, v: &[String]) {

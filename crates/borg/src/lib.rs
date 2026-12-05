@@ -23,6 +23,7 @@ pub mod expert;
 pub(crate) mod expert_route;
 pub mod facets;
 pub mod facts;
+pub mod fence;
 pub mod follow;
 pub mod forget;
 pub mod handoff;

@@ -225,11 +225,12 @@ impl Told {
         if lines.is_empty() {
             return;
         }
-        use std::io::Write as _;
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = f.write_all(lines.iter().map(|l| format!("{l}\n")).collect::<String>().as_bytes());
+        let mut text = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+        for l in &lines {
+            text.push_str(l);
+            text.push('\n');
         }
+        let _ = crate::fence::append(path, text.as_bytes());
         self.seen.extend(lines);
     }
 }

@@ -1445,6 +1445,8 @@ fn tail(mut f: &std::fs::File, at: u64) -> Option<String> {
 /// Writes `s` as the cache beside `lessons`: a temp file, then a rename, so a reader never sees half.
 pub fn save(lessons: &Path, s: &Summary) -> std::io::Result<()> {
     let target = cache_path(lessons);
+    // Under the store's write fence (fence.rs): an erase deletes this cache, never while it is saved.
+    let _fence = crate::fence::around(&target)?;
     let tmp = target.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec(s).map_err(std::io::Error::other)?)?;
     std::fs::rename(&tmp, &target).inspect_err(|_| {

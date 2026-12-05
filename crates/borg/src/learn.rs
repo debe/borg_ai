@@ -26,7 +26,6 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -324,9 +323,10 @@ pub fn record_new_in<T: AsMut<Episode>>(store: &Path, eps: Vec<T>, ready: impl F
     append_new_in(store, "episodes.jsonl", Known::read, eps, ready, true)
 }
 
-/// Under the lock of `store`'s `file`: appends to it each of `eps` the `known` set read then does not
-/// hold, each counted as a correction when `count`, and returns those appended. `record_new_in` and
-/// `candidates::record_new_in`.
+/// Under the lock of `store`'s `file` and the store's write fence (live.rs `fenced`: no erase between
+/// the read of `known`, erased episodes included, and the appends): appends to it each of `eps` the
+/// `known` set read then does not hold, each counted as a correction when `count`, and returns those
+/// appended. `record_new_in` and `candidates::record_new_in`.
 fn append_new_in<T: AsMut<Episode>>(
     store: &Path,
     file: &str,
@@ -340,7 +340,7 @@ fn append_new_in<T: AsMut<Episode>>(
     }
     std::fs::create_dir_all(store)?;
     let path = store.join(file);
-    crate::live::locked(&path, || {
+    crate::live::fenced(&path, || {
         let mut known = known(store);
         let mut appended = Vec::with_capacity(eps.len());
         for mut x in eps {
@@ -428,15 +428,34 @@ pub(crate) fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> std::io::Result<
     append_line(path, &serde_json::to_string(v)?)
 }
 
-/// Appends `line` and its newline in one write. Under O_APPEND one write lands whole; `writeln!` makes
-/// two (the record, then "\n"), so two writers at once (two drones on one store) can leave
-/// `{A}{B}\n\n`, and every reader drops both unparseable records without a word.
+/// Appends `line` and its newline in one write, under the store's write fence (fence.rs `append`: an
+/// erase never runs during it, and one that holds the fence past the wait makes it fail, unwritten).
+/// For a file `borg memory forget` rewrites (forget.rs module doc "Where"); [`append_line_unfenced`]
+/// for any other. Under `O_APPEND` one write lands whole; `writeln!` makes two (the record, then "\n"), so
+/// two writers at once (two drones on one store) can leave `{A}{B}\n\n`, and every reader drops both
+/// unparseable records without a word.
 pub(crate) fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    crate::fence::append(path, &with_end(line))
+}
+
+/// [`append_line`] without the write fence, for a file no erase rewrites (the messages, the hand-off
+/// log, the mesh's sessions, the pools, the ids `borg learn` set aside): an erase never makes it wait or
+/// skip. The messages are synced, and the mesh's quarantine rewrites them: their writers append under
+/// the log's lock (msg.rs `store`), which the quarantine takes too.
+pub(crate) fn append_line_unfenced(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(format!("{line}\n").as_bytes())
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&with_end(line))
+}
+
+/// `line` and its newline, as one buffer for one write.
+fn with_end(line: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    bytes
 }
 
 fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
@@ -523,7 +542,7 @@ pub fn record_episode(e: &Episode) -> std::io::Result<()> {
 /// When the episode cannot be appended.
 pub fn record_episode_locked(store: &Path, e: &Episode) -> std::io::Result<()> {
     std::fs::create_dir_all(store)?;
-    crate::live::locked(&store.join("episodes.jsonl"), || record_episode_in(store, e))
+    crate::live::fenced(&store.join("episodes.jsonl"), || record_episode_in(store, e))
 }
 
 /// `record_episode` into `store` (the end-of-session job writes to the route's store).
@@ -534,6 +553,28 @@ pub fn record_episode_in(store: &Path, e: &Episode) -> std::io::Result<()> {
     append_jsonl(&store.join("episodes.jsonl"), e)?;
     count_correction(store, e);
     Ok(())
+}
+
+/// `record_episode_in` for an episode its caller checked against the store's erases before, outside
+/// the fence (notes/regret.rs `Held`, read once for many): under the store's write fence and the lock
+/// of its `episodes.jsonl` (live.rs `fenced`) the erases are looked at again (forget.rs
+/// `Erased::current`: a stat of its files when none changed), as `Known::holds` matches an erased
+/// episode. One erased meanwhile is neither appended nor counted, and `then` (the caller's own
+/// statistics event) does not run; otherwise `then` runs under the same fence. Whether it was appended.
+///
+/// # Errors
+/// The fence's (an erase held it past this process's wait: nothing written) or the append's.
+pub fn record_unerased_in(store: &Path, e: &Episode, then: impl FnOnce()) -> std::io::Result<bool> {
+    std::fs::create_dir_all(store)?;
+    crate::live::fenced(&store.join("episodes.jsonl"), || {
+        let said = crate::forget::Said { session: &e.session, ms: e.ms, words: words_key(&e.correction), prompt: prompt_episode(e) };
+        if crate::forget::Erased::current(store).holds_key(&e.id, &said, e.via == ANSWER) {
+            return Ok(false);
+        }
+        record_episode_in(store, e)?;
+        then();
+        Ok(true)
+    })
 }
 
 /// A correction in the usage statistics: a rejected tool call, a pushback, an answer to the agent's question
@@ -900,7 +941,11 @@ pub fn generalise(e: &Episode, library: &[Lesson], ask: &dyn Fn(&str) -> Option<
 /// # Errors
 /// `AskFailed` when the model gave no usable verdict.
 pub fn generalise_with(e: &Episode, library: &[Lesson], ask: &dyn Fn(&str) -> Option<Value>) -> Result<Option<(Lesson, String)>, AskFailed> {
-    let similar = similar(e, library);
+    generalise_among(e, &similar(e, library), ask)
+}
+
+/// `generalise_with`, against the lessons `similar` the prompt lists (`similar` of the library).
+fn generalise_among(e: &Episode, similar: &[&Lesson], ask: &dyn Fn(&str) -> Option<Value>) -> Result<Option<(Lesson, String)>, AskFailed> {
     let listed: Vec<String> = similar.iter().map(|l| format!("[{}] {} -> {}", l.id, l.question, l.consequence)).collect();
     let Some(a) = Answer::parse(&ask(&episode_prompt(e, &listed)).ok_or(AskFailed)?)? else { return Ok(None) };
     let same_as = similar.iter().find(|l| a.same_as == l.id);
@@ -964,7 +1009,8 @@ pub fn now_ms() -> i64 {
 /// `--session` is given when that session ended: its asked lessons and the placebos the judge never
 /// reached are then settled. Any run also settles sessions idle for a day, so a missing `end` hook does
 /// not bias the outcomes.
-/// Returns (new lessons, merges, episodes still waiting because the model gave no verdict).
+/// Returns (new lessons, merges, episodes still waiting: the model gave no verdict, or an erase during
+/// the call kept its answer out).
 pub fn learn_pending(session: Option<&str>, ask: &dyn Fn(&str) -> Option<Value>) -> (usize, usize, usize) {
     learn_in(&home(), session, ask, learning(), now_ms())
 }
@@ -975,8 +1021,9 @@ pub fn learn_pending(session: Option<&str>, ask: &dyn Fn(&str) -> Option<Value>)
 /// `outcome::IDLE_MS` at `now`, the other asked lessons are `asked_not_corrected`. So any run
 /// settles, not only the `end` hook's; a session it skipped episodes of is not settled as idle.
 /// Only a "not a lesson" verdict is recorded as skipped: an episode whose model call failed stays
-/// waiting (and its session unsettled) for the next run, and after `MAX_FAILURES` failures in a row
-/// the run stops asking. Returns (new lessons, merges, episodes still waiting for a verdict).
+/// waiting (and its session unsettled) for the next run, as does one whose answer an erase during the
+/// call kept out, and after `MAX_FAILURES` failures in a row the run stops asking. Returns (new
+/// lessons, merges, episodes still waiting).
 pub fn learn_in(home: &Path, session: Option<&str>, ask: &dyn Fn(&str) -> Option<Value>, track: bool, now: i64) -> (usize, usize, usize) {
     learn_in_reporting(home, session, ask, track, now, &mut |_| {})
 }
@@ -1218,7 +1265,8 @@ pub fn learn_in_config(
     report: &mut dyn FnMut(Step),
 ) -> (usize, usize, usize) {
     // Candidates first (candidates.rs): the corrections among them become episodes this run learns.
-    crate::live::locked(&home.join("lessons.jsonl"), || {
+    // No hook takes this lock: its writes wait for an erase as any command's do (live.rs `serialized`).
+    crate::live::serialized(&home.join("lessons.jsonl"), || {
         let left = candidates::judge(home, session, ask, now, report);
         let (new, merged, waiting) = learn_unlocked(home, cfg, session, ask, track, now, report);
         (new, merged, waiting + left)
@@ -1270,10 +1318,25 @@ fn learn_unlocked(
     let vetoes: HashSet<String> = episodes.iter().filter(|e| e.kind == crate::veto::KIND).map(|e| e.id.clone()).collect();
     let total = episodes.iter().filter(|e| !done.contains(&e.id) && !skipped.contains(&e.id) && mine(e)).count();
     let mut asked = 0;
+    // The erases as this run last applied them to `library`.
+    let mut seen: Option<std::sync::Arc<crate::forget::Erased>> = None;
     for e in episodes {
         let last = last_episode.entry(e.session.clone()).or_insert(e.ms);
         *last = (*last).max(e.ms);
         if done.contains(&e.id) || skipped.contains(&e.id) {
+            continue;
+        }
+        // A look at the erases before each episode it considers, so before each model call (forget.rs;
+        // two stats when they are unchanged): an erase since this run read the episodes and lessons took
+        // this episode, or lessons the prompt would list, and their text must not go to the model.
+        // Erased, the episode is settled, not pending.
+        // By id: the erase planned after this run read the episodes, so its record names each it took.
+        let erased = crate::forget::Erased::current(home);
+        if !seen.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, &erased)) {
+            library.retain(|l| !erased.lessons.contains(&l.id));
+            seen = Some(std::sync::Arc::clone(&erased));
+        }
+        if erased.episodes.contains(&e.id) {
             continue;
         }
         if !mine(&e) {
@@ -1286,7 +1349,10 @@ fn learn_unlocked(
             continue;
         }
         let started = std::time::Instant::now();
-        let verdict = generalise_with(&e, &library, ask);
+        // The lessons the prompt lists, by id: one an erase takes during the call keeps the answer out.
+        let listed = similar(&e, &library);
+        let verdict = generalise_among(&e, &listed, ask);
+        let listed: Vec<String> = listed.into_iter().map(|l| l.id.clone()).collect();
         asked += 1;
         let what = match &verdict {
             Err(AskFailed) => "no answer from the model, left pending".to_string(),
@@ -1302,6 +1368,26 @@ fn learn_unlocked(
                 pending.insert(e.session.clone());
             }
             Ok(Some((l, invariant))) => {
+                // Written under the store's write fence, after a look at the erases (forget.rs): one that
+                // ran during the model call took the episode, the lesson it merges into, or a lesson the
+                // prompt listed (the answer may supersede it or restate its text), which must not come
+                // back. An erased episode is settled; any other is left for a later run, whose prompt no
+                // longer lists that lesson, and its session stays pending (unsettled) and counted as
+                // waiting, as is one whose fence an erase holds past the wait.
+                let Ok(_fence) = crate::fence::around(&lessons_path) else {
+                    failed += 1;
+                    pending.insert(e.session.clone());
+                    continue;
+                };
+                let erased = crate::forget::Erased::current(home);
+                if erased.episodes.contains(&e.id) {
+                    continue;
+                }
+                if erased.lessons.contains(&l.id) || listed.iter().any(|id| erased.lessons.contains(id)) {
+                    failed += 1;
+                    pending.insert(e.session.clone());
+                    continue;
+                }
                 // A personal lesson stays in this store, for this engineer only (reach.rs `place`).
                 let team = library.iter().find(|x| x.id == l.id && !personal_ids.contains(&x.id));
                 let placed = crate::reach::place(&l, &e, personal_ids.contains(&l.id), team);
@@ -1389,7 +1475,7 @@ fn learn_unlocked(
                 library.push(written);
             }
             Ok(None) => {
-                let _ = append_line(&skipped_path, &e.id);
+                let _ = append_line_unfenced(&skipped_path, &e.id);
                 crate::stats::count(home, crate::stats::NOT_A_LESSON, &e.session, |ev| ev.engineer = e.engineer.clone());
             }
         }
@@ -1456,6 +1542,39 @@ fn learn_unlocked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A regret or review finding checked against the erases before (notes/regret.rs `Held`, outside the
+    /// fence) and erased before its append is neither appended nor counted, and its caller's event does
+    /// not run; one not erased is, with its event.
+    #[test]
+    fn an_episode_erased_after_its_check_is_not_recorded() {
+        let store = std::env::temp_dir().join(format!("borg-learn-unerased-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(&store).unwrap();
+        let e = |id: &str| Episode {
+            id: id.into(),
+            session: "s-1".into(),
+            ms: 5,
+            correction: format!("fix subject of {id}"),
+            kind: regret::KIND.into(),
+            ..Episode::default()
+        };
+        let wanted: HashSet<String> = ["R1".to_string(), "R2".to_string()].into();
+        let held = crate::notes::regret::Held::read(&store, &wanted);
+        assert!(!held.contains("R1") && !held.contains("R2"), "checked before the erase");
+        let record = r#"{"kind":"erase","ms":1,"by":"ann@x","lessons":[],"episodes":[{"id":"R1","session":"s-1","ms":5,"words":3,"from_call":true}]}"#;
+        std::fs::write(store.join(crate::forget::FILE), format!("{record}\n")).unwrap();
+        let mut events = 0;
+        assert!(!record_unerased_in(&store, &e("R1"), || events += 1).unwrap(), "erased since the check");
+        assert_eq!(events, 0, "its event is not written");
+        assert!(!store.join("episodes.jsonl").exists());
+        assert!(!store.join("stats").join("events.jsonl").exists(), "nothing counted");
+        assert!(record_unerased_in(&store, &e("R2"), || events += 1).unwrap());
+        assert_eq!(events, 1);
+        let ids: Vec<String> = read_jsonl::<Episode>(&store.join("episodes.jsonl")).into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, ["R2"]);
+        let _ = std::fs::remove_dir_all(&store);
+    }
 
     /// One git call gives the email and the name; the last value of a key wins, as git reads it.
     #[test]
@@ -1774,6 +1893,120 @@ mod tests {
         steps.clear();
         learn_in_reporting(&home, None, &fake_ask, false, 4, &mut |st| steps.push((st.done, st.total, String::new())));
         assert!(steps.is_empty());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// An erase that runs while the model generalises an episode (`borg memory forget` of that episode,
+    /// or of the lesson it merges into) is seen when the answer is written, under the store's write
+    /// fence: no lesson of the erased episode is written, and the other episodes are learned.
+    #[test]
+    fn an_episode_erased_during_the_model_call_is_never_learned() {
+        let home = temp_home("erased-midway");
+        let secret = "the vault code is 4471";
+        for e in [at("e0", "s0", 1, "ann@x", secret), at("e1", "s0", 2, "bob@x", "use the lock on the flag")] {
+            append_jsonl(&home.join("episodes.jsonl"), &e).unwrap();
+        }
+        let h = home.clone();
+        let ask = move |p: &str| {
+            if p.contains(secret) {
+                crate::forget::apply(&h, &["e0"], "ann@x", 5).unwrap();
+            }
+            fake_ask(p)
+        };
+        let (new, _, _) = learn_in_reporting(&home, None, &ask, false, 3, &mut |_| {});
+        assert_eq!(new, 1, "only the other episode becomes a lesson");
+        let lessons = std::fs::read_to_string(home.join("lessons.jsonl")).unwrap();
+        assert!(!lessons.contains("4471") && lessons.contains("use the lock"), "{lessons}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A lesson erased while a `borg learn` run goes (here during its first model call) is not listed
+    /// among the similar lessons of a later episode's prompt, and no lesson written holds its text.
+    #[test]
+    fn a_lesson_erased_during_a_run_is_not_shown_to_the_model_again() {
+        let home = temp_home("erased-listed");
+        append_jsonl(&home.join("episodes.jsonl"), &at("e0", "s0", 1, "ann@x", "use the lock on the flag")).unwrap();
+        learn_in(&home, Some("s0"), &fake_ask, false, 2);
+        let question = "Q use the lock on the flag";
+        assert!(std::fs::read_to_string(home.join("lessons.jsonl")).unwrap().contains(question));
+        for e in [at("e1", "s1", 10, "bob@x", "the lock on the flag once more"), at("e2", "s1", 11, "cy@x", "the lock on the flag again")] {
+            append_jsonl(&home.join("episodes.jsonl"), &e).unwrap();
+        }
+        let prompts = std::cell::RefCell::new(Vec::<String>::new());
+        let h = home.clone();
+        let ask = |p: &str| {
+            if prompts.borrow().is_empty() {
+                crate::forget::apply(&h, &["Le0"], "ann@x", 12).unwrap();
+            }
+            prompts.borrow_mut().push(p.to_owned());
+            fake_ask(p)
+        };
+        learn_in_reporting(&home, Some("s1"), &ask, false, 13, &mut |_| {});
+        let prompts = prompts.into_inner();
+        assert_eq!(prompts.len(), 2, "both episodes asked");
+        assert!(prompts[0].contains(question), "listed before the erase: {}", prompts[0]);
+        assert!(!prompts[1].contains(question), "listed after the erase: {}", prompts[1]);
+        let lessons = std::fs::read_to_string(home.join("lessons.jsonl")).unwrap();
+        assert!(!lessons.contains(question), "{lessons}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// An answer that supersedes a lesson the prompt listed, erased while the model ran, is not
+    /// written: it would keep the erased id, and maybe its text. The episode waits for a later run,
+    /// whose prompt no longer lists that lesson.
+    #[test]
+    fn an_answer_superseding_a_lesson_erased_during_the_call_is_not_written() {
+        let home = temp_home("erased-superseded");
+        append_jsonl(&home.join("episodes.jsonl"), &at("e0", "s0", 1, "ann@x", "use the lock on the flag")).unwrap();
+        learn_in(&home, Some("s0"), &fake_ask, false, 2);
+        append_jsonl(&home.join("episodes.jsonl"), &at("e1", "s1", 10, "bob@x", "no, CAS on the flag supersede:Le0")).unwrap();
+        let prompts = std::cell::RefCell::new(Vec::<String>::new());
+        let h = home.clone();
+        let ask = |p: &str| {
+            if prompts.borrow().is_empty() {
+                crate::forget::apply(&h, &["Le0"], "ann@x", 12).unwrap();
+            }
+            prompts.borrow_mut().push(p.to_owned());
+            fake_ask(p)
+        };
+        assert_eq!(learn_in(&home, Some("s1"), &ask, false, 13), (0, 0, 1), "left waiting");
+        assert!(prompts.borrow()[0].contains("[Le0]"), "listed before the erase: {}", prompts.borrow()[0]);
+        assert!(lessons(&home.join("lessons.jsonl")).is_empty());
+        // The next run learns the episode, against a library without the erased lesson.
+        assert_eq!(learn_in(&home, Some("s1"), &fake_ask, false, 14).0, 1);
+        let written = lessons(&home.join("lessons.jsonl"));
+        assert_eq!(written.len(), 1);
+        assert!(written[0].supersedes.is_empty() && written[0].question.contains("CAS on the flag"), "{written:?}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// An answer kept out because a lesson its prompt listed was erased during the call leaves its
+    /// session pending: not settled before the episode is learned, so the delivery asked in it gets one
+    /// result, the correction the next run finds.
+    #[test]
+    fn a_session_whose_answer_an_erase_kept_out_is_not_settled_before_its_episode_is_learned() {
+        let home = temp_home("erased-unsettled");
+        for e in [at("e0", "s0", 1, "ann@x", "use the lock on the flag"), at("e1", "s0", 2, "ann@x", "retry the flag write with jitter")] {
+            append_jsonl(&home.join("episodes.jsonl"), &e).unwrap();
+        }
+        learn_in(&home, Some("s0"), &fake_ask, true, 3);
+        asked(&home, "s1", 10, &["Le1"]);
+        append_jsonl(&home.join("episodes.jsonl"), &at("e2", "s1", 20, "bob@x", "no, CAS on the flag supersede:Le1")).unwrap();
+        let prompts = std::cell::RefCell::new(Vec::<String>::new());
+        let h = home.clone();
+        let ask = |p: &str| {
+            if prompts.borrow().is_empty() {
+                crate::forget::apply(&h, &["Le0"], "ann@x", 21).unwrap();
+            }
+            prompts.borrow_mut().push(p.to_owned());
+            fake_ask(p)
+        };
+        assert_eq!(learn_in(&home, Some("s1"), &ask, true, 30), (0, 0, 1), "left waiting");
+        assert!(prompts.borrow()[0].contains("[Le0]"), "listed before the erase: {}", prompts.borrow()[0]);
+        assert!(!results(&home).iter().any(|(_, s, _)| s == "s1"), "s1 not settled: {:?}", results(&home));
+        assert_eq!(learn_in(&home, Some("s1"), &fake_ask, true, 40), (1, 0, 0));
+        let s1: Vec<_> = results(&home).into_iter().filter(|(_, s, _)| s == "s1").collect();
+        assert_eq!(s1, [(outcome::CORRECTED.into(), "s1".into(), "Le1".into())]);
         let _ = std::fs::remove_dir_all(home);
     }
 

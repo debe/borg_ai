@@ -529,7 +529,7 @@ pub(crate) fn note_written(session: &str, input: &serde_json::Value) {
         }
     }
     if !new.is_empty() {
-        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, new.as_bytes()));
+        let _ = crate::fence::append(&file, new.as_bytes());
     }
 }
 

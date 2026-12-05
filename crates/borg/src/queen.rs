@@ -431,14 +431,17 @@ fn read_lines<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
     std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
+/// Appends `v` as one line in one write(2): concurrent appenders (parallel sessions' hooks) never
+/// interleave a line. Under the store's write fence (fence.rs): for the queue and the lessons, which an
+/// erase rewrites.
 fn append_line<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut line = serde_json::to_string(v).map_err(std::io::Error::other)?;
-    line.push('\n');
-    // One write(2) per record: concurrent appenders (parallel sessions' hooks) never interleave a line.
-    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+    crate::learn::append_line(path, &serde_json::to_string(v).map_err(std::io::Error::other)?)
+}
+
+/// [`append_line`] without the fence, for the queen's files no erase rewrites (the sessions seen, the
+/// skips, deliveries and visits: ids and times).
+fn append_unfenced<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
+    crate::learn::append_line_unfenced(path, &serde_json::to_string(v).map_err(std::io::Error::other)?)
 }
 
 /// Every question ever asked of this collective, latest version per id, in asking order.
@@ -512,7 +515,7 @@ fn note_session(store: &Path, engineer: &str, session: &str, now: i64) -> std::i
     if seen.iter().any(|s| s.engineer == engineer && s.session == session) {
         return Ok(());
     }
-    append_line(&sessions_path(store), &Seen { engineer: engineer.into(), session: session.into(), ms: now })
+    append_unfenced(&sessions_path(store), &Seen { engineer: engineer.into(), session: session.into(), ms: now })
 }
 
 /// Criterion 4: the engineer was never asked, or at least `BUDGET_SESSIONS` of their sessions began
@@ -796,6 +799,10 @@ pub fn answer(store: &Path, id: &str, text: &str, author: &str, now: i64) -> Res
     if text.is_empty() {
         return Err("the answer is empty".into());
     }
+    // The store's write fence (fence.rs) from the read of the question to its answered line: an erase
+    // never runs between, so neither the question it removes nor the lesson it erases comes back with
+    // the lines written here (the lesson, the constraint, the reach's new version, the queue line).
+    let fence = crate::fence::around(&queue_path(store)).map_err(|err| err.to_string())?;
     let Some(mut e) = entries(store).into_iter().find(|e| e.id == id) else {
         return Err(format!("no queen question {id} in this collective"));
     };
@@ -820,6 +827,8 @@ pub fn answer(store: &Path, id: &str, text: &str, author: &str, now: i64) -> Res
     e.answered_by = Some(author.into());
     e.answered_ms = Some(now);
     append_line(&queue_path(store), &e).map_err(|err| err.to_string())?;
+    // The counts (their text the question's and the answer's) under the fence too: an erase that removes
+    // the question never runs before them.
     counted(store, crate::stats::QUEEN_ANSWERED, &e, now, |ev| {
         ev.engineer = author.into();
         ev.dur_ms = u64::try_from(now - e.ms).unwrap_or(0);
@@ -832,6 +841,7 @@ pub fn answer(store: &Path, id: &str, text: &str, author: &str, now: i64) -> Res
             ev.why = "queen".into();
         });
     }
+    drop(fence);
     Ok(e)
 }
 
@@ -953,19 +963,27 @@ fn find_open(store: &Path, id: &str) -> Result<Entry, String> {
 
 /// Dismiss `id`: no longer open, never delivered, no lesson written. The latest queue line wins.
 pub fn dismiss(store: &Path, id: &str, reason: &str, now: i64) -> Result<Entry, String> {
+    // The store's write fence from the read to the append (as `answer`): a question an erase removed
+    // never comes back as its dismissed line.
+    let fence = crate::fence::around(&queue_path(store)).map_err(|err| err.to_string())?;
     let mut e = find_open(store, id)?;
     e.dismissed = Some(Some(reason.trim()).filter(|r| !r.is_empty()).unwrap_or("dismissed").to_string());
     e.dismissed_ms = Some(now);
     append_line(&queue_path(store), &e).map_err(|err| err.to_string())?;
     counted(store, crate::stats::QUEEN_DISMISSED, &e, now, |ev| ev.why = e.dismissed.clone().unwrap_or_default());
+    drop(fence);
     Ok(e)
 }
 
 /// Skip `id` in `session`: it stays open but is not delivered again for `SKIP_MS`.
 pub fn skip(store: &Path, id: &str, session: &str, now: i64) -> Result<Entry, String> {
+    // The store's write fence from the read to the count (as `dismiss`): a question an erase removed
+    // never comes back as the text of its skipped event.
+    let fence = crate::fence::around(&queue_path(store)).map_err(|err| err.to_string())?;
     let e = find_open(store, id)?;
-    append_line(&skips_path(store), &Mark { id: e.id.clone(), session: session.into(), ms: now }).map_err(|err| err.to_string())?;
+    append_unfenced(&skips_path(store), &Mark { id: e.id.clone(), session: session.into(), ms: now }).map_err(|err| err.to_string())?;
     counted(store, crate::stats::QUEEN_SKIPPED, &e, now, |ev| ev.session = session.into());
+    drop(fence);
     Ok(e)
 }
 
@@ -1132,7 +1150,8 @@ pub fn eligible<'a>(
 /// The prompt hook's call (0 model calls): the one question to ask in `session`, whose work is in
 /// `repos` (computed only once the session has none delivered and the queue has open questions),
 /// recorded as delivered (delivered.jsonl). Its commands end with `scope`. None when nothing is
-/// eligible (`eligible`) or the store cannot record it: fails open. `BORG_QUEEN_ASK` is the caller's.
+/// eligible (`eligible`), the store cannot record it, or an erase holds the store's write fence past the
+/// hook's wait: fails open. `BORG_QUEEN_ASK` is the caller's.
 pub fn deliver(store: &Path, session: &str, repos: impl FnOnce() -> Vec<String>, scope: &str, now: i64) -> Option<Question> {
     if session.is_empty() {
         return None;
@@ -1141,6 +1160,10 @@ pub fn deliver(store: &Path, session: &str, repos: impl FnOnce() -> Vec<String>,
     if delivered.iter().any(|d| d.session == session) {
         return None;
     }
+    // The store's write fence from the queue's read to the count: a question an erase removed never
+    // comes back as the text of its delivered event. Refused (an erase holds it past the hook's wait),
+    // nothing is delivered this prompt.
+    let _fence = crate::fence::around(&queue_path(store)).ok()?;
     let open = open(store);
     if open.is_empty() {
         return None;
@@ -1152,12 +1175,12 @@ pub fn deliver(store: &Path, session: &str, repos: impl FnOnce() -> Vec<String>,
     let mut visits: Vec<Visit> = read_lines(&visits_path(store));
     if !visits.iter().any(|v| v.session == session) {
         let v = Visit { session: session.into(), ms: now };
-        append_line(&visits_path(store), &v).ok()?;
+        append_unfenced(&visits_path(store), &v).ok()?;
         visits.push(v);
     }
     let (_, e) = eligible(&open, &skips(store), &delivered, &visits, session, &repos, now)?;
     let n = open.iter().position(|o| o.id == e.id).unwrap_or_default() + 1;
-    append_line(&delivered_path(store), &Mark { id: e.id.clone(), session: session.into(), ms: now }).ok()?;
+    append_unfenced(&delivered_path(store), &Mark { id: e.id.clone(), session: session.into(), ms: now }).ok()?;
     counted(store, crate::stats::QUEEN_DELIVERED, e, now, |ev| ev.session = session.into());
     Some(Question::of(e, n, scope))
 }

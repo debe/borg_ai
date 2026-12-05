@@ -198,6 +198,11 @@ fn sweep(h: &dyn Harness, state: &Path, session: &str, locate: &dyn Fn() -> Opti
         }
     }
     let _ = std::fs::create_dir_all(state);
+    // The store's write fence first (fence.rs "Lock order"), then the `.swept` file's lock: the offsets
+    // and the carried line an erase may rewrite are read and saved with no erase between, and a sweep
+    // waiting for an erase holds no lock another sweep (a stop's) waits on. One that holds it past the
+    // wait leaves the offset where it was: the next sweep reads the segment again.
+    let Ok(_fence) = crate::fence::around(&file) else { return BTreeSet::new() };
     crate::live::locked(&file, || {
         // Again under the lock: a sweep that ran meanwhile moved the offset.
         let st = swept_of(h, &file, session);
@@ -208,44 +213,67 @@ fn sweep(h: &dyn Harness, state: &Path, session: &str, locate: &dyn Fn() -> Opti
         }
         let Some((read, carry)) = added(&st, &path, len, restart) else { return BTreeSet::new() };
         let Some((found, carry)) = assimilate::log_lines(h, &path, session, carry, read.lines) else { return BTreeSet::new() };
-        let got = if found.is_empty() { BTreeSet::new() } else { place(found) };
-        save(&file, &Swept { session: session.into(), harness: h.name().into(), path, offset: read.end, before: read.end_hash, carry });
-        got
+        let placed = if found.is_empty() { Placed::whole(BTreeSet::new()) } else { place(found) };
+        // A store whose fence refused its episodes keeps the offset where it was: the next sweep places
+        // the segment again, and each store skips the episodes it holds (learn.rs `record_new_in`).
+        if placed.whole {
+            save(&file, &Swept { session: session.into(), harness: h.name().into(), path, offset: read.end, before: read.end_hash, carry });
+        }
+        placed.got
     })
 }
 
-/// Where a sweep's episodes go: the stores that got one.
-type Place<'a> = &'a dyn Fn(Vec<Found>) -> BTreeSet<PathBuf>;
+/// Where a sweep's episodes go ([`Placed`]).
+type Place<'a> = &'a dyn Fn(Vec<Found>) -> Placed;
+
+/// What placing a sweep's episodes did: the stores that got one, and whether no store refused them. Not
+/// whole when an erase held a store's write fence past the wait (fence.rs `refused`): the sweep then
+/// keeps its offset, and the next sweep places them. Any other failure (a store that cannot be written)
+/// drops that store's episodes, as before the fence: a segment kept for it would be read again at every
+/// sweep, the transcript growing.
+#[derive(Debug)]
+struct Placed {
+    got: BTreeSet<PathBuf>,
+    whole: bool,
+}
+
+impl Placed {
+    fn whole(got: BTreeSet<PathBuf>) -> Placed {
+        Placed { got, whole: true }
+    }
+}
 
 /// Appends each episode to the store its cwd routes to (assimilate.rs `place`), unless that store holds
 /// it already (learn.rs `record_new_in`), and counts it as the hook would; the stores that got one. The
 /// collectives config is read only here, once there is something to route.
-fn record(found: Vec<Found>) -> BTreeSet<PathBuf> {
-    let Ok(cfg) = collective::load() else { return BTreeSet::new() };
+fn record(found: Vec<Found>) -> Placed {
+    let Ok(cfg) = collective::load() else { return Placed::whole(BTreeSet::new()) };
     let base = collective::root_of(&learn::home());
     record_in(found, cfg.as_ref(), &base)
 }
 
-fn record_in(found: Vec<Found>, cfg: Option<&Config>, base: &Path) -> BTreeSet<PathBuf> {
+fn record_in(found: Vec<Found>, cfg: Option<&Config>, base: &Path) -> Placed {
     let mut by: BTreeMap<PathBuf, Vec<Found>> = BTreeMap::new();
     for f in found {
         let Some(p) = assimilate::place(cfg, base, f) else { continue };
         by.entry(p.home).or_default().push(p.found);
     }
     let mut engineers = HashMap::new();
-    let mut got = BTreeSet::new();
+    let mut placed = Placed::whole(BTreeSet::new());
     for (home, eps) in by {
         let (cands, eps): (Vec<Found>, Vec<Found>) = eps.into_iter().partition(|f| f.episode.kind == learn::candidates::KIND);
-        let appended = learn::record_new_in(&home, eps, |f| assimilate::complete(f, &mut engineers)).unwrap_or_default();
-        for f in &appended {
+        let appended = learn::record_new_in(&home, eps, |f| assimilate::complete(f, &mut engineers));
+        for f in appended.iter().flatten() {
             assimilate::count_veto(&home, &f.episode);
         }
-        let candidates = learn::candidates::record_new_in(&home, cands, |f| assimilate::complete(f, &mut engineers)).unwrap_or_default();
-        if !appended.is_empty() || !candidates.is_empty() {
-            got.insert(home);
+        let candidates = learn::candidates::record_new_in(&home, cands, |f| assimilate::complete(f, &mut engineers));
+        let refused = |r: &std::io::Result<Vec<Found>>| r.as_ref().is_err_and(crate::fence::refused);
+        placed.whole &= !refused(&appended) && !refused(&candidates);
+        if appended.is_ok_and(|a| !a.is_empty()) || candidates.is_ok_and(|c| !c.is_empty()) {
+            placed.got.insert(home);
         }
     }
-    got
+    placed
 }
 
 // ---------------------------------------------------------------- the three moments
@@ -310,7 +338,7 @@ fn end_of(hs: &[&dyn Harness], session: &str, state: &Path, e: &Ends) -> BTreeSe
     let mut got = BTreeSet::new();
     for &h in hs {
         if let Some(found) = (e.export)(h) {
-            got.extend((e.place)(found));
+            got.extend((e.place)(found).got);
             continue;
         }
         got.extend(sweep(h, state, session, &|| (e.locate)(h), (Restart::Start, true), e.place));
@@ -664,6 +692,62 @@ mod tests {
         let before = touches();
         assert!(turn().is_empty());
         assert_eq!(touches() - before, 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A store whose write fence an erase holds past the wait refuses its episodes: the sweep keeps its
+    /// offset, and the next sweep places the segment again.
+    #[test]
+    fn a_store_that_refuses_its_episodes_keeps_the_offset() {
+        let root = temp("refused");
+        let (base, state, t) = (root.join("home"), root.join("state"), root.join("t.jsonl"));
+        let store = base.join("collectives/dev");
+        std::fs::create_dir_all(&store).unwrap();
+        let cfg: Config = serde_json::from_str(DEV).unwrap();
+        let place = |f: Vec<Found>| record_in(f, Some(&cfg), &base);
+        let turn = || sweep(&Claude, &state, CLAUDE_SESSION, &|| Some(t.clone()), (Restart::Start, false), &place);
+        grow(&t, &std::fs::read(claude_fixture()).unwrap());
+        let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let erase = {
+            let (store, held, release) = (store.clone(), held.0, release.1);
+            std::thread::spawn(move || {
+                let ex = crate::fence::exclusive(&store).unwrap();
+                held.send(()).unwrap();
+                release.recv().unwrap();
+                drop(ex);
+            })
+        };
+        held.1.recv().unwrap();
+        // This process's wait on the store expires once; its writers of it try once from here on.
+        assert!(crate::fence::shared_within(&store, std::time::Duration::from_millis(10)).is_err());
+        assert!(turn().is_empty(), "the store refused");
+        assert!(stored(&base).is_empty());
+        release.0.send(()).unwrap();
+        erase.join().unwrap();
+        assert_eq!(turn().len(), 1, "the same segment, placed now");
+        let whole: Vec<Episode> = assimilate::claude_session(&claude_fixture()).into_iter().map(|f| f.episode).collect();
+        assert_eq!(ids(&stored(&base)), ids(&whole));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A store that cannot be written (a file where its directory should be) is no erase: the sweep
+    /// moves its offset on, so the next turn reads only what the transcript added.
+    #[test]
+    fn a_store_that_cannot_be_written_does_not_hold_the_offset() {
+        let root = temp("unwritable");
+        let (base, state, t) = (root.join("home"), root.join("state"), root.join("t.jsonl"));
+        std::fs::create_dir_all(base.join("collectives")).unwrap();
+        std::fs::write(base.join("collectives/dev"), "").unwrap();
+        let cfg: Config = serde_json::from_str(DEV).unwrap();
+        let place = |f: Vec<Found>| record_in(f, Some(&cfg), &base);
+        let turn = || sweep(&Claude, &state, CLAUDE_SESSION, &|| Some(t.clone()), (Restart::Start, false), &place);
+        grow(&t, &std::fs::read(claude_fixture()).unwrap());
+        assert!(turn().is_empty(), "nothing placed");
+        let swept = load(&swept_file(&state, CLAUDE_SESSION)).expect("the offset was saved");
+        assert_eq!(swept.offset, std::fs::metadata(&t).unwrap().len(), "moved on to the transcript's end");
+        let before = touches();
+        assert!(turn().is_empty());
+        assert_eq!(touches() - before, 1, "the next turn reads nothing again");
         let _ = std::fs::remove_dir_all(root);
     }
 

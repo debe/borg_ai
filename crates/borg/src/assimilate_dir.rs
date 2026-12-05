@@ -46,7 +46,6 @@
 //! (assimilate.rs `skip_words`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -673,11 +672,13 @@ fn append_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut text = String::new();
     for r in rows {
-        writeln!(f, "{}", serde_json::to_string(r).map_err(std::io::Error::other)?)?;
+        text.push_str(&serde_json::to_string(r).map_err(std::io::Error::other)?);
+        text.push('\n');
     }
-    Ok(())
+    // One write, under the store's write fence (fence.rs).
+    crate::fence::append(path, text.as_bytes())
 }
 
 /// The repo name lessons carry: the git top-level's directory name.
@@ -840,7 +841,16 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: Ask, now: i64
         return report;
     }
     // An erased lesson (forget.rs) is never imported again: its chunk keeps its `assimilated.jsonl` line,
-    // so it is known and not asked, and a fresh answer that gives its id is dropped here.
+    // so it is known and not asked, and a fresh answer that gives its id is dropped here. The erases are
+    // read and the lessons written under the store's write fence (fence.rs): none runs between.
+    let _fence = match crate::fence::around(&home.join("lessons.jsonl")) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("borg assimilate: {e}");
+            report.failed.extend(done.iter().map(|d| d.key.clone()));
+            return report;
+        }
+    };
     let mut known_lessons: HashSet<String> = learn::lessons(&home.join("lessons.jsonl")).into_iter().map(|l| l.id).collect();
     known_lessons.extend(crate::forget::Erased::read(&home).lessons);
     for d in &done {

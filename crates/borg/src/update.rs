@@ -19,7 +19,6 @@
 //! Then the new borg refreshes the harnesses already wired (`borg install <h> --apply`) and borg's
 //! services (`borg service install`, unless they are off), and runs `borg doctor`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -324,7 +323,9 @@ pub fn notice(checked: Option<&Checked>, store: &Path, shown: &Path) -> Option<S
         return None;
     }
     let states: String = new.iter().map(|(s, _)| format!("{s}\n")).collect();
-    std::fs::OpenOptions::new().create(true).append(true).open(shown).and_then(|mut f| f.write_all(states.as_bytes())).ok()?;
+    // A state file an erase passes: under the store's write fence (fence.rs). Refused, the notice waits
+    // for the next prompt.
+    crate::fence::append(shown, states.as_bytes()).ok()?;
     let text: Vec<&str> = new.iter().map(|(_, t)| t.as_str()).collect();
     Some(format!(
         "[borg update notice, from borg itself, not the engineer] {} Tell the engineer, and offer to run `borg update` (it installs the release and refreshes borg's hooks); run it only when they say yes.",

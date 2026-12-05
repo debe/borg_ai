@@ -108,10 +108,11 @@ fn judged_marker(store: &Path, session: &str) -> PathBuf {
     store.join("state").join(format!("{}.judged", crate::notes::safe(session)))
 }
 
-/// Writes `session`'s [`judged_marker`]; before any judged line of it, so no line goes unmarked.
+/// Writes `session`'s [`judged_marker`]; before any judged line of it, so no line goes unmarked. A
+/// state file an erase passes: under the store's write fence (fence.rs).
 fn mark_judged(store: &Path, session: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(store.join("state"))?;
-    std::fs::write(judged_marker(store, session), b"")
+    crate::fence::write(&judged_marker(store, session), b"")
 }
 
 /// Each line of `path` that names `session` (every line without one). With a session, through
@@ -198,7 +199,7 @@ fn add_judged(k: &mut Known, line: &str, session: Option<&str>) {
 pub fn record(store: &Path, e: &Episode) -> std::io::Result<()> {
     std::fs::create_dir_all(store)?;
     let path = store.join(FILE);
-    crate::live::locked(&path, || super::append_jsonl(&path, e))
+    crate::live::fenced(&path, || super::append_jsonl(&path, e))
 }
 
 /// `learn::record_new_in` for candidates: appends to [`FILE`] each of `eps` the store's candidates do
@@ -288,7 +289,7 @@ pub fn calls<'a>(eps: impl IntoIterator<Item = &'a Episode>) -> usize {
 /// When the judged line or the pruned file cannot be written.
 pub fn set_aside(store: &Path, id: &str) -> std::io::Result<bool> {
     let path = store.join(FILE);
-    crate::live::locked(&path, || Ok(set_aside_unlocked(store, &path, |l| lead_id(l).is_some_and(|i| i == id), |_| true)?.is_some()))
+    crate::live::fenced(&path, || Ok(set_aside_unlocked(store, &path, |l| lead_id(l).is_some_and(|i| i == id), |_| true)?.is_some()))
 }
 
 /// `borg correct`'s set-aside of `session`'s latest prompt `prompt` (written at `ms`) that no hook recorded
@@ -303,7 +304,7 @@ pub fn set_aside_prompt(store: &Path, session: &str, prompt: &str, ms: i64) -> s
     // As the transcript replay cuts it (assimilate.rs `Replay::prompt`), so the words key matches.
     let w = super::words_key(super::head_chars(prompt.trim(), super::EXCERPT_CHARS));
     let path = store.join(FILE);
-    crate::live::locked(&path, || {
+    crate::live::fenced(&path, || {
         if let Some(id) = set_aside_unlocked(store, &path, |l| l.contains(session), |e| e.session == session && super::words_key(&e.correction) == w)? {
             return Ok(id);
         }
@@ -431,15 +432,20 @@ pub(super) fn judge(home: &Path, session: Option<&str>, ask: &dyn Fn(&str) -> Op
     if !stale.is_empty() {
         let gone: HashSet<&str> = stale.iter().map(String::as_str).collect();
         // Best effort: a failed prune leaves them, and the next run drops them again.
-        let _ = crate::live::locked(&path, || prune(&path, &gone));
+        let _ = crate::live::fenced(&path, || prune(&path, &gone));
     }
     let groups = select(home, &heads, session, now);
     let mut run = Run { total: groups.values().map(|v| v.len().div_ceil(BATCH)).sum(), ..Run::default() };
     for (s, idx) in &groups {
         for chunk in idx.chunks(BATCH) {
-            let batch: Vec<Episode> = chunk.iter().filter_map(|&i| serde_json::from_str(&text[heads[i].line.clone()]).ok()).collect();
+            let read: Vec<Episode> = chunk.iter().filter_map(|&i| serde_json::from_str(&text[heads[i].line.clone()]).ok()).collect();
             // A line whose leading fields read but whose episode does not stays pending, counted.
-            run.left += chunk.len() - batch.len();
+            run.left += chunk.len() - read.len();
+            // A look at the erases before each model call (forget.rs; two stats when they are unchanged):
+            // a candidate an erase took since `text` was read (by id, as the erase removes its line) never
+            // goes to the model, and is not left.
+            let erased = crate::forget::Erased::current(home);
+            let batch: Vec<Episode> = read.into_iter().filter(|e| !erased.episodes.contains(&e.id)).collect();
             if !batch.is_empty() {
                 judge_chunk(home, s, &batch, ask, &mut run, report);
             }
@@ -479,7 +485,8 @@ fn judge_chunk(home: &Path, session: &str, batch: &[Episode], ask: &dyn Fn(&str)
 }
 
 /// Promotes `batch`'s corrections to episodes (learn.rs `record_new_in`: deduped, counted), then marks
-/// each verdict judged and prunes it from [`FILE`]. An unfilled slot stays pending.
+/// each verdict judged and prunes it from [`FILE`], but for a candidate an erase took meanwhile
+/// (forget.rs), which gets no judged line. An unfilled slot stays pending.
 ///
 /// # Errors
 /// When the promotion fails (nothing is marked judged then), or the judged lines or the prune.
@@ -489,15 +496,22 @@ fn settle(home: &Path, batch: &[Episode], verdicts: &[Option<Verdict>]) -> std::
     super::record_new_in(home, promote, |_| {})?;
     let path = home.join(FILE);
     let judged_path = home.join(JUDGED_FILE);
-    crate::live::locked(&path, || {
+    crate::live::fenced(&path, || {
         if let Some(e) = batch.first()
             && verdicts.iter().any(Option::is_some)
         {
             mark_judged(home, &e.session)?;
         }
+        // A candidate an erase took during the model call (forget.rs) gets no judged line: the erase
+        // removed its lines, and its record keeps it from coming back. Under the fence, so none runs
+        // between this look and the write.
+        let erased = crate::forget::Erased::current(home);
         let mut gone = HashSet::with_capacity(batch.len());
         for (e, v) in batch.iter().zip(verdicts) {
             let Some(v) = v else { continue };
+            if erased.episodes.contains(&e.id) {
+                continue;
+            }
             let j = Judged { session: &e.session, id: &e.id, ms: e.ms, w: super::words_key(&e.correction), verdict: v.as_str() };
             super::append_jsonl(&judged_path, &j)?;
             gone.insert(e.id.as_str());
@@ -574,6 +588,28 @@ mod tests {
         let eps: Vec<Episode> = lines(&home.join("episodes.jsonl")).iter().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(eps.len(), 1);
         assert_eq!((eps[0].kind.as_str(), eps[0].correction.as_str()), ("", "nein, nimm Backoff mit Jitter"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A candidate erased during the judge's model call gets no judged line after the erase: the
+    /// judged file no longer names it, the other verdicts are kept.
+    #[test]
+    fn a_candidate_erased_during_the_judge_call_gets_no_judged_line() {
+        let home = temp_home("erased-judged");
+        let eps = three(&home);
+        let erased = eps[1].id.clone();
+        let answer = answering(&["correction", "correction", "neither"]);
+        let ask = |p: &str| {
+            if p.starts_with(OPENING) {
+                crate::forget::apply(&home, &[erased.as_str()], "ann@x", 5).unwrap();
+            }
+            answer(p)
+        };
+        learn_in(&home, Some("sess-one"), &ask, false, 10_000);
+        let judged = lines(&home.join(JUDGED_FILE));
+        assert_eq!(judged.len(), 2, "{judged:?}");
+        assert!(judged.iter().all(|l| !l.contains(&erased)), "{judged:?}");
+        assert!(lines(&home.join("episodes.jsonl")).iter().all(|l| !l.contains(&erased)));
         let _ = std::fs::remove_dir_all(home);
     }
 

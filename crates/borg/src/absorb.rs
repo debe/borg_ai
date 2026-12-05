@@ -206,9 +206,10 @@ pub fn note(text: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(redacted))
 }
 
-/// Appends one record per id (in order, each once) to the store's log, each line in one write
-/// (learn.rs `append_line`). `version` gives a lesson's current version for an absorb (None: not in the
-/// store yet); a release carries neither note nor version. Returns the records written.
+/// Appends one record per id (in order, each once) to the store's log, each line in one write under the
+/// store's write fence (learn.rs `append_line`: the mesh's quarantine rewrites the log). `version` gives
+/// a lesson's current version for an absorb (None: not in the store yet); a release carries neither
+/// note nor version. Returns the records written.
 ///
 /// # Errors
 /// When a line cannot be appended; the records before it are written.

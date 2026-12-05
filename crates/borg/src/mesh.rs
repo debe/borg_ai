@@ -111,7 +111,7 @@ pub fn note(home: &Path, s: &Session<'_>, now: i64) -> std::io::Result<()> {
         std::fs::write(&tmp, kept)?;
         return std::fs::rename(&tmp, &path);
     }
-    crate::learn::append_line(&path, &line)
+    crate::learn::append_line_unfenced(&path, &line)
 }
 
 /// A record of origins.jsonl, read for the line it names, who stamped it and when; its signature is not

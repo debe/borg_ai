@@ -16,7 +16,6 @@
 //! automatic step on; `borg facets --apply` works either way.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,7 +159,8 @@ pub fn enabled() -> bool {
 /// calls at a time; each lesson with facets is appended as a new line of the same id and version
 /// (readers keep the latest line), its question, consequence and every other field unchanged, unless the
 /// lesson changed in the store meanwhile. An erased lesson (forget.rs) is never asked about nor written
-/// again, though a sync may bring its lines back. After 3 failures without a success the run stops asking.
+/// again, though a sync may bring its lines back; one erased while the run goes is skipped at its turn,
+/// or, erased while the model answered, not written. After 3 failures without a success the run stops asking.
 pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, jobs: usize, now: i64) -> Report {
     let erased = crate::forget::Erased::beside(path);
     let todo: Vec<Lesson> =
@@ -178,12 +178,22 @@ pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, 
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(l) = todo.get(i) else { break };
+                    let lock = || out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if failures.load(Ordering::SeqCst) >= crate::runner::MAX_FAILURES && successes.load(Ordering::SeqCst) == 0 {
-                        out.lock().unwrap().failed.push(l.id.clone());
+                        lock().failed.push(l.id.clone());
+                        continue;
+                    }
+                    // Erased since `todo` was made (forget.rs; two stats when the erases are unchanged): its
+                    // text never goes to the model.
+                    if crate::forget::Erased::current_beside(path).lessons.contains(&l.id) {
                         continue;
                     }
                     let got = generate(l, ask);
-                    let mut r = out.lock().unwrap();
+                    // Read and written under the store's write fence (fence.rs): an erase that took the
+                    // lesson never runs between the looks below and the write. Taken before the report's
+                    // lock: a worker that waits for an erase holds up no other.
+                    let fence = got.is_some().then(|| crate::fence::around(path));
+                    let mut r = lock();
                     let Some((facets, cost)) = got else {
                         failures.fetch_add(1, Ordering::SeqCst);
                         r.failed.push(l.id.clone());
@@ -191,9 +201,13 @@ pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, 
                     };
                     successes.fetch_add(1, Ordering::SeqCst);
                     r.cost_usd += cost.unwrap_or(0.0);
+                    let Some(Ok(_fence)) = fence else {
+                        r.failed.push(l.id.clone());
+                        continue;
+                    };
                     // Erased while the model answered (`borg memory forget`): a new line would bring its
                     // text back. One small file per answer, or a failed open when there is none.
-                    if crate::forget::Erased::beside(path).lessons.contains(&l.id) {
+                    if crate::forget::Erased::current_beside(path).lessons.contains(&l.id) {
                         continue;
                     }
                     // Written under the lock, against the store as it is now: a lesson merged or replaced
@@ -214,7 +228,7 @@ pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, 
             });
         }
     });
-    report = out.into_inner().unwrap();
+    report = out.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     report.cost_usd += 0.0; // an empty f64 sum is -0.0
     report
 }
@@ -225,8 +239,9 @@ pub fn beside(lessons: &Path) -> PathBuf {
 }
 
 fn append<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{}", serde_json::to_string(v).map_err(std::io::Error::other)?)
+    let mut line = serde_json::to_string(v).map_err(std::io::Error::other)?;
+    line.push('\n');
+    crate::fence::append(path, line.as_bytes())
 }
 
 pub const USAGE: &str = "usage: borg facets [--apply] [--store LESSONS.jsonl] [--jobs N]";

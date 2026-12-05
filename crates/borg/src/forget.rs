@@ -49,31 +49,48 @@
 //!   an erased id as a whole token goes: every reader skips it, and it may hold the text.
 //! - The copies borg leaves beside a file (`lessons.jsonl.bak-*`, `episodes.jsonl.before-move-*`,
 //!   `outcomes.jsonl.bak-*`, and a mesh quarantine's `<log>.quarantine-tmp`, borg-mesh origin.rs, which
-//!   a quarantine that stopped midway leaves): rewritten the same way. A copy of a file whose writers
-//!   lock it is rewritten under that file's lock, as the file is: a quarantine holds its log's lock while
-//!   it writes the copy, then renames it over the log. This module's own leftover temporary files, beside
-//!   any file it rewrites, are deleted.
+//!   a quarantine that stopped midway leaves; a quarantine writes it and renames it over its log under the
+//!   write fence, so the erase never meets one in flight): rewritten the same way. This module's own
+//!   leftover temporary files, beside any file it rewrites, are deleted.
 //! - Derived: `beliefs*.bin` and `select-summary.json` are deleted when the outcome log changed, since
 //!   their checks miss an edit that keeps a log's length (facts.rs, select/summary.rs `read_at`). A
-//!   summary a hook or `borg learn` folded from the old log and saves afterwards, without a lock, names
-//!   that log's inode (select/summary.rs `Summary::log`) and is never resumed. The
-//!   vector index is dropped and rebuilt when it holds an erased lesson. `reach-plan.json` is deleted when
-//!   it names one. `mesh/origins.jsonl` loses the records of the synced lines removed.
+//!   summary or beliefs a hook or `borg learn` folded from the old log before the erase and saves after
+//!   it names that log's inode (select/summary.rs `Summary::log`, facts.rs's checkpoint) and is never
+//!   resumed. The vector index is dropped and rebuilt when it holds an erased lesson. `reach-plan.json` is
+//!   deleted when it names one. `mesh/origins.jsonl` loses the records of the synced lines removed.
 //!
 //! **The record.** Once every rewrite succeeded, the erase appends one line to `erased.jsonl` ([`FILE`];
-//! local in this release): `{"kind": "erase", "ms", "by", "lessons", "episodes": [{"id", "session",
-//! "ms", "words", "from_call"?, "prompt"?}], "hashes", "at"?}`. It holds no text: the ids, each episode's
-//! session, time and words key (learn.rs `words_key`), the blake3 of every synced-log line removed
-//! (borg-mesh lines.rs `hash`), and `at`, the outcome log's length right after its rewrite. [`Erased`] reads it,
-//! and every path that could bring an erased item back consults it: learn.rs `Known::holds` (the
-//! transcript sweep, `borg assimilate`, the candidates), notes/regret.rs `Held` (the regret episodes of
-//! git history and `review_fix.rs`'s review findings), the learned set (`learned_episodes`, `borg learn`'s
-//! done set), conscience.rs `load_unweighted_with` and its constraints (a line received or imported again
-//! is never delivered), `assimilate_dir.rs`'s import, and cues.rs `fill` (an answer for a lesson erased
-//! while the model ran is not written). A recapture matches by id, by session and words,
-//! or, for a prompt's episode, by a prompt of its session within learn.rs `SAME_MS`, as `Known::holds`
-//! matches a held one. The selection replay counts graded records before `at` as "before an erase"
-//! (select/replay.rs P1), since the rewrite moved the byte offsets their summary keys name.
+//! local in this release): `{"kind": "erase", "ms", "by", "lessons", "episodes": [{"id", "session", "ms",
+//! "words", "from_call"?, "prompt"?}], "hashes", "at"?}`. It holds no text: the erase's time and
+//! engineer, the ids, each episode's session, time and words key (learn.rs `words_key`), the blake3 of
+//! every synced-log line removed (borg-mesh lines.rs `hash`), and `at`, the outcome log's length right
+//! after its rewrite. The time is the run's, or one past the latest erase's the store held when it
+//! planned (`erased.jsonl` and `erasing.json`) when that is not earlier, so the time and engineer name
+//! one erase of the store alone: an erase that finishes one stopped midway writes its own record and
+//! `erasing.json`, never the other's. [`Erased`] reads it, and every path that could bring an erased item
+//! back consults it: learn.rs `Known::holds` (the transcript sweep, `borg assimilate`, the candidates),
+//! notes/regret.rs `Held` (the regret episodes of git history and `review_fix.rs`'s review findings,
+//! looked at again under the fence as each is appended, learn.rs `record_unerased_in`), the
+//! learned set (`learned_episodes`, `borg learn`'s done set), conscience.rs `load_unweighted_with` and
+//! its constraints (a line received or imported again is never delivered), `assimilate_dir.rs`'s import,
+//! the reasoning excerpts notes.rs `attach` reads from a session's state files before it writes their git
+//! notes (`append_reasoning`: one naming an erased episode is not appended), and the paths that call a
+//! model on what they read before (cues.rs `fill`, facets.rs, learn.rs `learn_unlocked`, `borg reach`'s
+//! plan, reach.rs `save_plan`, and every outcome line with the judge's reasons or a check's whys,
+//! outcome.rs `append_uncounted`, which the hooks' judge and checks write through): an answer for a
+//! lesson or episode erased while the model ran is not written, or for an outcome line written without
+//! that lesson's reason and why; each looks at the erases and writes under the store's write fence, so no
+//! erase runs between the look and the write (learn.rs also refuses an answer whose prompt listed a lesson
+//! erased meanwhile). The runs that call a model once per item of a list made at their start (`borg
+//! learn`'s episodes and its candidates' batches, the session-end judge's batches, hook.rs
+//! `judge_session`, `borg reach`'s classification, reach.rs `classify`, the cues, the facets) also look at
+//! the erases before each call: an episode or lesson an erase took is not sent, nor listed among `borg
+//! learn`'s similar lessons, after that erase finished, and the session-end judge reads the session's
+//! state again, under the fence, once an erase came since it read it. A recapture matches by id, by
+//! session and words, or, for a prompt's episode, by a prompt of its session within learn.rs `SAME_MS`,
+//! as `Known::holds` matches a held one. The selection replay counts graded records before `at` as
+//! "before an erase" (select/replay.rs P1), since the rewrite moved the byte offsets their summary keys
+//! name.
 //!
 //! **Out of reach.** The dry run lists what the erase cannot change: the peers' copies of the synced
 //! logs when the collective syncs over the mesh (erases travel only in a later release, so the next sync
@@ -83,92 +100,96 @@
 //! to), lessons an outside store absorbed, hand-off briefs on the repos' remotes and git notes, and the
 //! other collective a lesson `borg move` took here or away holds its text in (moves.rs: it keeps its id
 //! there; this store names where it came from in `PLACED_FILE`, and only that it went for one moved away).
+//! Not in the dry run: a codex waiter's wake log (listen.rs, `listen/<session>.log`) that a borg before
+//! this one wrote holds the questions of the lessons its wakes asked; this one logs no lesson text. The
+//! log goes when the session stops listening, and is cut once past 64 KiB.
 //!
-//! **Safety.** One erase runs at a time (the lock of `erasing.json`, which only an erase takes). It is
-//! planned under the store's locks (`lessons.jsonl`, then `episodes.jsonl` and `candidates.jsonl`, the
-//! order `borg learn` takes them) and applied there. Before the first rewrite the
-//! plan goes to `erasing.json` ([`PENDING`], the record without `at`, synced with its directory), which
-//! [`Erased`] reads too: an erase stopped midway still keeps everything it reached from coming back, and
-//! running it again finishes it. It is written again when a writing pass removes synced lines the passes
-//! before it did not see (appended meanwhile), so it holds every hash removed. One stopped after the outcome log's rewrite but before `erasing.json`
-//! got `at` gets the log's length when run again: it may count a few later records as before the erase,
-//! and fails none. One that cannot be read stops the next run (and its dry run says so) rather than
-//! being dropped. A file a dry run cannot read stops it with that file's error, and the exit code 1.
-//! Each rewrite writes a temporary file, synced, and renames it over the original; the temporary file is
-//! removed on any failure, and no backup with the text is kept. The record is appended last, after a
-//! line end when a failed append left the file's last line without one, and synced; `erasing.json` is
-//! removed only once the record reads back, so an erase whose record was torn or lost stays pending.
+//! **Safety.** `--apply` holds the store's write fence (fence.rs) exclusive for its whole rewrite: the
+//! fence of every directory it rewrites in (`fence_dirs`: the store, and `BORG_STATE` when that lies
+//! outside it), taken in path order. Every borg writer of a file it changes takes that fence shared
+//! around its write, or around a read-modify-write cycle (live.rs `fenced`; the selection's decision,
+//! hook.rs `decide`, from the outcome log's tail it folds to the graded record naming it; the queen's
+//! answer, dismissal, skip and delivery and `borg reach --apply`, from the question or lessons they read
+//! to the lines they write from them; the mesh's stamp, borg-mesh cache.rs `stamp`, from the logs it
+//! reads to their origin records): the appends (learn.rs `append_line`, outcome.rs `append`, the
+//! statistics, the queen's queue, the reasoning, the mesh's merge and settle), the hooks' state files,
+//! presence records, the candidates' prunes, `borg move`'s rewrites, the transcript sweep's offsets and
+//! the caches; the mesh's quarantine takes it exclusive, as the erase does, for its read and rename of a
+//! synced log (borg-mesh origin.rs `quarantine`; it also takes the log's lock, which the messages'
+//! writers take instead of the fence). So no writer runs while it rewrites: no line appended meanwhile is lost, and no
+//! cycle that read a file before the erase writes it back after. Files no erase rewrites (the messages,
+//! the hand-off log, the mesh's sessions, the queen's skips and deliveries, ...) and removals of files
+//! take no fence (fence.rs "Removals"), except the synced logs the quarantine rewrites and no erase does
+//! (the statistics' rollups, the team outcomes, the absorbs): their writers take the fence for the
+//! quarantine, so they wait for an erase too. It also makes one erase rewrite at a time; the erase's last
+//! steps (the record, `erasing.json`'s removal) hold the fence shared, and it removes `erasing.json` only
+//! when that still names it (its time and engineer, "The record"). The erase waits for the writers at
+//! most `fence::ERASE_WAIT` for all its fences, then stops with "busy, try again", having changed
+//! nothing. A writer that meets it waits at most `fence::WRITER_WAIT` per write, and a hook at most
+//! `fence::HOOK_WAIT` for all its writes together; one whose thread holds a file lock tries once
+//! (fence.rs "Lock order": no borg process waits for an erase while it holds a lock a hook takes). Then
+//! it skips the write (fence.rs `SKIPPED` counts it; `--apply` prints how many it skipped). A transcript
+//! sweep whose store's fence refused its episodes keeps its offset, so the next sweep places them; a
+//! session's end that exports the session (opencode, sweep.rs `end_of`) keeps nothing, and those episodes
+//! are not recorded. Writers of a borg built before the fence take none.
 //!
-//! Two kinds of file wait until the store's locks are let go, so the erase never holds one lock while it
-//! waits for another that a writer holding the second asks for (the transcript sweep holds a session's
-//! `.swept` and then records into `episodes.jsonl`). A file whose writers lock it (its `<file>.lock`
-//! exists, live.rs `locked`: a session's state, the steering inbox) is rewritten under that lock alone,
-//! and only when a pass without writing, under the store's locks, finds it changing. The outcome log is
-//! rewritten under the selection's decision lock (hook.rs `decide_lock`), which a check holds while it
-//! reads the log's tail into the summary and appends the graded record naming it; the summary and the
-//! beliefs derived from the log are deleted under it too, and only then does `erasing.json` get `at`.
-//! A check that cannot take that lock in time falls back to the fixed rule. The statistics and origin
-//! records are passed again when these later passes find queen questions or synced lines the first did
-//! not. The episode files (`episodes.jsonl`, the candidates and their copies) are rewritten last, under
-//! their locks taken again in `borg learn`'s order: the state, presence and statistics passes match by
-//! the erased episodes' words, which only these lines hold, so an erase stopped before them still finds
-//! the words when run again.
+//! What is left is about crashes. It plans under the fence. Before the first rewrite the plan goes to
+//! `erasing.json` ([`PENDING`], the record without `at`, with the hashes of the synced lines a pass
+//! without writing finds, synced with its directory), which [`Erased`] reads too: an erase stopped midway
+//! still keeps everything it reached from coming back, and running it again finishes it. Once the outcome
+//! log is rewritten, `erasing.json` is written again with its length (`at`); one stopped between gets the
+//! log's length when run again: it may count a few later records as before the erase, and fails none. One
+//! that cannot be read stops the next run (and its dry run says so) rather than being dropped. A file a
+//! dry run cannot read stops it with that file's error, and the exit code 1. Each rewrite writes a
+//! temporary file, synced, and renames it over the original; the temporary file is removed on any
+//! failure, and no backup with the text is kept. The episode files (`episodes.jsonl`, the candidates and
+//! their copies) are rewritten last: the state, presence and statistics passes match by the erased
+//! episodes' words, which only these lines hold, so an erase stopped before them still finds the words
+//! when run again. The fence is let go before the vector index is dropped (under its own lock, vectors.rs
+//! `drop_index_naming`, which a rebuild holds while it embeds; the index holds ids and vectors, no text),
+//! so no writer waits for a rebuild. Whether the index holds an erased lesson is decided under that lock,
+//! after any rebuild in flight wrote its manifest: one that loaded the lessons before the rewrite and
+//! writes an erased lesson's vector after it never keeps it. The record is appended last, under the fence
+//! shared, after a line end when a failed append left the file's last line without one, and synced;
+//! `erasing.json` is removed only once the record reads back, so an erase whose record was torn or lost
+//! stays pending, and a guard, which looks at `erasing.json` before `erased.jsonl` (`Erased::read`),
+//! finds an erase finishing meanwhile in the one or the other.
 //!
-//! Writers that append without a lock (outcome.rs `append`, the statistics, the constraints and
-//! reasoning, the mesh's merge) are caught by the reader of the old file: the lines appended while the
-//! pass ran, and those that reach the old file after the rename through a handle opened before it, are
-//! read from it after the rename, judged, and appended to the new file. A file replaced, moved or cut
-//! shorter before the rename is passed again, and so is one that grew past a last line without its end
-//! (a writer finished that line, whose halves would be judged apart), and one written anew in place
-//! (hook.rs writes a session's `.lastprompt` and `.task` so, without a lock), which keeps its inode and
-//! may leave it longer: as follow.rs `follow` trusts an extension, the `follow::GUARD` bytes before the
-//! end the pass read must still read the same. A line an appending writer adds to the old file after
-//! its last read is lost, and so is what one writing in place writes between that check and the rename;
-//! each window is a few instructions.
-//!
-//! presence.rs `touch` rewrites a session's presence record without a lock, carrying its `prompt` over
-//! to the next event. A hook of an erased episode's session that read the record before the erase's
-//! rename and renames its own after it brings the prompt's first line back; the session's later events
-//! carry it until its next prompt, or presence.rs drops the record after a day. The window is one hook's
-//! read to rename, and only for a session that runs while its own episode is erased.
+//! The dry run takes no fence: it reads while borg writes, so nothing it lists is guaranteed until
+//! `--apply`, which plans again under the fence (and says so).
 //!
 //! **Cost.** The ids, keys and hashes go into hash sets first. Each pass is one stream over its file,
 //! O(its bytes), with O(1) lookups per line (per token for the token rule), never O(lines × ids). A
-//! changed file is written once, whole; its bytes before the first changed line are read twice (the
-//! pass, then the copy into the new file), so a changed file is read up to twice. A file left as it was
-//! is only read. A plan reads the lessons files twice (their episode lists for the closure, then the
-//! rule), the episode files twice (the erased episodes' keys and words, then the rule) and the
-//! constraints twice (the ids ratified from an erased lesson or asked for as their own, then the
-//! rule); a line of the lessons and episodes is parsed whole only when its id is erased. The files a
-//! rule cannot change are not passed:
-//! the lessons, cues, constraints and outcome log when no lesson is erased, the episode files and the
-//! reasoning when no episode is (nor read for keys), the origin records when no synced line is removed;
-//! a line of the outcome log is parsed only when it names an erased lesson. `--apply` plans once, under
-//! the locks. Before writing it passes without writing only the synced logs (`lessons.jsonl`, the
-//! constraints, the reasoning, the quarantine), for the hashes `erasing.json` holds, unless everything
-//! it reaches was erased before and none is pending: only then can nothing be left, and every file is
-//! passed to see. A synced log whose writers lock it (the constraints and the reasoning on a node that
-//! syncs) and that this pass found changing is not passed again to see before its rewrite. So `lessons.jsonl` is read three times (four when the vector index is dropped:
+//! changed file is written once, whole; its bytes before the first changed line are read twice (the pass,
+//! then the copy into the new file), so a changed file is read up to twice. A file left as it was is only
+//! read. A plan reads the lessons files twice (their episode lists for the closure, then the rule), the
+//! episode files twice (the erased episodes' keys and words, then the rule) and the constraints twice
+//! (the ids ratified from an erased lesson or asked for as their own, then the rule); a line of the
+//! lessons and episodes is parsed whole only when its id is erased. The files a rule cannot change are
+//! not passed: the lessons, cues, constraints and outcome log when no lesson is erased, the episode files
+//! and the reasoning when no episode is (nor read for keys), the origin records when no synced line is
+//! removed; a line of the outcome log is parsed only when it names an erased lesson. `--apply` plans
+//! once, under the fence. Before writing it passes without writing only the synced logs (`lessons.jsonl`,
+//! the constraints, the reasoning, the quarantine), for the hashes `erasing.json` holds, unless
+//! everything it reaches was erased before and none is pending: only then can nothing be left, and every
+//! file is passed to see. So `lessons.jsonl` is read three times (four when the vector index is dropped:
 //! vectors.rs `refresh` rebuilds it from the file afterwards), the constraints three times, the other
-//! lessons and episode files, the reasoning and the quarantine twice, the outcome log once, and a file
-//! whose writers lock it once, or twice when it changes; each plus its prefix again when it changes.
-//! When everything it reaches was erased before and none is pending, every file is passed once more
-//! without writing first, in place of the synced logs' pass, so each count above but theirs is one
-//! higher. O(total bytes) still. Appends during a rewrite cost only their own
-//! bytes (read from the old file after the rename). A rewrite starts again, reading its file whole once
-//! more, only for a file replaced, moved, cut shorter or written anew in place meanwhile, or one whose
-//! torn last line a writer finished (the check reads `follow::GUARD` bytes, and the pass keeps as many
-//! of the last it read): at most `REWRITE_TRIES` passes, then it fails and the erase stays pending. The queue is
-//! parsed per line only when a queen lesson is erased, and a line of the reasoning only when it names an
-//! erased id. A statistics event's text is decoded only when its session and ms are an erased episode's,
-//! or, for a review finding, its session is an erased review finding's. The closure is a breadth-first
-//! walk over the lessons' episode lists, O(their total length). For what is out of reach, a plan reads
-//! `messages.jsonl` and the hand-off log once each when an erased episode has a session, and
-//! `absorbed.jsonl` and moves.rs `PLACED_FILE` once each when a lesson is erased.
-//! `Erased::read` is one pass over `erased.jsonl`, and two failed opens when there is none; a plan reads
-//! it once. While `erasing.json` exists, each look at it (`pending`, which `--apply` takes twice) scans
-//! `erased.jsonl` once more for its record (`recorded`), and `--apply` scans it once more after
-//! appending its record, to see it read back before `erasing.json` goes.
+//! lessons and episode files, the reasoning and the quarantine twice, and every other file once; each
+//! plus its prefix again when it changes. When everything it reaches was erased before and none is
+//! pending, every file is passed once more without writing first, in place of the synced logs' pass, so
+//! each count above but theirs is one higher. O(total bytes) still. The fences cost one `open`, `flock`
+//! and `close` per fence directory (fence.rs). The queue is parsed per line only when a queen lesson is
+//! erased, and a line of the reasoning only when it names an erased id. A statistics event's text is
+//! decoded only when its session and ms are an erased episode's, or, for a review finding, its session is
+//! an erased review finding's. The closure is a breadth-first walk over the lessons' episode lists,
+//! O(their total length). For what is out of reach, a plan reads `messages.jsonl` and the hand-off log
+//! once each when an erased episode has a session, and `absorbed.jsonl` and moves.rs `PLACED_FILE` once
+//! each when a lesson is erased. `Erased::read` is one pass over `erased.jsonl`, and two failed opens
+//! when there is none; a plan reads it once. A guarded write (outcome.rs `append_uncounted`, `borg
+//! learn`'s lessons, the cues and facets) looks through `Erased::current`: two stats, and the pass again
+//! only when one of them changed. While `erasing.json` exists, each look at it (`pending`, which
+//! `--apply` takes twice) scans `erased.jsonl` once more for its record (`recorded`), and `--apply` scans
+//! it once more after appending its record, to see it read back before `erasing.json` goes.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -191,10 +212,6 @@ pub const PENDING: &str = "erasing.json";
 pub const KIND: &str = "erase";
 /// The suffix of a rewrite's temporary file. Leftovers of a run that died are deleted by the next.
 const TMP: &str = ".forget-tmp";
-/// Guard: how often a rewrite starts again when its file was replaced or moved while it ran, or an
-/// unlocked writer finished the line the pass read last without its end. A file replaced without pause
-/// never stalls the erase; it fails, and a second run finishes.
-const REWRITE_TRIES: usize = 3;
 
 // ---------------------------------------------------------------- the record
 
@@ -336,18 +353,30 @@ pub struct Erased {
     said: FxSet<u64>,
     /// The times of the erased prompts' episodes, by session.
     prompts: HashMap<String, Vec<i64>>,
-    /// The outcome log's length after the latest erase that rewrote it.
+    /// The outcome log's length after the latest erase that rewrote it: the `at` of the record with the
+    /// greatest `ms`, whatever the order the records were appended in (`add`).
     pub at: Option<u64>,
+    /// The `ms` of the record `at` came from.
+    at_ms: Option<i64>,
+    /// The latest time of an erase read (its record's `ms`): a new erase's record is later
+    /// (`Plan::record`), so no two erases of a store share their time.
+    newest: i64,
 }
 
 impl Erased {
-    /// The erases of the store `home`: one pass over each of [`FILE`] and [`PENDING`], line by line; a
+    /// The erases of the store `home`: one pass over each of [`PENDING`] and [`FILE`], line by line; a
     /// missing file is none, a line that is not UTF-8 or no erase record (`guard`: fields it does not
-    /// know are ignored) is skipped, and the other lines keep their guards.
+    /// know are ignored) is skipped, and the other lines keep their guards. [`PENDING`] is read first:
+    /// an erase finishing meanwhile (`finish`, under the fence held shared as a guarded writer holds it)
+    /// removes it only after its record reads back from [`FILE`], so an erase is in the one read or the
+    /// other, never missed between them.
     #[must_use]
     pub fn read(home: &Path) -> Erased {
         let mut out = Erased::default();
-        for name in [FILE, PENDING] {
+        for (i, name) in LOOK_ORDER.into_iter().enumerate() {
+            if i > 0 {
+                between_looks();
+            }
             each_line(&home.join(name), |line| {
                 if let Some(r) = guard(line) {
                     out.add(&r);
@@ -363,7 +392,38 @@ impl Erased {
         lessons.parent().map_or_else(Erased::default, Erased::read)
     }
 
+    /// [`Erased::read`] for a guarded write, kept per store for this process: read again only when a
+    /// stat of [`PENDING`] or [`FILE`] (inode, length, modification time) changed since, so a run that
+    /// writes many guarded lines (`borg learn`, a session's judge) parses them once. The stats come
+    /// before the read, [`PENDING`]'s first, as the read takes them: an erase that began before the
+    /// stats shows in [`PENDING`]'s, or, when it finished before that stat, in [`FILE`]'s, which then
+    /// holds its record (`finish` removes [`PENDING`] only after the record reads back). So no erase is
+    /// missed; a change between the stats and the read is read now and read again at the next look.
+    #[must_use]
+    pub fn current(home: &Path) -> std::sync::Arc<Erased> {
+        static KEPT: std::sync::Mutex<Vec<(PathBuf, Stamp, std::sync::Arc<Erased>)>> = std::sync::Mutex::new(Vec::new());
+        let stamp = stamp(home);
+        let kept = || KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, _, e)) = kept().iter().find(|(h, s, _)| h == home && *s == stamp) {
+            return std::sync::Arc::clone(e);
+        }
+        let e = std::sync::Arc::new(Erased::read(home));
+        let mut k = kept();
+        match k.iter_mut().find(|(h, _, _)| h == home) {
+            Some(slot) => *slot = (home.to_path_buf(), stamp, std::sync::Arc::clone(&e)),
+            None => k.push((home.to_path_buf(), stamp, std::sync::Arc::clone(&e))),
+        }
+        e
+    }
+
+    /// [`Erased::current`] of the store beside the lessons file `lessons`.
+    #[must_use]
+    pub fn current_beside(lessons: &Path) -> std::sync::Arc<Erased> {
+        lessons.parent().map_or_else(Default::default, Erased::current)
+    }
+
     fn add(&mut self, r: &GuardOf) {
+        self.newest = self.newest.max(r.ms);
         self.lessons.extend(r.lessons.iter().map(|l| l.to_string()));
         for e in &r.episodes {
             self.episodes.insert(e.id.to_string());
@@ -374,8 +434,13 @@ impl Erased {
                 crate::jsonl::slot(&mut self.prompts, &e.session, Vec::new).push(e.ms);
             }
         }
-        if r.at.is_some() {
+        // The latest erase by time, not by line: an erase appends its record after it let go of the
+        // fences (it waits for the vector index's lock first), so a later erase that rewrote the outcome
+        // log again may append its record before an earlier one. A record read later wins a tie
+        // (`FILE` is read after `PENDING`); a tie is one erase in both, so `at` is the same.
+        if r.at.is_some() && self.at_ms.is_none_or(|ms| r.ms >= ms) {
             self.at = r.at;
+            self.at_ms = Some(r.ms);
         }
     }
 
@@ -398,6 +463,41 @@ impl Erased {
         self.episodes.contains(id)
             || (!answer && !self.said.is_empty() && self.said.contains(&said_key(said.session, said.words)))
             || (said.prompt && self.prompts.get(said.session).is_some_and(|t| t.iter().any(|ms| ms.abs_diff(said.ms) < learn::SAME_MS.unsigned_abs())))
+    }
+}
+
+/// The order [`Erased::read`] and [`stamp`] look at the erase files in: [`PENDING`] before [`FILE`]
+/// (`Erased::read`).
+const LOOK_ORDER: [&str; 2] = [PENDING, FILE];
+
+/// What [`Erased::current`] keys a store's erases by: (inode, length, modification time in ns) of
+/// [`PENDING`] and [`FILE`], None for one that is missing.
+type Stamp = [Option<(u64, u64, i64)>; 2];
+
+fn stamp(home: &Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let mut out: Stamp = [None; 2];
+    for (i, (slot, name)) in out.iter_mut().zip(LOOK_ORDER).enumerate() {
+        if i > 0 {
+            between_looks();
+        }
+        *slot = std::fs::metadata(home.join(name)).ok().map(|m| (m.ino(), m.len(), m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec())));
+    }
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's step run once between the two looks of [`Erased::read`] or [`stamp`] on this thread.
+    static BETWEEN_LOOKS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+/// Runs a test's step set in `BETWEEN_LOOKS`; nothing outside tests.
+#[inline]
+fn between_looks() {
+    #[cfg(test)]
+    if let Some(step) = BETWEEN_LOOKS.with(|b| b.borrow_mut().take()) {
+        step();
     }
 }
 
@@ -510,75 +610,48 @@ fn body(line: &[u8]) -> &[u8] {
 /// One streaming pass over `path`, each line without its end given to `edit`. With `write`, nothing is
 /// written until the first line `edit` drops or changes; from there a temporary file gets the lines read
 /// before it (as their bytes, from the same open file), then the kept lines as their bytes and the
-/// changed ones, and is renamed over `path` once the pass is through and `path` is still the file it
-/// read; the lines appended to the old file meanwhile, and after the rename through a handle opened
-/// before it, are read after the rename and appended (module doc "Safety"). It starts again, up to
-/// `REWRITE_TRIES` times, only when the file was replaced, moved, cut shorter or written anew in place
-/// (`Seen::still`), or grew past a last line without its end. A pass that changed nothing writes
-/// nothing. Returns the counts and the file's length after (predicted without `write`). A missing file
-/// is an empty one. O(bytes), one line in memory at a time; a changed file is written once, whole.
+/// changed ones, is synced, and is renamed over `path`. The caller holds the store's write fence (module
+/// doc "Safety"): no writer changes `path` meanwhile. A pass that changed nothing writes nothing.
+/// Returns the counts and the file's length after (predicted without `write`). A missing file is an
+/// empty one. O(bytes), one line in memory at a time; a changed file is written once, whole.
 fn pass(path: &Path, write: bool, mut edit: impl FnMut(&[u8]) -> Edit) -> std::io::Result<(Count, u64)> {
-    for _ in 0..REWRITE_TRIES {
-        if let Some(done) = pass_once(path, write, &mut edit)? {
-            return Ok(done);
-        }
-    }
-    Err(std::io::Error::other("it kept changing while it was rewritten"))
-}
-
-/// `pass` once; None when `path` was replaced, moved, cut shorter or written anew in place while it ran,
-/// or grew past a last line read without its end (nothing renamed).
-fn pass_once(path: &Path, write: bool, edit: &mut impl FnMut(&[u8]) -> Edit) -> std::io::Result<Option<(Count, u64)>> {
-    use std::os::unix::fs::MetadataExt;
     let src = match std::fs::File::open(path) {
         Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some((Count::default(), 0))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Count::default(), 0)),
         Err(e) => return Err(e),
     };
     let meta = src.metadata()?;
     if !meta.is_file() {
-        return Ok(Some((Count::default(), 0)));
+        return Ok((Count::default(), 0));
     }
     let mut buf = Vec::new();
     let mut count = Count::default();
+    let mut reader = BufReader::new(src);
     if !write {
-        let (_, len) = stream::<Vec<u8>>(&mut BufReader::new(src), &mut buf, edit, &mut count, None)?;
-        return Ok(Some((count, len)));
+        let (_, len) = stream::<Vec<u8>>(&mut reader, &mut buf, &mut edit, &mut count, None)?;
+        return Ok((count, len));
     }
-    let mut reader = BufReader::new(Seen { file: src, last: Vec::new(), total: 0 });
-    let (prefix, first) = until_change(&mut reader, &mut buf, edit)?;
-    let Some((n, first)) = first else { return Ok(Some((count, prefix))) };
+    let (prefix, first) = until_change(&mut reader, &mut buf, &mut edit)?;
+    let Some(first) = first else { return Ok((count, prefix)) };
     let tmp_path = tmp_of(path);
     let mut tmp = TmpFile(Some(tmp_path.clone()));
     let mut out = BufWriter::new(std::fs::File::create(&tmp_path)?);
-    copy_prefix(&reader.get_ref().file, prefix, &mut out)?;
+    copy_prefix(reader.get_ref(), prefix, &mut out)?;
     let line = body(&buf).len();
     let kept = emit(first, &buf, line, &mut count, Some(&mut out))?;
-    let (rest, more) = stream(&mut reader, &mut buf, edit, &mut count, Some(&mut out))?;
-    let (read, len) = (prefix + n + rest, prefix + kept + more);
+    let (_, more) = stream(&mut reader, &mut buf, &mut edit, &mut count, Some(&mut out))?;
     let file = out.into_inner().map_err(std::io::IntoInnerError::into_error)?;
     file.set_permissions(meta.permissions())?;
     file.sync_all()?;
     drop(file);
-    // A file replaced or moved meanwhile would be lost by the rename, and one cut shorter was rewritten
-    // by someone: again. Lines appended to the same file are past what the reader read; `join_tail`
-    // carries them after the rename, unless the last line read had no end and the writer finished it
-    // since (its halves would be judged apart), or the file was written anew in place, which keeps its
-    // inode and may leave it as long or longer: the bytes before the end read must still read the same.
-    match std::fs::metadata(path) {
-        Ok(m) if m.dev() == meta.dev() && m.ino() == meta.ino() && m.len() >= read && reader.get_ref().still(read, m.len() > read)? => {}
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => return Ok(None),
-    }
     std::fs::rename(&tmp_path, path)?;
     tmp.0 = None;
-    let more = join_tail(&mut reader, &mut buf, edit, &mut count, path)?;
-    Ok(Some((count, len + more)))
+    Ok((count, prefix + kept + more))
 }
 
 /// Reads `r`'s lines through `edit` until the first it drops or changes: the bytes before that line,
-/// and the line's length (it stays in `buf`) with its edit; None when every line stays.
-fn until_change(r: &mut impl BufRead, buf: &mut Vec<u8>, edit: &mut impl FnMut(&[u8]) -> Edit) -> std::io::Result<(u64, Option<(u64, Edit)>)> {
+/// and that line's edit (the line stays in `buf`); None when every line stays.
+fn until_change(r: &mut impl BufRead, buf: &mut Vec<u8>, edit: &mut impl FnMut(&[u8]) -> Edit) -> std::io::Result<(u64, Option<Edit>)> {
     let mut read = 0u64;
     loop {
         buf.clear();
@@ -588,56 +661,7 @@ fn until_change(r: &mut impl BufRead, buf: &mut Vec<u8>, edit: &mut impl FnMut(&
         }
         match edit(body(buf)) {
             Edit::Keep => read += n,
-            e => return Ok((read, Some((n, e)))),
-        }
-    }
-}
-
-/// A rewrite's source file, keeping the last bytes read from it: between `follow::GUARD` and twice as
-/// many, so the copy costs O(bytes read) in all.
-struct Seen {
-    file: std::fs::File,
-    last: Vec<u8>,
-    /// The bytes read from `file`.
-    total: u64,
-}
-
-impl std::io::Read for Seen {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use crate::follow::GUARD;
-        let n = std::io::Read::read(&mut self.file, buf)?;
-        let got = &buf[..n];
-        if got.len() >= GUARD {
-            self.last.clear();
-            self.last.extend_from_slice(&got[got.len() - GUARD..]);
-        } else {
-            let held = self.last.len() + got.len();
-            if held > 2 * GUARD {
-                self.last.drain(..held - GUARD);
-            }
-            self.last.extend_from_slice(got);
-        }
-        self.total += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seen {
-    /// Whether the file still holds, before offset `read`, the last `follow::GUARD` bytes this read
-    /// there (fewer when it read fewer), and, if it `grew` past `read`, whether those end a line: one
-    /// read at that offset, the reader's position left where it is. follow.rs `follow` trusts an
-    /// extension the same way. False when the reads did not end at `read`, or the file is now shorter.
-    fn still(&self, read: u64, grew: bool) -> std::io::Result<bool> {
-        use std::os::unix::fs::FileExt;
-        let seen = &self.last[self.last.len().saturating_sub(crate::follow::GUARD)..];
-        if self.total != read || (grew && seen.last().is_some_and(|b| *b != b'\n')) {
-            return Ok(false);
-        }
-        let mut now = vec![0u8; seen.len()];
-        match self.file.read_exact_at(&mut now, read - seen.len() as u64) {
-            Ok(()) => Ok(now == seen),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(e) => Err(e),
+            e => return Ok((read, Some(e))),
         }
     }
 }
@@ -655,20 +679,6 @@ fn copy_prefix(src: &std::fs::File, n: u64, out: &mut impl Write) -> std::io::Re
         at += want as u64;
     }
     Ok(())
-}
-
-/// After the rename: an unlocked append that landed after the length check, or through a handle opened
-/// before the rename, went to the old file, which `r` still reads past what the pass read. Its lines,
-/// through `edit`, are appended to the new file at `path`. Returns the bytes appended.
-fn join_tail(r: &mut impl BufRead, buf: &mut Vec<u8>, edit: &mut impl FnMut(&[u8]) -> Edit, count: &mut Count, path: &Path) -> std::io::Result<u64> {
-    let mut tail = Vec::new();
-    let (_, more) = stream(r, buf, edit, count, Some(&mut tail))?;
-    if !tail.is_empty() {
-        let mut f = std::fs::OpenOptions::new().append(true).open(path)?;
-        f.write_all(&tail)?;
-        f.sync_all()?;
-    }
-    Ok(more)
 }
 
 /// The lines `r` has left, each without its end given to `edit`; what it keeps or puts goes to `out`.
@@ -766,33 +776,9 @@ enum Rule {
 struct Target {
     path: PathBuf,
     rule: Rule,
-    /// Its lock: held while the store's files are rewritten (`Held`), or taken for its rewrite alone,
-    /// after those are let go, when its writers lock it (`Kept`: when `<file>.lock` exists; unlocked
-    /// appends are caught by `pass`, module doc "Safety").
-    lock: Lock,
     /// A synced log (or the quarantine of synced lines): its removed lines' hashes go into the record.
     synced: bool,
-    /// For a copy of a file its writers lock (`Kept`), that file: a writer may hold the file's lock while
-    /// it writes the copy (borg-mesh origin.rs `quarantine` writes `<log>.quarantine-tmp`, then renames
-    /// it over the log), so the copy is rewritten under that lock. None for every other target.
-    base: Option<PathBuf>,
 }
-
-impl Target {
-    /// The file whose lock guards this target's rewrite: its `base`, or itself.
-    fn lock_file(&self) -> &Path {
-        self.base.as_deref().unwrap_or(&self.path)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lock {
-    Held,
-    Kept,
-}
-
-/// The lessons file and the files whose locks the erase holds throughout, in the order taken.
-const HELD: [&str; 3] = ["lessons.jsonl", "episodes.jsonl", learn::candidates::FILE];
 
 /// Whether `name` is a lock file (`<file>.lock`, live.rs `locked`).
 fn is_lock(name: &Path) -> bool {
@@ -808,32 +794,30 @@ fn is_tmp(path: &Path) -> bool {
 /// statistics last but one, and the origin records last. A rewrite's leftover temporary file beside any
 /// of them is deleted (`Rule::Leftover`).
 fn targets(home: &Path) -> Vec<Target> {
-    use Lock::{Held, Kept};
-    let top: [(&str, Rule, Lock, bool); 9] = [
-        ("lessons.jsonl", Rule::Lessons, Held, true),
-        (crate::reach::PERSONAL_FILE, Rule::Lessons, Held, false),
-        ("episodes.jsonl", Rule::Episodes, Held, false),
-        (learn::candidates::FILE, Rule::Episodes, Held, false),
-        (learn::candidates::JUDGED_FILE, Rule::Episodes, Held, false),
-        (crate::veto::FILE, Rule::Constraints, Kept, true),
-        ("reasoning.jsonl", Rule::Reasoning, Kept, true),
-        ("cues.jsonl", Rule::Cues, Kept, false),
-        ("outcomes.jsonl", Rule::Outcomes, Kept, false),
+    let top: [(&str, Rule, bool); 9] = [
+        ("lessons.jsonl", Rule::Lessons, true),
+        (crate::reach::PERSONAL_FILE, Rule::Lessons, false),
+        ("episodes.jsonl", Rule::Episodes, false),
+        (learn::candidates::FILE, Rule::Episodes, false),
+        (learn::candidates::JUDGED_FILE, Rule::Episodes, false),
+        (crate::veto::FILE, Rule::Constraints, true),
+        ("reasoning.jsonl", Rule::Reasoning, true),
+        ("cues.jsonl", Rule::Cues, false),
+        ("outcomes.jsonl", Rule::Outcomes, false),
     ];
     let names: Vec<String> = std::fs::read_dir(home)
         .map(|d| d.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| e.file_name().into_string().ok()).collect())
         .unwrap_or_default();
     let mut out = Vec::new();
-    for (name, rule, lock, synced) in top {
-        let base = home.join(name);
-        out.push(Target { path: base.clone(), rule, lock, synced, base: None });
+    for (name, rule, synced) in top {
+        out.push(Target { path: home.join(name), rule, synced });
         let prefix = format!("{name}.");
         let mut copies: Vec<&String> = names.iter().filter(|n| n.starts_with(&prefix) && !is_lock(Path::new(n))).collect();
         copies.sort();
         for c in copies {
             let path = home.join(c);
-            let (rule, of) = if is_tmp(&path) { (Rule::Leftover, None) } else { (rule, (lock == Kept).then(|| base.clone())) };
-            out.push(Target { path, rule, lock: Kept, synced: false, base: of });
+            let rule = if is_tmp(&path) { Rule::Leftover } else { rule };
+            out.push(Target { path, rule, synced: false });
         }
     }
     let mesh = crate::mesh::dir(home);
@@ -845,33 +829,52 @@ fn targets(home: &Path) -> Vec<Target> {
         (mesh.join("directives.jsonl"), Rule::Named, false),
     ] {
         leftover(&mut out, &path);
-        out.push(Target { path, rule, lock: Kept, synced, base: None });
+        out.push(Target { path, rule, synced });
     }
     for dir in state_dirs(home) {
         out.extend(files_in(&dir).into_iter().filter(|p| !ids_only(p)).map(|path| {
             let rule = if is_tmp(&path) { Rule::Leftover } else { Rule::State };
-            Target { path, rule, lock: Kept, synced: false, base: None }
+            Target { path, rule, synced: false }
         }));
     }
-    // presence.rs's own temporary files (`.<session>.<pid>.tmp`) are a write in flight: left to it.
+    // presence.rs's own temporary files (`.<session>.<pid>.tmp`) are a write that stopped: left to it.
     let presence = files_in(&crate::presence::dir(home)).into_iter().filter(|p| p.extension().is_some_and(|x| x == "json"));
-    out.extend(presence.map(|path| Target { path, rule: Rule::Presence, lock: Kept, synced: false, base: None }));
+    out.extend(presence.map(|path| Target { path, rule: Rule::Presence, synced: false }));
     for name in ["events.jsonl", "backfill.jsonl"] {
         let path = stats.join(name);
         leftover(&mut out, &path);
-        out.push(Target { path, rule: Rule::Stats, lock: Kept, synced: false, base: None });
+        out.push(Target { path, rule: Rule::Stats, synced: false });
     }
     let origins = crate::mesh::origins_path(home);
     leftover(&mut out, &origins);
-    out.push(Target { path: origins, rule: Rule::Origins, lock: Kept, synced: false, base: None });
+    out.push(Target { path: origins, rule: Rule::Origins, synced: false });
     out
 }
 
-/// The files of `dir` but its lock files, sorted; none when it cannot be read.
+/// The directories whose write fences (fence.rs) an erase of `home` holds: the fence of every file it
+/// may rewrite (`targets`), sorted. The store's own and, when `BORG_STATE` lies outside it, that one.
+/// One directory is held once, by its first spelling (the store's own first): two opens of one lock file
+/// would refuse each other (flock(2)), and the erase would wait for itself until "busy".
+fn fence_dirs(home: &Path) -> BTreeSet<PathBuf> {
+    let mut files = vec![home.join(FILE), home.join("stats").join(FILE), home.join("queen").join(FILE), home.join("steer").join(FILE)];
+    files.extend([crate::presence::dir(home).join(FILE), crate::mesh::dir(home).join(FILE)]);
+    files.extend(state_dirs(home).into_iter().map(|d| d.join(FILE)));
+    let mut seen = HashSet::new();
+    files.iter().map(|f| crate::fence::dir_of(f)).filter(|d| seen.insert(resolved(d))).map(Path::to_path_buf).collect()
+}
+
+/// `dir` with its links and `..` resolved, or as given when it cannot be (it does not exist yet).
+fn resolved(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// The files of `dir` but its lock files and the write fence's count (fence.rs `SKIPPED`), sorted; none
+/// when it cannot be read.
 fn files_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(d) = std::fs::read_dir(dir) else { return Vec::new() };
+    let fence = |p: &Path| p.file_name().is_some_and(|n| n == crate::fence::SKIPPED);
     let mut files: Vec<PathBuf> =
-        d.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).filter(|p| !is_lock(p)).collect();
+        d.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).filter(|p| !is_lock(p) && !fence(p)).collect();
     files.sort();
     files
 }
@@ -879,7 +882,8 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
 /// State files of ids and counts alone, by what follows the session in their name: a session's queue
 /// (hook.rs `queued_file`: `<ids> @<check>`, `placebo`, `instead-next`, `live`, `live-next` lines) and
 /// its cost lines (hook.rs `cost`: `judge call=... returned=<ids>`, which `prefilter.rs` and
-/// `judge_length.rs` count). An erased id is opaque there, as in the outcomes, and the other lessons keep their queue.
+/// `judge_length.rs` count). An erased id is opaque there, as in the outcomes, and the other lessons keep
+/// their queue.
 const ID_FILES: [&str; 2] = ["queued", "cost"];
 
 /// Whether the state file `path` is one of `ID_FILES` (or a file of theirs, `<session>.queued.wake`).
@@ -892,20 +896,19 @@ fn ids_only(path: &Path) -> bool {
 fn leftover(out: &mut Vec<Target>, path: &Path) {
     let tmp = tmp_of(path);
     if tmp.is_file() {
-        out.push(Target { path: tmp, rule: Rule::Leftover, lock: Lock::Kept, synced: false, base: None });
+        out.push(Target { path: tmp, rule: Rule::Leftover, synced: false });
     }
 }
 
 /// The state directories of the store `home`: its own `state/`, and `BORG_STATE` when set (as learn.rs
-/// `ctx_path` and the hooks resolve it).
+/// `ctx_path` and the hooks resolve it) and another directory than that one, by any spelling (a link,
+/// `..`).
 fn state_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut out = vec![home.join("state")];
-    if let Some(s) = std::env::var_os("BORG_STATE").filter(|s| !s.is_empty()).map(PathBuf::from)
-        && !out.contains(&s)
-    {
-        out.push(s);
+    let own = home.join("state");
+    match std::env::var_os("BORG_STATE").filter(|s| !s.is_empty()).map(PathBuf::from) {
+        Some(s) if s != own && resolved(&s) != resolved(&own) => vec![own, s],
+        _ => vec![own],
     }
-    out
 }
 
 /// A byte an id may hold: what lesson, episode and queen ids are made of.
@@ -1483,8 +1486,13 @@ pub struct Plan {
     pub blocked: Option<PathBuf>,
     /// A file the dry run could not read, with its error: the plan stopped there, and `--apply` would too.
     pub error: Option<String>,
+    /// The writes borg skipped while the erase held the store's write fence (fence.rs `skipped`): of hooks
+    /// whose wait (`fence::HOOK_WAIT` in all) ran out, of writers that waited `fence::WRITER_WAIT`.
+    pub skipped: u64,
     /// An erase stopped midway, which this one finishes: its record.
     pending: Option<Record>,
+    /// The latest time of an erase the store held when planned (`Erased::newest`).
+    newest: i64,
 }
 
 impl Plan {
@@ -1557,20 +1565,17 @@ impl Plan {
         self.hashes.len() + earlier.count()
     }
 
-    /// The record of this erase at `ms` by `by`; an interrupted erase's identity and hashes merged in.
+    /// The record of this erase at `ms` by `by`, an interrupted erase's hashes merged in. Its time is
+    /// `ms`, or one past the latest erase's the store held when planned when that is not earlier: an
+    /// erase's time and engineer name it alone (`recorded`, `pending_of`), never an erase it finishes
+    /// nor one that ran in the same millisecond.
     fn record(&self, ms: i64, by: &str) -> Record {
         let mut hashes: BTreeSet<String> = self.hashes.iter().map(|h| blake3::Hash::from_bytes(*h).to_hex().to_string()).collect();
-        let (ms, by) = match &self.pending {
-            Some(p) => {
-                hashes.extend(p.hashes.iter().cloned());
-                (p.ms, p.by.clone())
-            }
-            None => (ms, by.to_string()),
-        };
+        hashes.extend(self.pending.iter().flat_map(|p| p.hashes.iter().cloned()));
         Record {
             kind: KIND,
-            ms,
-            by,
+            ms: ms.max(self.newest.saturating_add(1)),
+            by: by.to_string(),
             lessons: self.lessons.keys().chain(&self.constraints).collect::<BTreeSet<_>>().into_iter().cloned().collect(),
             episodes: self.episodes.values().cloned().collect(),
             hashes: hashes.into_iter().collect(),
@@ -1626,6 +1631,13 @@ fn pending(home: &Path) -> Pending {
     })
 }
 
+/// The time and engineer of the erase [`PENDING`] in `home` holds; None when there is none or it cannot
+/// be read.
+fn pending_of(home: &Path) -> Option<(i64, String)> {
+    let text = std::fs::read_to_string(home.join(PENDING)).ok()?;
+    parse(text.trim_end()).map(|r| (r.ms, r.by.to_string()))
+}
+
 /// Whether `erased.jsonl` of `home` holds the record of the erase at `ms` by `by` (an erase that stopped
 /// after appending it, before removing `PENDING`).
 fn recorded(home: &Path, ms: i64, by: &str) -> bool {
@@ -1648,7 +1660,7 @@ fn dry(home: &Path, ids: &[&str], targets: &[Target]) -> Plan {
         return e.plan;
     }
     if let Err(err) = e.dry_run(targets) {
-        e.plan.error = Some(err.to_string());
+        e.plan.error = Some(chain(&err));
     }
     e.plan
 }
@@ -1741,8 +1753,6 @@ struct Erase {
     plan: Plan,
     sets: Sets,
     found: Found,
-    /// Passes run again (`after_held`): their counts join the file's.
-    again: bool,
 }
 
 /// The plan of erasing `ids` before any pass: the lessons and episodes they reach, with the keys and
@@ -1754,12 +1764,13 @@ fn prepare(home: &Path, ids: &[&str], targets: &[Target]) -> Erase {
         Pending::Unreadable => plan.blocked = Some(home.join(PENDING)),
         Pending::None | Pending::Recorded => {}
     }
-    let mut e = Erase { plan, sets: Sets::default(), found: Found::default(), again: false };
+    let mut e = Erase { plan, sets: Sets::default(), found: Found::default() };
     if e.plan.blocked.is_some() {
         return e;
     }
     let plan = &mut e.plan;
     let before = Erased::read(home);
+    plan.newest = before.newest;
     let g = graph(targets);
     let is_lesson = |id: &str| g.episodes_of.contains_key(id) || before.lessons.contains(id);
     let (mut lesson_seeds, mut episode_seeds): (Vec<String>, Vec<String>) = ids.iter().map(|id| (*id).to_string()).partition(|id| is_lesson(id));
@@ -1807,14 +1818,46 @@ fn prepare(home: &Path, ids: &[&str], targets: &[Target]) -> Erase {
     e
 }
 
-/// `e` with the path of the file it happened at, so a failed erase names the file that stops it.
-fn at_file(path: &Path, e: &std::io::Error) -> std::io::Error {
-    std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+/// A file an erase could not read or write.
+#[derive(Debug, thiserror::Error)]
+#[error("{}", path.display())]
+pub struct FileError {
+    pub path: PathBuf,
+    #[source]
+    pub source: std::io::Error,
+}
+
+/// `source` at the file `path`, so a failed erase names the file that stops it.
+fn at_file(path: &Path) -> impl FnOnce(std::io::Error) -> FileError + '_ {
+    move |source| FileError { path: path.to_path_buf(), source }
+}
+
+/// Why an erase did not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum ForgetError {
+    /// The store's write fences were not taken (writers held them past `fence::ERASE_WAIT`, or a lock
+    /// file cannot be opened or locked): nothing was changed.
+    #[error("nothing was changed")]
+    Fence(#[from] crate::fence::FenceError),
+    /// An erase pending in `path` cannot be read: what it reached is unknown, nothing was changed.
+    #[error("{}", unreadable(path))]
+    Unreadable { path: PathBuf },
+    /// A file failed before the first rewrite: nothing was changed.
+    #[error("nothing was changed")]
+    Unchanged(#[source] FileError),
+    /// A file failed after the first rewrite: the erase is pending in `pending`, and a run again
+    /// finishes it.
+    #[error("stopped midway; the erase is pending in {} and a run again finishes it", pending.display())]
+    Stopped {
+        #[source]
+        source: FileError,
+        pending: PathBuf,
+    },
 }
 
 impl Erase {
     /// Every pass without writing, then the caches and what is derived: the dry run.
-    fn dry_run(&mut self, targets: &[Target]) -> std::io::Result<()> {
+    fn dry_run(&mut self, targets: &[Target]) -> Result<(), FileError> {
         targets.iter().try_for_each(|t| self.run(t, false))?;
         self.caches(false)?;
         self.derived();
@@ -1823,11 +1866,11 @@ impl Erase {
 
     /// `t`'s pass, or its deletion whole, into the plan; writing with `writes`. The queen questions the
     /// queue's pass removes join the sets, for the statistics after it. An error names `t`'s file.
-    fn run(&mut self, t: &Target, writes: bool) -> std::io::Result<()> {
+    fn run(&mut self, t: &Target, writes: bool) -> Result<(), FileError> {
         let rule = match t.rule {
             Rule::Leftover => {
                 if writes {
-                    remove(&t.path).map_err(|e| at_file(&t.path, &e))?;
+                    remove(&t.path).map_err(at_file(&t.path))?;
                 }
                 self.plan.deleted.push((t.path.clone(), Deleted::Leftover));
                 return Ok(());
@@ -1835,14 +1878,13 @@ impl Erase {
             // No erased lesson, or no erased episode: no line of these can change.
             Rule::Lessons | Rule::Cues | Rule::Constraints | Rule::Outcomes if self.sets.lessons.is_empty() => return Ok(()),
             Rule::Episodes | Rule::Reasoning if self.sets.episodes.is_empty() => return Ok(()),
-            // No synced line removed: no origin record can go. `after_held` passes it again for the
-            // hashes its later passes find.
+            // No synced line removed: no origin record can go. The synced logs are passed before it.
             Rule::Origins if self.sets.hashes.is_empty() && self.found.hashes.is_empty() => return Ok(()),
             Rule::State if self.sets.of_session(&t.path) => Rule::Said,
             rule => rule,
         };
         let (sets, found) = (&self.sets, &mut self.found);
-        let (count, len) = pass(&t.path, writes, |line| judge(rule, line, sets, t.synced, found)).map_err(|e| at_file(&t.path, &e))?;
+        let (count, len) = pass(&t.path, writes, |line| judge(rule, line, sets, t.synced, found)).map_err(at_file(&t.path))?;
         if t.rule == Rule::Queen {
             self.sets.queen.extend(self.found.queen.drain());
         }
@@ -1853,33 +1895,15 @@ impl Erase {
         if t.rule == Rule::Outcomes && t.path == self.plan.home.join("outcomes.jsonl") && (count.any() || rerun) {
             self.plan.at = Some(len);
         }
-        if !count.any() {
-            return Ok(());
-        }
-        match self.again.then(|| self.plan.files.iter_mut().find(|(p, _)| *p == t.path)).flatten() {
-            Some((_, c)) => {
-                c.removed += count.removed;
-                c.changed += count.changed;
-            }
-            None => self.plan.files.push((t.path.clone(), count)),
+        if count.any() {
+            self.plan.files.push((t.path.clone(), count));
         }
         Ok(())
     }
 
-    /// Whether `t` would change: `run` without writing, its counts left out of the plan. What it found
-    /// (queen questions, synced lines' hashes) stays, for the passes after it.
-    fn changes(&mut self, t: &Target) -> std::io::Result<bool> {
-        let (files, deleted) = (self.plan.files.len(), self.plan.deleted.len());
-        self.run(t, false)?;
-        let changed = self.plan.files.len() > files || self.plan.deleted.len() > deleted;
-        self.plan.files.truncate(files);
-        self.plan.deleted.truncate(deleted);
-        Ok(changed)
-    }
-
     /// The caches derived from the outcome log, when the erase rewrote it (`at`): deleted with `writes`,
     /// since their checks miss an edit that keeps a log's length (module doc "Where").
-    fn caches(&mut self, writes: bool) -> std::io::Result<()> {
+    fn caches(&mut self, writes: bool) -> Result<(), FileError> {
         if self.plan.at.is_none() {
             return Ok(());
         }
@@ -1887,7 +1911,7 @@ impl Erase {
             let p = self.plan.home.join(f);
             if p.exists() {
                 if writes {
-                    remove(&p).map_err(|e| at_file(&p, &e))?;
+                    remove(&p).map_err(at_file(&p))?;
                 }
                 self.plan.deleted.push((p, Deleted::Cache));
             }
@@ -1910,87 +1934,19 @@ impl Erase {
         self.plan.notes(&notes);
     }
 
-    /// The passes under the store's locks (module doc "Safety"): every target but the outcome log, the
-    /// files whose writers lock them, which `after_held` rewrites, and the episode files, which `last`
-    /// rewrites. Of the locked files, only the ones a pass without writing finds changing are returned,
-    /// and the outcome log when a lesson is erased. A synced log `changing` names (`apply`'s pass without
-    /// writing found it changing, under the same locks) is not passed again for that.
-    fn under_held<'t>(&mut self, targets: &'t [Target], changing: &HashSet<&Path>) -> std::io::Result<Vec<&'t Target>> {
-        let outcomes = self.plan.home.join("outcomes.jsonl");
-        let mut later = Vec::new();
+    /// The writing passes under the store's write fence (module doc "Safety"): every target but the
+    /// episode files, the caches derived from the outcome log, then the episode files; `erasing.json`
+    /// written again with the outcome log's length once that log is rewritten (`record`).
+    fn rewrite(&mut self, targets: &[Target], record: &impl Fn(&Plan) -> Record) -> Result<(), FileError> {
+        let at = self.plan.at;
         for t in targets.iter().filter(|t| t.rule != Rule::Episodes) {
-            if t.path == outcomes {
-                if !self.sets.lessons.is_empty() {
-                    later.push(t);
-                }
-            } else if t.lock == Lock::Kept && crate::live::lock_path(t.lock_file()).exists() {
-                if (t.synced && changing.contains(t.path.as_path())) || self.changes(t)? {
-                    later.push(t);
-                }
-            } else {
-                self.run(t, true)?;
+            self.run(t, true)?;
+            if t.rule == Rule::Outcomes && self.plan.at != at {
+                let pending = self.plan.home.join(PENDING);
+                write_pending(&self.plan.home, &record(&self.plan)).map_err(at_file(&pending))?;
             }
         }
-        Ok(later)
-    }
-
-    /// The hashes the writing passes found, into the plan, and the pending record written again when
-    /// they or the outcome log's boundary changed since `was` (the hash count and boundary it holds):
-    /// an erase stopped after this keeps every synced line it removed guarded.
-    fn keep_pending(&mut self, was: &mut (usize, Option<u64>), record: &impl Fn(&Plan) -> Record) -> std::io::Result<()> {
-        self.plan.hashes.extend(self.found.hashes.iter().copied());
-        let now = (self.plan.hashes.len(), self.plan.at);
-        if now != *was {
-            write_pending(&self.plan.home, &record(&self.plan))?;
-            *was = now;
-        }
-        Ok(())
-    }
-
-    /// The passes once the store's locks are let go: each of `later` under its own lock, the outcome
-    /// log under the selection's decision lock with the caches derived from it; then the statistics and
-    /// origin records again when these passes found queen questions or synced lines the first did not.
-    /// The pending record gets the hashes these passes found, and the outcome log's boundary once the
-    /// log is rewritten (`keep_pending`).
-    fn after_held(&mut self, later: &[&Target], targets: &[Target], was: &mut (usize, Option<u64>), record: &impl Fn(&Plan) -> Record) -> std::io::Result<()> {
-        let outcomes = self.plan.home.join("outcomes.jsonl");
-        let (queen, hashes) = (self.sets.queen.len(), self.found.hashes.len());
-        for t in later.iter().filter(|t| t.path != outcomes) {
-            crate::live::locked(t.lock_file(), || self.run(t, true))?;
-        }
-        self.keep_pending(was, record)?;
-        // Without the outcome log to rewrite or a boundary to delete the caches for, the decision lock
-        // guards nothing here: an erase of episodes alone never waits for a hook's check.
-        if later.iter().any(|t| t.path == outcomes) || self.plan.at.is_some() {
-            // hook.rs `decide` holds it while it reads the log's tail into the summary and appends the
-            // graded record naming it: the log and the summary change together, never between.
-            let _decide = crate::live::hold(&crate::select::summary::cache_path(&self.plan.home.join("lessons.jsonl")));
-            if let Some(t) = later.iter().find(|t| t.path == outcomes) {
-                self.run(t, true)?;
-            }
-            self.keep_pending(was, record)?;
-            self.caches(true)?;
-        }
-        let (more_queen, more_hashes) = (self.sets.queen.len() > queen, self.found.hashes.len() > hashes);
-        if more_queen || more_hashes {
-            self.again = true;
-            for t in targets.iter().filter(|t| (more_queen && t.rule == Rule::Stats) || (more_hashes && t.rule == Rule::Origins)) {
-                if crate::live::lock_path(t.lock_file()).exists() {
-                    crate::live::locked(t.lock_file(), || self.run(t, true))?;
-                } else {
-                    self.run(t, true)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The episode files, rewritten last under their locks, retaken in `borg learn`'s order: the
-    /// matchers of the state files, the presence records and the statistics (`Sets::words`,
-    /// `prompts`, `own`, `subjects`) come from these lines, so an erase stopped before this still finds
-    /// them when run again. No pass after this one needs them.
-    fn last(&mut self, targets: &[Target]) -> std::io::Result<()> {
-        let _held: Vec<_> = HELD[1..].iter().map(|f| crate::live::hold(&self.plan.home.join(f))).collect();
+        self.caches(true)?;
         targets.iter().filter(|t| t.rule == Rule::Episodes).try_for_each(|t| self.run(t, true))
     }
 }
@@ -2152,11 +2108,13 @@ fn write_pending(home: &Path, r: &Record) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Appends the record `line` to `erased.jsonl` at `path` durably, under its lock: a last line a failed
-/// append left without its end is ended first (as handoff/wal.rs `log` does), so the record never joins
-/// it, and the file is synced (its directory too when new) before `erasing.json` is removed.
+/// Appends the record `line` to `erased.jsonl` at `path` durably, under the store's write fence: a last
+/// line a failed append left without its end is ended first (as handoff/wal.rs `log` does), so the
+/// record never joins it, and the file is synced (its directory too when new) before `erasing.json` is
+/// removed.
 fn append_record(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
+    let _fence = crate::fence::around(path)?;
     let new = !path.exists();
     let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
     let len = f.metadata()?.len();
@@ -2177,32 +2135,44 @@ fn append_record(path: &Path, line: &str) -> std::io::Result<()> {
 
 // ---------------------------------------------------------------- apply
 
-/// Erases `ids` from the store `home` (module doc): planned once under the store's locks (the synced
-/// logs passed without writing for `erasing.json`'s hashes) and applied there but for the episode
-/// files, then the files whose writers lock them and the outcome log under their own locks, the episode
-/// files, the derived caches and the vector index, then the record, appended last. `by` is the
-/// engineer, `now` the record's time. A run that finds nothing left writes nothing.
+/// Erases `ids` from the store `home` (module doc): under the store's write fences, held exclusive,
+/// planned once, the synced logs passed without writing for `erasing.json`'s hashes, `erasing.json`
+/// written, every file rewritten (the episode files last) and the derived caches deleted; then, the
+/// fences let go, the vector index dropped and the record appended last. `by` is the engineer, `now`
+/// the record's time. A run that finds nothing left writes nothing.
 ///
 /// # Errors
-/// An erase pending in a file that cannot be read (nothing changed then), or a write that failed: the
-/// erase stays pending then, and a run again finishes it.
-pub fn apply(home: &Path, ids: &[&str], by: &str, now: i64) -> Result<Plan, String> {
-    // One erase at a time. Only an erase takes this lock, and first: no lock order to keep with others.
-    let _one = crate::live::hold(&home.join(PENDING));
-    let held: Vec<_> = HELD.iter().map(|f| crate::live::hold(&home.join(f))).collect();
+/// Writers that hold the fence past `fence::ERASE_WAIT`, or an erase pending in a file that cannot be
+/// read (nothing changed then); a write that failed (the erase stays pending then, and a run again
+/// finishes it).
+pub fn apply(home: &Path, ids: &[&str], by: &str, now: i64) -> Result<Plan, ForgetError> {
+    apply_within(home, ids, by, now, crate::fence::ERASE_WAIT)
+}
+
+/// [`apply`], waiting at most `wait` for all the fences together.
+fn apply_within(home: &Path, ids: &[&str], by: &str, now: i64, wait: std::time::Duration) -> Result<Plan, ForgetError> {
+    let dirs = fence_dirs(home);
+    // One erase at a time, and no borg writer while it runs: every fence it rewrites under, exclusive,
+    // in path order, all within one wait.
+    let until = std::time::Instant::now() + wait;
+    let fences =
+        dirs.iter().map(|d| crate::fence::exclusive_within(d, until.saturating_duration_since(std::time::Instant::now()))).collect::<Result<Vec<_>, _>>()?;
+    let skipped = |dirs: &BTreeSet<PathBuf>| dirs.iter().map(|d| crate::fence::skipped(d)).sum::<u64>();
+    let skipped_before = skipped(&dirs);
+    let pending_path = home.join(PENDING);
     match pending(home) {
         // The leftover of an erase that finished: `erased.jsonl` holds its record.
         Pending::Recorded => {
-            let _ = std::fs::remove_file(home.join(PENDING));
+            let _ = std::fs::remove_file(&pending_path);
         }
         // Dropping it would drop the guard of what that erase reached, which nothing else names.
-        Pending::Unreadable => return Err(unreadable(&home.join(PENDING))),
+        Pending::Unreadable => return Err(ForgetError::Unreadable { path: pending_path }),
         Pending::None | Pending::Open(_) => {}
     }
     let targets = targets(home);
     let mut e = prepare(home, ids, &targets);
-    if let Some(p) = &e.plan.blocked {
-        return Err(unreadable(p));
+    if let Some(path) = e.plan.blocked.take() {
+        return Err(ForgetError::Unreadable { path });
     }
     if !e.plan.unknown.is_empty() {
         return Ok(e.plan);
@@ -2210,56 +2180,76 @@ pub fn apply(home: &Path, ids: &[&str], by: &str, now: i64) -> Result<Plan, Stri
     // Passes without writing, on a copy of the plan. Only an erase that reaches nothing new, with none
     // pending, can find nothing left: every file is passed then, to see. Otherwise only the synced logs
     // are, for the hashes `erasing.json` holds before the first rewrite.
-    let unchanged = |e: std::io::Error| format!("{e}; nothing was changed");
-    let mut dry = Erase { plan: e.plan.clone(), sets: e.sets.clone(), found: Found::default(), again: false };
+    let mut dry = Erase { plan: e.plan.clone(), sets: e.sets.clone(), found: Found::default() };
     if e.plan.done_before && e.plan.pending.is_none() {
-        dry.dry_run(&targets).map_err(unchanged)?;
+        dry.dry_run(&targets).map_err(ForgetError::Unchanged)?;
         if dry.plan.is_empty() {
             return Ok(dry.plan);
         }
     } else {
-        targets.iter().filter(|t| t.synced).try_for_each(|t| dry.run(t, false)).map_err(unchanged)?;
+        targets.iter().filter(|t| t.synced).try_for_each(|t| dry.run(t, false)).map_err(ForgetError::Unchanged)?;
     }
-    let fail = |e: std::io::Error| format!("{e}; the erase is pending in {}: run it again to finish", home.join(PENDING).display());
-    // Written before the first rewrite, with the hashes the dry passes saw: an erase stopped from here
-    // on stays guarded, and a run again finishes it. Before it is written no rewrite ran.
+    // Written before the first rewrite, with the hashes the dry passes saw (no writer runs under the
+    // fence, so the writing passes remove the same): an erase stopped from here on stays guarded, and a
+    // run again finishes it. Before it is written no rewrite ran.
     e.plan.hashes.extend(dry.found.hashes);
     let record = |p: &Plan| p.record(now, by);
-    write_pending(home, &record(&e.plan)).map_err(unchanged)?;
-    let mut was = (e.plan.hashes.len(), e.plan.at);
-    // The files the dry passes found changing: a synced log among them is not passed again to see.
-    let changing: HashSet<&Path> = dry.plan.files.iter().map(|(p, _)| p.as_path()).chain(dry.plan.deleted.iter().map(|(p, _)| p.as_path())).collect();
-    let later = e.under_held(&targets, &changing).map_err(fail)?;
-    // A synced line appended since the dry pass and removed by the writing one.
-    e.keep_pending(&mut was, &record).map_err(fail)?;
-    // A writer that holds its own file's lock and then asks for one of these (the transcript sweep
-    // holds a session's `.swept` and records into `episodes.jsonl`) is never waited for while these
-    // are held.
-    drop(held);
-    e.after_held(&later, &targets, &mut was, &record).map_err(fail)?;
-    e.last(&targets).map_err(fail)?;
+    write_pending(home, &record(&e.plan)).map_err(|source| ForgetError::Unchanged(FileError { path: pending_path.clone(), source }))?;
+    let stopped = |source: FileError| ForgetError::Stopped { source, pending: pending_path.clone() };
+    e.rewrite(&targets, &record).map_err(stopped)?;
     e.derived();
     for (p, _) in e.plan.deleted.iter().filter(|(_, why)| *why == Deleted::ReachPlan) {
-        remove(p).map_err(fail)?;
+        remove(p).map_err(at_file(p)).map_err(stopped)?;
     }
+    e.plan.skipped = skipped(&dirs).saturating_sub(skipped_before);
+    drop(fences);
+    // The vector index (ids and vectors, no text) under its own lock, which a rebuild holds while it
+    // embeds: the fences are let go first, so no writer waits for that rebuild. Whether it holds an
+    // erased lesson is decided under that lock: a rebuild in flight may write one after the plan.
     let lessons = home.join("lessons.jsonl");
-    if e.plan.vectors {
-        crate::vectors::drop_index(&lessons).map_err(fail)?;
+    if !e.sets.lessons.is_empty() {
+        let erased = |id: &str| e.sets.lessons.contains(id);
+        e.plan.vectors = crate::vectors::drop_index_naming(&lessons, &erased).map_err(at_file(&crate::vectors::model::index_dir(&lessons))).map_err(stopped)?;
     }
     let plan = e.plan;
-    let rec = plan.record(now, by);
-    let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
-    crate::live::locked(&home.join(FILE), || append_record(&home.join(FILE), &line)).map_err(fail)?;
-    // `erasing.json` is the only guard left until the record reads back: one glued to a torn line, or
-    // lost, would drop every guard of this erase.
-    if !recorded(home, rec.ms, &rec.by) {
-        return Err(fail(std::io::Error::other(format!("the record does not read back from {}", home.join(FILE).display()))));
-    }
-    let _ = std::fs::remove_file(home.join(PENDING));
+    finish(home, &plan.record(now, by)).map_err(stopped)?;
     if plan.vectors {
         crate::vectors::refresh(&lessons);
     }
     Ok(plan)
+}
+
+/// The last steps of the erase `rec`, under the store's fence held shared, so another erase, which may
+/// have taken the fences once this one let go, never runs in between: `rec` appended to `erased.jsonl`,
+/// read back, and `erasing.json` removed when it still names this erase (`Plan::record`: no other erase
+/// shares its time and engineer). One that took the fences after this one let go wrote its own, and
+/// finished this one with it or stopped, its guard still needed.
+fn finish(home: &Path, rec: &Record) -> Result<(), FileError> {
+    let records = home.join(FILE);
+    let line = serde_json::to_string(rec).map_err(std::io::Error::from).map_err(at_file(&records))?;
+    let _fence = crate::fence::around(&records).map_err(std::io::Error::from).map_err(at_file(&records))?;
+    append_record(&records, &line).map_err(at_file(&records))?;
+    // `erasing.json` is the only guard left until the record reads back: one glued to a torn line, or
+    // lost, would drop every guard of this erase.
+    if !recorded(home, rec.ms, &rec.by) {
+        return Err(FileError { path: records, source: std::io::Error::other("the record does not read back") });
+    }
+    if pending_of(home).is_some_and(|(ms, by)| ms == rec.ms && by == rec.by) {
+        let _ = std::fs::remove_file(home.join(PENDING));
+    }
+    Ok(())
+}
+
+/// `e` and every error under it (`source`), joined by ": ".
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut at = e.source();
+    while let Some(s) = at {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        at = s.source();
+    }
+    out
 }
 
 /// Why an erase pending in `path`, unreadable, stops the next: what it reached is unknown.
@@ -2288,12 +2278,21 @@ pub fn main(collective: &str, home: &Path, cwd: &str, ids: &[&str], apply_it: bo
             match (apply_it, p.is_empty()) {
                 (_, true) => {}
                 (true, false) => println!("erased: this cannot be undone"),
-                (false, false) => println!("dry run: nothing changed; run it again with --apply"),
+                (false, false) => println!(
+                    "dry run: nothing changed, and nothing is guaranteed until --apply: borg keeps writing meanwhile, and --apply plans again under the store's write fence"
+                ),
+            }
+            if p.skipped > 0 {
+                println!(
+                    "{} write(s) of borg were skipped while the erase held the store (a hook waits {} ms at most in all)",
+                    p.skipped,
+                    crate::fence::HOOK_WAIT.as_millis()
+                );
             }
             0
         }
         Err(e) => {
-            eprintln!("borg memory forget: {e}");
+            eprintln!("borg memory forget: {}", chain(&e));
             1
         }
     }
@@ -2554,63 +2553,163 @@ mod tests {
         assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
         let rec = std::fs::read_to_string(home.join(FILE)).unwrap();
         let r = parse(rec.trim_end()).unwrap();
-        assert_eq!((r.ms, r.by.as_ref()), (50, "ann@example.com"), "the interrupted erase's record");
+        assert_eq!((r.ms, r.by.as_ref()), (99, "bob@example.com"), "the finishing erase's own record");
+        assert!(r.lessons.iter().any(|l| &**l == "Lsec") && r.episodes.iter().any(|e| e.id == "e1"), "naming what the interrupted one reached");
         assert!(!home.join(PENDING).exists());
     }
 
-    /// A sweep holds its `.swept` lock and then takes `episodes.jsonl`'s (sweep.rs `sweep` -> learn.rs
-    /// `record_new_in`); the erase takes no state file's lock while it holds `episodes.jsonl`'s.
+    /// An erase that finds another's `erasing.json` still open (that one let go of the fences and has
+    /// yet to append its record) writes its own under a later time, even when both started in the same
+    /// millisecond. When it stops midway, the first one's record, appended later, leaves it in place:
+    /// what the second reached stays guarded, and a run again finishes it.
     #[test]
-    fn an_erase_and_a_sweep_do_not_deadlock() {
-        let home = store("deadlock");
-        let swept = home.join("state").join("s7.swept");
-        std::fs::write(&swept, "{}\n").unwrap();
-        std::fs::write(crate::live::lock_path(&swept), "").unwrap();
-        // A session state file that changes, under its lock: rewritten after the store's locks are let go.
-        put(&home.join("state").join("s7.ctx"), &[format!("#borg-answer Lsec: {SECRET}")]);
-        std::fs::write(crate::live::lock_path(&home.join("state").join("s7.ctx")), "").unwrap();
+    fn an_erase_finishing_another_keeps_its_own_pending_record() {
+        let home = store("adopted");
+        let other = "the zebra42 password";
+        append(&home.join("episodes.jsonl"), &[serde_json::to_string(&episode("e5", "s5", 5000, other)).unwrap()]);
+        append(&home.join("lessons.jsonl"), &[lesson("Lother", 1, other, &["e5"])]);
+        // Erase A, at 50 by ann: its rewrite done, its fences let go, its record not yet appended.
+        let a = plan(&home, &["Lsec"]).record(50, "ann@example.com");
+        write_pending(&home, &a).unwrap();
+        // Erase B, started in the same millisecond, finds A's pending record and stops midway.
+        let blocked = tmp_of(&home.join("queen").join("queue.jsonl"));
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(matches!(apply(&home, &["Lother"], "ann@example.com", 50), Err(ForgetError::Stopped { .. })));
+        assert!(!std::fs::read_to_string(home.join("lessons.jsonl")).unwrap().contains(other), "B rewrote the lessons");
+        assert!(std::fs::read_to_string(home.join("episodes.jsonl")).unwrap().contains(other), "not the episodes yet");
+        let b = pending_of(&home).unwrap();
+        assert_ne!(b, (50, "ann@example.com".to_string()), "B's pending record names B");
+        // A appends its record: B's pending record stays.
+        finish(&home, &a).unwrap();
+        assert_eq!(pending_of(&home), Some(b), "A leaves B's pending record");
+        assert!(matches!(pending(&home), Pending::Open(_)));
+        assert!(learn::Known::read(&home).holds(&episode("e5", "s5", 5000, "x")), "what B reached stays guarded");
+        // A run again finishes B: L2's episode goes.
+        std::fs::remove_dir(&blocked).unwrap();
+        apply(&home, &["Lother"], "ann@example.com", 51).unwrap();
+        assert_eq!(holding(&home, "zebra42"), Vec::<PathBuf>::new());
+        assert!(!home.join(PENDING).exists());
+    }
+
+    /// A read-modify-write cycle under live.rs `fenced` (candidates.rs `prune` and the like) reads the
+    /// file, then writes it back whole. An erase that came between would be undone by the write: it
+    /// waits for the cycle, then finds and erases what the cycle wrote.
+    #[test]
+    fn an_erase_waits_for_a_fenced_read_modify_write_cycle() {
+        let home = store("cycle");
+        let path = home.join(learn::candidates::FILE);
         let (tx, rx) = std::sync::mpsc::channel();
-        let (h1, s1) = (home.clone(), swept.clone());
-        std::thread::spawn(move || {
-            crate::live::locked(&s1, || {
+        let p = path.clone();
+        let cycle = std::thread::spawn(move || {
+            crate::live::fenced(&p, || -> std::io::Result<()> {
+                let text = std::fs::read(&p)?;
                 tx.send(()).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                crate::live::locked(&h1.join("episodes.jsonl"), || ());
-            });
+                let tmp = p.with_extension("cycle-tmp");
+                std::fs::write(&tmp, text)?;
+                std::fs::rename(&tmp, &p)
+            })
         });
         rx.recv().unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let h2 = home.clone();
-        std::thread::spawn(move || {
-            let _ = apply(&h2, &["Lsec"], "ann@example.com", 99);
-            done_tx.send(()).unwrap();
-        });
-        assert!(done_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the erase and the sweep deadlocked");
+        let started = std::time::Instant::now();
+        apply(&home, &["Lsec"], "ann@example.com", 99).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200), "the erase waited for the cycle");
+        cycle.join().unwrap().unwrap();
         assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
     }
 
-    /// The outcome log is rewritten, and the selection summary deleted, only under the decision lock
-    /// hook.rs `decide` holds while it reads the log's tail into the summary.
+    /// A writer holding the store's write fence (a check deciding on the outcome log's tail, a hook's
+    /// write) keeps the erase out: past its wait it says busy and changes nothing; once the writer lets
+    /// go it runs.
     #[test]
-    fn the_outcome_log_waits_for_the_decision_lock() {
-        let home = store("decide");
-        let lock = crate::live::hold(&crate::select::summary::cache_path(&home.join("lessons.jsonl"))).unwrap();
+    fn an_erase_says_busy_while_writers_hold_the_fence() {
+        let home = store("busy");
+        let without_locks = |m: BTreeMap<PathBuf, Vec<u8>>| m.into_iter().filter(|(p, _)| !is_lock(p)).collect::<BTreeMap<_, _>>();
+        let before = without_locks(snapshot(&home));
         let h = home.clone();
-        let erase = std::thread::spawn(move || apply(&h, &["Lsec"], "ann@example.com", 99));
-        // Until the erase wrote its pending record; it cannot get further while the lock is held.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !(home.join(PENDING).exists() && Erased::read(&home).lessons.contains("Lsec")) {
-            assert!(std::time::Instant::now() < deadline, "the erase never wrote its pending record");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(std::fs::read_to_string(home.join("outcomes.jsonl")).unwrap().contains(SECRET), "not while a check decides");
-        assert!(home.join("select-summary.json").exists());
-        let pending = Erased::read(&home);
-        assert!(pending.lessons.contains("Lsec") && pending.at.is_none(), "guarded, with no boundary the log does not have yet");
-        drop(lock);
-        erase.join().unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let held = crate::fence::shared(&h).unwrap();
+            tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            drop(held);
+        });
+        rx.recv().unwrap();
+        let busy = apply_within(&home, &["Lsec"], "ann@example.com", 99, std::time::Duration::from_millis(50));
+        assert!(matches!(busy, Err(ForgetError::Fence(crate::fence::FenceError::Busy { .. }))), "{busy:?}");
+        let said = chain(&busy.unwrap_err());
+        assert!(said.starts_with("nothing was changed: ") && said.contains("try again"), "{said}");
+        assert_eq!(without_locks(snapshot(&home)), before, "nothing changed");
+        assert!(!home.join(PENDING).exists());
+        go_tx.send(()).unwrap();
+        writer.join().unwrap();
+        apply(&home, &["Lsec"], "ann@example.com", 99).unwrap();
         assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
-        assert!(!home.join("select-summary.json").exists());
+    }
+
+    /// An erase while another process appends outcome lines in a loop (outcome.rs `append`, under the
+    /// fence): none of its lines is lost, none twice, and no erased text is left.
+    #[test]
+    fn an_erase_loses_no_line_of_a_writer_in_another_process() {
+        const N: usize = 3000;
+        let home = store("writer");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "forget::tests::writer_process", "--ignored", "--test-threads=1"])
+            .env("BORG_FORGET_WRITER", &*home)
+            .env("BORG_FORGET_WRITER_N", N.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let written = || std::fs::read_to_string(home.join("outcomes.jsonl")).unwrap_or_default().matches(r#""session":"w""#).count();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while written() < 50 {
+            assert!(std::time::Instant::now() < deadline, "the writer never started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        apply(&home, &["Lsec"], "ann@example.com", 99).unwrap();
+        let during = written();
+        assert!(child.wait().unwrap().success());
+        assert!(during < N, "the erase ran while the writer wrote ({during} of {N} lines by then)");
+        let text = std::fs::read_to_string(home.join("outcomes.jsonl")).unwrap();
+        let mut ms: Vec<i64> =
+            text.lines().filter_map(|l| serde_json::from_str::<crate::outcome::Outcome>(l).ok()).filter(|o| o.session == "w").map(|o| o.ms).collect();
+        ms.sort_unstable();
+        assert_eq!(ms, (0..N as i64).collect::<Vec<_>>(), "every line of the writer, once each");
+        assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
+    }
+
+    /// The writer process of `an_erase_loses_no_line_of_a_writer_in_another_process`: appends
+    /// `BORG_FORGET_WRITER_N` outcome lines to the store `BORG_FORGET_WRITER`, then ends.
+    #[test]
+    #[ignore = "run by an_erase_loses_no_line_of_a_writer_in_another_process as its own process"]
+    fn writer_process() {
+        let Some(home) = std::env::var_os("BORG_FORGET_WRITER").map(PathBuf::from) else { return };
+        let n: i64 = std::env::var("BORG_FORGET_WRITER_N").unwrap().parse().unwrap();
+        for ms in 0..n {
+            let o =
+                crate::outcome::Outcome { kind: crate::outcome::ASKED.into(), session: "w".into(), lessons: vec!["Lkeep".into()], ms, ..Default::default() };
+            crate::outcome::append(&home.join("outcomes.jsonl"), &o).unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        }
+    }
+
+    /// The erase's own writes (`erasing.json`, the record, the derived caches) and every helper it calls
+    /// that writes through a fenced helper run under its own exclusive fence without waiting for it.
+    #[test]
+    fn the_erase_writes_through_its_own_fence() {
+        let home = store("own");
+        let h = home.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ex = crate::fence::exclusive(&h).unwrap();
+            crate::stats::count(&h, crate::stats::CORRECTION, "s1", |_| {});
+            tx.send(apply(&h, &["Lsec"], "ann@example.com", 99).map(|_| ())).unwrap();
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the erase waited for its own fence");
+        done.unwrap();
+        assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new());
     }
 
     /// presence.rs keeps the first line of a session's latest prompt for `borg top` for a day
@@ -2761,6 +2860,61 @@ mod tests {
         assert!(parse(&ok.replace(r#""hashes":[]"#, r#""hashes":["zz"]"#)).is_none(), "hashes are hex");
     }
 
+    /// Erase B rewrote the outcome log after erase A, but appended its record first (A waited for the
+    /// vector index's lock): the log's length after the latest rewrite is B's, the later `ms`.
+    #[test]
+    fn the_latest_erase_by_time_gives_the_outcome_logs_length() {
+        let home = temp("at-order");
+        let line = |ms: i64, at: u64| {
+            let r = Record { kind: KIND, ms, by: "a".into(), lessons: vec![format!("L{ms}")], at: Some(at), ..Record::default() };
+            serde_json::to_string(&r).unwrap()
+        };
+        put(&home.join(FILE), &[line(51, 700), line(50, 900)]);
+        assert_eq!(Erased::read(&home).at, Some(700), "B's, though A's line is last");
+        put(&home.join(FILE), &[line(50, 900), line(51, 700)]);
+        assert_eq!(Erased::read(&home).at, Some(700));
+    }
+
+    /// An erase in progress (L1 in `erasing.json`) and the steps that finish it: the record appended to
+    /// `erased.jsonl`, `erasing.json` removed.
+    fn finishing(home: &Path) -> impl FnOnce() + 'static {
+        let rec = Record { kind: KIND, ms: 60, by: "a".into(), lessons: vec!["L1".into()], ..Record::default() };
+        write_pending(home, &rec).unwrap();
+        let home = home.to_path_buf();
+        move || {
+            append_record(&home.join(FILE), &serde_json::to_string(&rec).unwrap()).unwrap();
+            std::fs::remove_file(home.join(PENDING)).unwrap();
+        }
+    }
+
+    /// An erase that finishes between a guard's two looks (`erasing.json`, then `erased.jsonl`) is in
+    /// what the guard reads.
+    #[test]
+    fn an_erase_finishing_between_the_reads_is_not_missed() {
+        let home = temp("between-reads");
+        let step = finishing(&home);
+        BETWEEN_LOOKS.with(|b| *b.borrow_mut() = Some(Box::new(step)));
+        let e = Erased::read(&home);
+        assert!(BETWEEN_LOOKS.with(|b| b.borrow().is_none()), "the step ran between the looks");
+        assert!(e.lessons.contains("L1"), "{:?}", e.lessons);
+        assert!(!home.join(PENDING).exists());
+        assert!(Erased::read(&home).lessons.contains("L1"));
+    }
+
+    /// A process that kept the erases from before an erase began, whose next look stats the two files
+    /// while the erase finishes between the stats, reads them again: the kept erases are not reused.
+    #[test]
+    fn an_erase_finishing_between_the_stats_is_not_missed() {
+        let home = temp("between-stats");
+        assert!(Erased::current(&home).lessons.is_empty());
+        let step = finishing(&home);
+        BETWEEN_LOOKS.with(|b| *b.borrow_mut() = Some(Box::new(step)));
+        let e = Erased::current(&home);
+        assert!(BETWEEN_LOOKS.with(|b| b.borrow().is_none()), "the step ran between the stats");
+        assert!(e.lessons.contains("L1"), "{:?}", e.lessons);
+        assert!(Erased::current(&home).lessons.contains("L1"));
+    }
+
     /// An erased veto's and an erased review finding's statistics events carry their words without
     /// naming the episode: both go; another session's event of the same kind stays.
     #[test]
@@ -2803,48 +2957,6 @@ mod tests {
         assert!(home.join("state").join("s8.prompts").exists(), "another session's state stays");
     }
 
-    /// An append while a pass runs makes it pass again, and keeps the line.
-    #[test]
-    fn an_append_during_the_pass_is_kept() {
-        let home = temp("grown");
-        let path = home.join("outcomes.jsonl");
-        put(&path, &[r#"{"lessons":["L1"]}"#.into(), r#"{"n":1}"#.into()]);
-        let mut late = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        let mut first = true;
-        let (count, len) = pass(&path, true, |line| {
-            if std::mem::take(&mut first) {
-                late.write_all(b"{\"n\":2}\n").unwrap();
-            }
-            if line.starts_with(br#"{"lessons""#) { Edit::Drop } else { Edit::Keep }
-        })
-        .unwrap();
-        assert_eq!(count.removed, 1);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
-        assert_eq!(len, std::fs::metadata(&path).unwrap().len());
-    }
-
-    /// The lines a writer appends to the old file after the length check, through a handle opened
-    /// before the rename, join the new file.
-    #[test]
-    fn an_append_to_the_old_file_after_the_rename_joins_the_new_one() {
-        let home = temp("tail");
-        let path = home.join("outcomes.jsonl");
-        put(&path, &[r#"{"n":1}"#.into()]);
-        let mut r = BufReader::new(std::fs::File::open(&path).unwrap());
-        let mut late = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        let mut buf = Vec::new();
-        let mut count = Count::default();
-        stream::<Vec<u8>>(&mut r, &mut buf, &mut |_: &[u8]| Edit::Keep, &mut count, None).unwrap();
-        let new = home.join("new");
-        std::fs::write(&new, "{\"n\":1}\n").unwrap();
-        std::fs::rename(&new, &path).unwrap();
-        late.write_all(b"{\"lessons\":[\"L1\"]}\n{\"n\":2}\n").unwrap();
-        let more =
-            join_tail(&mut r, &mut buf, &mut |l: &[u8]| if l.starts_with(br#"{"lessons""#) { Edit::Drop } else { Edit::Keep }, &mut count, &path).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":1}\n{\"n\":2}\n");
-        assert_eq!((more, count.removed), (8, 1));
-    }
-
     /// The erased prompt's episode comes back under another id and other words within `SAME_MS`: held.
     #[test]
     fn a_reworded_prompt_of_an_erased_session_is_held() {
@@ -2865,8 +2977,25 @@ mod tests {
         let dry = plan(&home, &["Lsec"]);
         assert_eq!(dry.blocked.as_deref(), Some(home.join(PENDING).as_path()));
         assert!(dry.describe("default").join("\n").contains("cannot be read"));
-        assert!(apply(&home, &["Lsec"], "ann@example.com", 99).unwrap_err().contains("cannot be read"));
+        assert!(apply(&home, &["Lsec"], "ann@example.com", 99).unwrap_err().to_string().contains("cannot be read"));
         assert_eq!(without_locks(snapshot(&home)), before, "nothing changed");
+    }
+
+    /// A file the dry run cannot read stops it with that file's path and the system's reason.
+    #[test]
+    fn a_dry_run_names_why_it_cannot_read_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = store("dry-unreadable");
+        let cues = home.join("cues.jsonl");
+        std::fs::set_permissions(&cues, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&cues).is_ok() {
+            return; // Run as root: every file reads.
+        }
+        let p = plan(&home, &["Lsec"]);
+        std::fs::set_permissions(&cues, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let shown = p.describe("default").join("\n");
+        assert!(shown.contains("cannot plan the erase") && shown.contains("cues.jsonl: "), "{shown}");
+        assert!(shown.contains("(os error 13)"), "the system's reason: {shown}");
     }
 
     /// A pass that changes nothing creates no temporary file; one that changes a line does.
@@ -2981,51 +3110,6 @@ mod tests {
         let there = plan(&src, &["Lsec"]).out_of_reach.join("\n");
         assert!(there.contains("Lsec was moved from here to another collective"), "{there}");
         assert!(!plan(&src, &["Lkeep"]).out_of_reach.join("\n").contains("moved"), "a lesson never moved names none");
-    }
-
-    /// A rewrite asks whether the bytes before the end it read still read the same, and, for a grown
-    /// file, end a line: a grown file whose last line read had no end, or one written anew in place, is
-    /// passed again.
-    #[test]
-    fn a_rewrite_trusts_only_an_append() {
-        use std::io::Read as _;
-        let home = temp("ends");
-        let path = home.join("f");
-        std::fs::write(&path, "a\nb").unwrap();
-        let mut seen = Seen { file: std::fs::File::open(&path).unwrap(), last: Vec::new(), total: 0 };
-        seen.read_to_end(&mut Vec::new()).unwrap();
-        assert_eq!((seen.still(3, false).unwrap(), seen.still(3, true).unwrap(), seen.still(2, false).unwrap()), (true, false, false));
-        std::fs::write(&path, "a\nc").unwrap();
-        assert!(!seen.still(3, false).unwrap(), "a same-length write in place");
-        std::fs::write(&path, "a").unwrap();
-        assert!(!seen.still(3, false).unwrap(), "cut shorter");
-        let long = "x".repeat(3 * crate::follow::GUARD);
-        std::fs::write(&path, format!("{long}\n")).unwrap();
-        let mut seen = Seen { file: std::fs::File::open(&path).unwrap(), last: Vec::new(), total: 0 };
-        let mut small = [0u8; 100];
-        while seen.read(&mut small).unwrap() > 0 {}
-        assert!(seen.last.len() <= 2 * crate::follow::GUARD && seen.still(seen.total, true).unwrap());
-    }
-
-    /// A writer that writes the file anew in place, longer, while the pass reads its last line: the
-    /// rename would put the erase's copy of the old text over the new one. The pass starts again and the
-    /// writer's text survives whole.
-    #[test]
-    fn a_rewrite_in_place_during_the_pass_survives_whole() {
-        let home = temp("inplace");
-        let path = home.join("f");
-        std::fs::write(&path, "secret line\nkeep\n").unwrap();
-        let new = "0123456789abcdef\nXYZ tail line\n";
-        let mut once = true;
-        let (count, len) = pass(&path, true, |line| {
-            if line == b"keep" && std::mem::take(&mut once) {
-                std::fs::write(&path, new).unwrap();
-            }
-            if line.starts_with(b"secret") { Edit::Drop } else { Edit::Keep }
-        })
-        .unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), new);
-        assert_eq!((count, len), (Count::default(), new.len() as u64));
     }
 
     /// conscience.rs delivers a constraint under its own id: the judge's reasons, a hook's answer and an
@@ -3172,21 +3256,6 @@ mod tests {
         assert_eq!((lines.len(), lines[0]), (2, fragment));
         assert!(guard(lines[0]).is_none() && guard(lines[1]).is_some_and(|r| r.ms == 99));
         assert!(!home.join(PENDING).exists() && text.ends_with('\n'));
-    }
-
-    /// A copy of a file whose writers lock it (a mesh quarantine's `<log>.quarantine-tmp`) is rewritten
-    /// under that file's lock; a copy of a file the erase holds, and a leftover, under none of their own.
-    #[test]
-    fn a_copy_is_rewritten_under_its_files_lock() {
-        let home = temp("copy-lock");
-        for name in ["constraints.jsonl.quarantine-tmp", "lessons.jsonl.bak-1", "constraints.jsonl.forget-tmp"] {
-            put(&home.join(name), &["{}".into()]);
-        }
-        let ts = targets(&home);
-        let lock_of = |name: &str| ts.iter().find(|t| t.path == home.join(name)).map(|t| t.lock_file().to_path_buf());
-        assert_eq!(lock_of("constraints.jsonl.quarantine-tmp"), Some(home.join(crate::veto::FILE)));
-        assert_eq!(lock_of("lessons.jsonl.bak-1"), Some(home.join("lessons.jsonl.bak-1")));
-        assert_eq!(lock_of("constraints.jsonl.forget-tmp"), Some(home.join("constraints.jsonl.forget-tmp")));
     }
 
     /// A line torn by a crash or a full disk, or not UTF-8, that names an erased id goes: every reader

@@ -433,6 +433,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2",
+ "thiserror 2.0.21",
  "tokenizers",
  "tokio",
 ]
@@ -462,6 +463,7 @@ dependencies = [
  "qrcode",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +75,8 @@ pub fn append<'o>(home: &Path, records: impl IntoIterator<Item = &'o Origin>) ->
     }
     let p = path(home);
     std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
+    // Under the store's write fence (borg fence.rs): an erase removes the records of the lines it removes.
+    let _fence = borg::fence::around(&p).map_err(|e| e.to_string())?;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     f.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", p.display()))
 }
@@ -258,33 +261,116 @@ pub fn admitted<'a>(set: &'a Snapshot, origins: &Index, m: &Membership) -> BTree
 
 /// Applies revocations to a log already on disk: lines whose origin the membership no longer
 /// admits move to `<store>/mesh/quarantine.jsonl`, so the conscience stops asking them. Returns
-/// how many moved. The log is read whole, as what is renamed over it is built from it, and forgotten in
-/// `cache` once rewritten.
-pub fn quarantine(home: &Path, log: &Path, m: &Membership, origins: &Index, cache: &Cache) -> Result<usize, String> {
+/// how many moved, or None when borg's writers held the store's write fence past its wait: the log is
+/// left as it was, for the next round. The log is read whole, as what is renamed over it is built from
+/// it, and forgotten in `cache` once rewritten.
+///
+/// What excludes the log's writers between the read and the rename:
+/// - The store's write fence (borg fence.rs) held exclusive, as an erase holds it: the fenced writers
+///   (the lessons', the statistics', the team outcomes', the constraints', the absorbs', the reasoning
+///   excerpts') take it shared around their append or read-modify-write cycle. No erase runs in between
+///   either.
+/// - Every log but the lessons: its own lock (borg live.rs `locked`), taken inside the fence. The writers
+///   of the messages (borg msg.rs `store`, the mesh's `store_messages`) append or cut under it,
+///   unfenced. A holder of that lock never waits for a fence (a fence it takes tries once, fence.rs
+///   "Lock order"), so this waits only for its holder's own write.
+/// - For the lessons, their lock first, before the fence (live.rs `serialized`, the order `borg learn`
+///   takes them in): a learn run holds it for its whole run, merging into lessons it read at its start,
+///   so this waits for the run to end, as it did before the fence, and no merge built from a line it
+///   moves out lands after it. No hook takes that lock.
+///
+/// The writers of a borg built before the fence that take the log's lock are excluded by it, as they
+/// were before the fence. Where no fence can be taken (its lock file cannot be opened or locked), its
+/// writers write unfenced, and so does this. Read whole, not from the cache: a write its stat cannot
+/// tell would be reverted by the rename.
+///
+/// # Errors
+/// A file that cannot be written, or the fence held shared by this thread.
+pub fn quarantine(home: &Path, log: &Path, m: &Membership, origins: &Index, cache: &Cache) -> Result<Option<usize>, String> {
+    quarantine_until(home, log, m, origins, cache, Instant::now() + borg::fence::ERASE_WAIT).map_err(|e| e.to_string())
+}
+
+/// [`quarantine`], polling for the store's fence until `until` at most (once when it has passed).
+fn quarantine_until(home: &Path, log: &Path, m: &Membership, origins: &Index, cache: &Cache, until: Instant) -> Result<Option<usize>, QuarantineError> {
     let refused = |l: &str| origins.signer(&lines::hash(l)).is_some_and(|(key, ms)| !m.admits(key, ms));
-    // Read to rename under the log's lock, which its writers take for each append (borg live.rs
-    // `locked`: the lessons' learn, the jsonl appends): a line appended meanwhile is never lost. Read
-    // whole, not from the cache: a write its stat cannot tell would be reverted by the rename.
-    let moved = borg::live::locked(log, || -> Result<usize, String> {
-        let (_, text) = follow::whole(log);
-        let (out, keep): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| refused(l));
-        if out.is_empty() {
-            return Ok(0);
-        }
-        let q = identity::dir(home).join("quarantine.jsonl");
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&q).map_err(|e| format!("{}: {e}", q.display()))?;
-        f.write_all(out.iter().map(|l| format!("{l}\n")).collect::<String>().as_bytes()).map_err(|e| e.to_string())?;
-        let tmp = log.with_extension("jsonl.quarantine-tmp");
-        std::fs::write(&tmp, keep.iter().map(|l| format!("{l}\n")).collect::<String>()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, log).map_err(|e| format!("{}: {e}", log.display()))?;
-        cache.forget(log);
-        Ok(out.len())
-    })?;
-    if moved > 0 {
+    let moved = if lines::log_name(log) == LESSONS {
+        borg::live::serialized(log, || fenced(log, until, false, || move_out(home, log, &refused, cache)))
+    } else {
+        fenced(log, until, true, || move_out(home, log, &refused, cache))
+    }?;
+    if moved.is_some_and(|n| n > 0) {
         // A removed line may have been the winning version of a lesson: make the winner among the
         // remaining lines the last one again, or the conscience would ask an older version.
-        cache.settle(log)?;
+        cache.settle(log).map_err(QuarantineError::Settle)?;
     }
+    Ok(moved)
+}
+
+/// [`QuarantineError::Io`] at `path`, for `map_err`.
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> QuarantineError + '_ {
+    move |source| QuarantineError::Io { path: path.to_path_buf(), source }
+}
+
+/// The lessons' log, which `borg learn` holds the lock of for its whole run.
+const LESSONS: &str = "lessons.jsonl";
+
+/// Why a quarantine failed (`fenced`, `move_out`, `quarantine_until`, `apply_within`); a String only in
+/// the public `quarantine` and `apply`, whose signatures predate it.
+#[derive(Debug, thiserror::Error)]
+enum QuarantineError {
+    #[error(transparent)]
+    Fence(#[from] borg::fence::FenceError),
+    // The source in the message too: `quarantine` hands it on as a String.
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// `Cache::settle`'s error, a String in its own signature.
+    #[error("{0}")]
+    Settle(String),
+}
+
+/// `rewrite` run inside the store's write fence of `log` held exclusive (polled for until `until`)
+/// and, when `lock`, the log's lock taken inside it; None when the fence stayed busy past `until`.
+fn fenced(log: &Path, until: Instant, lock: bool, rewrite: impl FnOnce() -> Result<usize, QuarantineError>) -> Result<Option<usize>, QuarantineError> {
+    let fence = match borg::fence::exclusive_within(borg::fence::dir_of(log), until.saturating_duration_since(Instant::now())) {
+        Ok(f) => Some(f),
+        Err(borg::fence::FenceError::Busy { .. }) => return Ok(None),
+        Err(borg::fence::FenceError::Io { .. }) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let moved = if lock { borg::live::locked(log, rewrite) } else { rewrite() }?;
+    drop(fence);
+    Ok(Some(moved))
+}
+
+/// Moves the lines of `log` that are `refused` to `<store>/mesh/quarantine.jsonl` and renames the rest
+/// over the log; how many moved. The caller holds what excludes the log's writers (`quarantine`).
+fn move_out(home: &Path, log: &Path, refused: &dyn Fn(&str) -> bool, cache: &Cache) -> Result<usize, QuarantineError> {
+    let (_, text) = follow::whole(log);
+    let (mut out, mut keep) = (String::new(), String::with_capacity(text.len()));
+    let mut moved = 0;
+    for l in text.lines() {
+        let to = if refused(l) {
+            moved += 1;
+            &mut out
+        } else {
+            &mut keep
+        };
+        to.push_str(l);
+        to.push('\n');
+    }
+    if moved == 0 {
+        return Ok(0);
+    }
+    let q = identity::dir(home).join("quarantine.jsonl");
+    std::fs::OpenOptions::new().create(true).append(true).open(&q).and_then(|mut f| f.write_all(out.as_bytes())).map_err(io(&q))?;
+    let tmp = log.with_extension("jsonl.quarantine-tmp");
+    std::fs::write(&tmp, keep).map_err(io(&tmp))?;
+    std::fs::rename(&tmp, log).map_err(io(log))?;
+    cache.forget(log);
     Ok(moved)
 }
 
@@ -298,30 +384,56 @@ fn fingerprint(m: &Membership) -> String {
     to_hex(blake3::hash(&serde_json::to_vec(m).expect("membership serialises")).as_bytes())
 }
 
-/// Quarantines every log of `home` against `m` and records that it did. Returns how many lines moved.
-pub fn apply(home: &Path, m: &Membership, cache: &Cache) -> Result<usize, String> {
+/// What [`apply`] did: how many lines moved, and the log it stopped at when the store's write fence
+/// stayed busy (that log and the ones after it were not checked, and the membership not recorded as
+/// applied, so the next round checks them).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct Applied {
+    pub moved: usize,
+    pub left: Option<PathBuf>,
+}
+
+/// Quarantines every log of `home` against `m` and records that it did. One deadline, `ERASE_WAIT`
+/// (borg fence.rs) from the start, bounds how long the logs together poll for the store's fence: a log
+/// whose fence stays busy past it (`quarantine`: None) stops the pass there, unrecorded, for the next
+/// round (`Applied::left`). Not bounded by it: the lessons' log first waits for their lock while a
+/// `borg learn` run holds it, for the whole run (`quarantine`).
+pub fn apply(home: &Path, m: &Membership, cache: &Cache) -> Result<Applied, String> {
+    apply_within(home, m, cache, borg::fence::ERASE_WAIT).map_err(|e| e.to_string())
+}
+
+/// [`apply`] with a deadline `wait` from now.
+fn apply_within(home: &Path, m: &Membership, cache: &Cache, wait: std::time::Duration) -> Result<Applied, QuarantineError> {
     let origins = cache.origins(home);
-    let mut moved = 0;
+    let until = Instant::now() + wait;
+    let mut done = Applied::default();
     for log in lines::logs(home) {
-        moved += quarantine(home, &log, m, &origins, cache)?;
+        let Some(n) = quarantine_until(home, &log, m, &origins, cache, until)? else {
+            done.left = Some(log);
+            return Ok(done);
+        };
+        done.moved += n;
     }
-    std::fs::create_dir_all(identity::dir(home)).map_err(|e| e.to_string())?;
-    std::fs::write(marker(home), fingerprint(m)).map_err(|e| format!("{}: {e}", marker(home).display()))?;
-    Ok(moved)
+    let dir = identity::dir(home);
+    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+    let at = marker(home);
+    std::fs::write(&at, fingerprint(m)).map_err(io(&at))?;
+    Ok(done)
 }
 
 /// `apply`, unless the logs were already checked against exactly this membership.
-pub fn apply_if_new(home: &Path, m: &Membership, cache: &Cache) -> Result<usize, String> {
+pub fn apply_if_new(home: &Path, m: &Membership, cache: &Cache) -> Result<Applied, String> {
     if std::fs::read_to_string(marker(home)).is_ok_and(|t| t.trim() == fingerprint(m)) {
-        return Ok(0);
+        return Ok(Applied::default());
     }
     apply(home, m, cache)
 }
 
 /// `borg mesh join`: installs the documents an admin handed over (one version, or the history
 /// file) and quarantines what the resulting membership no longer admits. Returns the installed
-/// membership and how many lines moved.
-pub fn join(home: &Path, collective: &str, docs: &[Membership], cache: &Cache) -> Result<(Membership, usize), String> {
+/// membership and what the quarantine did ([`Applied`]: a busy store leaves logs for the next round).
+pub fn join(home: &Path, collective: &str, docs: &[Membership], cache: &Cache) -> Result<(Membership, Applied), String> {
     for d in docs {
         d.verify()?;
         if d.collective != collective {
@@ -343,8 +455,10 @@ pub fn join(home: &Path, collective: &str, docs: &[Membership], cache: &Cache) -
 }
 
 /// `borg mesh revoke`: the admin's new version, and its own logs quarantined at once (a line the
-/// revoked node stamped after `now`, a clock running ahead, may already be here).
-pub fn revoke(home: &Path, admin: &Identity, key: &str, now: i64, cache: &Cache) -> Result<(Membership, usize), String> {
+/// revoked node stamped after `now`, a clock running ahead, may already be here), unless the store's
+/// write fence stays busy past the quarantine's wait: then [`Applied::left`] names the first log left,
+/// and the next mesh round (a sync, the daemon's) quarantines it and the logs after it.
+pub fn revoke(home: &Path, admin: &Identity, key: &str, now: i64, cache: &Cache) -> Result<(Membership, Applied), String> {
     let mut m = Membership::load(home)?.ok_or("no membership")?;
     m.revoke(admin, key, now)?;
     m.save(home)?;
@@ -557,16 +671,17 @@ mod tests {
         assert_eq!(asked(), vec!["four".to_string()]);
 
         m.revoke(&admin, &carol.public(), 10).unwrap();
-        assert_eq!(apply(&home, &m, &Cache::default()).unwrap(), 1);
+        assert_eq!(apply(&home, &m, &Cache::default()).unwrap(), Applied { moved: 1, left: None });
         assert_eq!(asked(), vec!["three".to_string()], "the highest remaining version, not the last line");
-        assert_eq!(apply_if_new(&home, &m, &Cache::default()).unwrap(), 0, "checked against this membership already");
+        assert_eq!(apply_if_new(&home, &m, &Cache::default()).unwrap(), Applied::default(), "checked against this membership already");
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A quarantine rewrites a log while a hook appends to it: both take the log's lock, so the
-    /// rewrite waits for the writer, and the line appended is kept.
+    /// A quarantine rewrites a log while a hook appends to it: the append holds the store's write fence
+    /// shared and the quarantine takes it exclusive, so the rewrite waits for the writer, and the line
+    /// appended is kept.
     #[test]
-    fn quarantine_and_appends_share_the_log_lock() {
+    fn a_quarantine_waits_for_a_fenced_append() {
         let home = std::env::temp_dir().join(format!("borg-mesh-origin-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
@@ -579,19 +694,95 @@ mod tests {
         append(&home, &[Origin::new(&carol, &lines::hash(bad), 50)]).unwrap();
         m.revoke(&admin, &carol.public(), 10).unwrap();
         let wait = std::time::Duration::from_millis(300);
-        // A writer holds the lock: the quarantine waits for it.
-        let moved = borg::live::locked(&log, || {
+        // A writer holds the store's write fence shared: the quarantine waits for it.
+        let writer = borg::fence::around(&log).unwrap();
+        let (h, l, m2) = (home.clone(), log.clone(), m.clone());
+        let t = std::thread::spawn(move || quarantine(&h, &l, &m2, &Index::read(&h), &Cache::default()).unwrap());
+        std::thread::sleep(wait);
+        assert!(!t.is_finished(), "the rewrite waits for the writer");
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(format!("{}\n", lesson("L2", 1, "kept")).as_bytes()).unwrap();
+        drop(writer);
+        let moved = t.join().unwrap();
+        assert_eq!(moved, Some(1));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), [lesson("L2", 1, "kept")]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Writers hold the store's fence past the round's deadline: the round stops at the first log, says
+    /// which, and records nothing, so the next round checks them.
+    #[test]
+    fn a_busy_round_stops_at_its_deadline_and_says_which_log_it_left() {
+        let (home, log, m) = revoked_line("busy-round", "lessons.jsonl");
+        let wait = std::time::Duration::from_millis(200);
+        let writer = borg::fence::around(&log).unwrap();
+        let (h, m2) = (home.clone(), m.clone());
+        let started = Instant::now();
+        let got = std::thread::spawn(move || apply_within(&h, &m2, &Cache::default(), wait).unwrap()).join().unwrap();
+        let took = started.elapsed();
+        drop(writer);
+        assert_eq!(got, Applied { moved: 0, left: lines::logs(&home).into_iter().next() });
+        assert!(took < wait * 3, "one deadline for the round: {took:?}");
+        assert!(!marker(&home).exists(), "not recorded as applied");
+        assert_eq!(apply_if_new(&home, &m, &Cache::default()).unwrap(), Applied { moved: 1, left: None }, "the next round checks them");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A store whose members are the admin and carol, carol revoked, and `log` holding one line of hers.
+    fn revoked_line(tag: &str, log: &str) -> (PathBuf, PathBuf, Membership) {
+        let home = std::env::temp_dir().join(format!("borg-mesh-origin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (admin, carol) = (Identity::load_or_create(&home).unwrap(), Identity::load_or_create(&home.join("carol")).unwrap());
+        let mut m = Membership::found("work", &admin);
+        m.invite(&admin, &carol.public(), "member").unwrap();
+        let log = home.join(log);
+        let bad = lesson("L1", 1, "carol's");
+        std::fs::write(&log, format!("{bad}\n")).unwrap();
+        append(&home, &[Origin::new(&carol, &lines::hash(&bad), 50)]).unwrap();
+        m.revoke(&admin, &carol.public(), 10).unwrap();
+        (home, log, m)
+    }
+
+    /// The messages' writers append under the log's lock, unfenced (borg msg.rs `store`, the mesh's
+    /// `store_messages`): a quarantine of the log waits for that lock inside its fence, and the line
+    /// appended is kept.
+    #[test]
+    fn a_quarantine_waits_for_a_message_written_under_the_logs_lock() {
+        let (home, log, m) = revoked_line("msg-lock", borg::msg::FILE);
+        let kept = r#"{"kind":"tell","text":"kept"}"#;
+        let t = borg::live::locked(&log, || {
             let (h, l, m) = (home.clone(), log.clone(), m.clone());
             let t = std::thread::spawn(move || quarantine(&h, &l, &m, &Index::read(&h), &Cache::default()).unwrap());
-            std::thread::sleep(wait);
+            std::thread::sleep(std::time::Duration::from_millis(300));
             assert!(!t.is_finished(), "the rewrite waits for the writer");
-            std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(format!("{}\n", lesson("L2", 1, "kept")).as_bytes()).unwrap();
+            std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(format!("{kept}\n").as_bytes()).unwrap();
             t
-        })
-        .join()
-        .unwrap();
-        assert_eq!(moved, 1);
-        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), [lesson("L2", 1, "kept")]);
+        });
+        assert_eq!(t.join().unwrap(), Some(1));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), [kept]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `borg learn` holds the lessons' lock for its run and takes the fence under it for each write: a
+    /// quarantine of the lessons waits for the run, holding no fence meanwhile, so the run's writes go on.
+    #[test]
+    fn a_quarantine_of_the_lessons_waits_for_a_learn_run() {
+        let (home, log, m) = revoked_line("learn-lock", "lessons.jsonl");
+        let merged = lesson("L2", 1, "learned");
+        let t = borg::live::serialized(&log, || {
+            let (h, l, m) = (home.clone(), log.clone(), m.clone());
+            let t = std::thread::spawn(move || quarantine(&h, &l, &m, &Index::read(&h), &Cache::default()).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!t.is_finished(), "the rewrite waits for the run");
+            let free = borg::fence::exclusive_within(borg::fence::dir_of(&log), std::time::Duration::from_millis(50));
+            assert!(free.is_ok(), "the waiting quarantine holds no fence: {free:?}");
+            drop(free);
+            let _fence = borg::fence::around(&log).unwrap();
+            std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(format!("{merged}\n").as_bytes()).unwrap();
+            t
+        });
+        assert_eq!(t.join().unwrap(), Some(1));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(), [merged]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -624,7 +815,7 @@ mod tests {
         let changed = || borg::memory::derive(&borg::outcome::read_team(&home.join("lessons.jsonl")), &l1, None)["L1"].changed;
         assert_eq!(changed(), 2);
         m.revoke(&admin, &carol.public(), 10).unwrap();
-        assert_eq!(apply(&home, &m, &Cache::default()).unwrap(), 1);
+        assert_eq!(apply(&home, &m, &Cache::default()).unwrap(), Applied { moved: 1, left: None });
         assert_eq!(changed(), 1, "the revoked key's result no longer counts");
         assert!(std::fs::read_to_string(identity::dir(&home).join("quarantine.jsonl")).unwrap().contains("\"t2\""));
         let _ = std::fs::remove_dir_all(&home);

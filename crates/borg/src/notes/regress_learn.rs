@@ -54,10 +54,15 @@ fn learn_regrets(l: &Landed, git: &Git, scope: &Scope, found: &[Link], done: &mu
         }
         let decision = reasoning::reasoning_for(l.repo, &scope.store, &scope.here, std::slice::from_ref(&link.commit)).remove(&link.commit);
         let e = regret::episode(link, decision.as_ref(), &fix_context(git, l, link, &task));
-        match learn::record_episode_in(&scope.store, &e) {
-            Ok(()) => {
+        // `known` was read outside the fence: the append looks at the erases again under it.
+        match learn::record_unerased_in(&scope.store, &e, || ()) {
+            Ok(true) => {
                 known.insert(&id);
                 done.episodes += 1;
+            }
+            Ok(false) => {
+                known.insert(&id);
+                continue;
             }
             Err(err) => done.errors.push(format!("{}: {err}", scope.store.display())),
         }

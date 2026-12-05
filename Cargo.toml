@@ -18,6 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1"
 regex = "1"
+# Typed errors with their source and the path they happened at (fence.rs, forget.rs).
+thiserror = "2"
 # Benches only (`cargo bench`): no plots, no rayon; criterion's own statistics and its CLI.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 

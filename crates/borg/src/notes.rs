@@ -198,16 +198,14 @@ pub fn remember_start(dir: &Path, session: &str, cwd: &str) {
     let _ = std::fs::create_dir_all(dir);
     // Outside a git repo (or before its first commit) a `null` marker keeps later prompts from
     // asking git again; `end` then has nothing to do.
-    let _ = std::fs::write(p, serde_json::to_string(&start).unwrap());
+    if let Ok(json) = serde_json::to_string(&start) {
+        let _ = crate::fence::write(&p, json);
+    }
 }
 
 /// Marks the session working (`prompt`) or idle again (`stop`), for `landed` (hook).
 pub fn mark(dir: &Path, session: &str, what: &str) {
-    use std::io::Write;
-    let _ = std::fs::create_dir_all(dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(state(dir, session, "active")) {
-        let _ = writeln!(f, "{what} {}", learn::now_ms());
-    }
+    let _ = crate::fence::append(&state(dir, session, "active"), format!("{what} {}\n", learn::now_ms()).as_bytes());
 }
 
 /// When the session was working, as `[from, to]` epoch ms: from each prompt to the stop after it
@@ -247,7 +245,7 @@ pub fn remember_proposal(dir: &Path, session: &str, text: &str) {
     let text = redact(text);
     let tail: String = text.chars().rev().take(crate::learn::PROPOSAL_CHARS).collect::<Vec<_>>().into_iter().rev().collect();
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(state(dir, session, "proposal"), tail);
+    let _ = crate::fence::write(&state(dir, session, "proposal"), tail);
 }
 
 /// The drone's latest proposal `remember_proposal` kept for `session` in `dir` (redacted, its last
@@ -438,8 +436,7 @@ pub fn attach(l: &Landed, force: bool) -> Result<Attached, String> {
             (e.fixed_by, e.fixes) = (old.fixed_by, old.fixes);
         }
         write_note(l.repo, &e)?;
-        if may_sync {
-            append_reasoning(l.store, &e).map_err(|err| format!("{}: {err}", l.store.display()))?;
+        if may_sync && append_reasoning(l.store, &e).map_err(|err| format!("{}: {err}", l.store.display()))? {
             done.replicated += 1;
         }
         done.notes.push(c.clone());
@@ -447,11 +444,22 @@ pub fn attach(l: &Landed, force: bool) -> Result<Attached, String> {
     Ok(done)
 }
 
-pub(crate) fn append_reasoning(store: &Path, e: &Excerpt) -> std::io::Result<()> {
-    use std::io::Write;
-    std::fs::create_dir_all(store)?;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(store.join("reasoning.jsonl"))?;
-    writeln!(f, "{}", serde_json::to_string(e).unwrap())
+/// Appends `e` to `store`'s `reasoning.jsonl` in one write, under the store's write fence (fence.rs);
+/// false, and nothing appended, when an erase reached one of its episodes. `attach` reads the excerpt
+/// from the session's state files before it writes the git note, outside the fence: an erase that ran
+/// meanwhile cleared the episode's words there and dropped the reasoning lines naming it, so the
+/// excerpt is judged again under the fence, as forget.rs judges a reasoning line (`Rule::Reasoning`).
+pub(crate) fn append_reasoning(store: &Path, e: &Excerpt) -> std::io::Result<bool> {
+    let path = store.join("reasoning.jsonl");
+    let _fence = crate::fence::around(&path)?;
+    let erased = crate::forget::Erased::current(store);
+    if e.episodes.iter().any(|id| erased.episodes.contains(id)) {
+        return Ok(false);
+    }
+    let mut line = serde_json::to_string(e)?;
+    line.push('\n');
+    crate::fence::append(&path, line.as_bytes())?;
+    Ok(true)
 }
 
 /// The session that last started in `repo`, from the `.head` files in `dir`.
@@ -952,6 +960,29 @@ mod tests {
         assert_eq!((e.session.as_str(), e.task.as_str()), ("s-1", "use a ttl cache"));
         assert_eq!((e.fixed_by, e.fixes), (vec![r("f1")], vec![r("d0")]));
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// An excerpt read before an erase reached its episode (`attach` reads the session's state files
+    /// outside the fence) is not appended after it: the reasoning keeps no line naming the episode.
+    #[test]
+    fn an_excerpt_of_an_erased_episode_is_not_appended() {
+        let store = std::env::temp_dir().join(format!("borg-notes-erased-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(&store).unwrap();
+        let record = r#"{"kind":"erase","ms":1,"by":"ann@x","lessons":[],"episodes":[{"id":"E1","session":"s-1","ms":1,"words":3}]}"#;
+        std::fs::write(store.join(crate::forget::FILE), format!("{record}\n")).unwrap();
+        let e = |episodes: &[&str]| Excerpt {
+            kind: "reasoning".into(),
+            session: "s-1".into(),
+            task: "the erased prompt".into(),
+            episodes: episodes.iter().map(|s| (*s).to_string()).collect(),
+            ..Excerpt::default()
+        };
+        assert!(!append_reasoning(&store, &e(&["E0", "E1"])).unwrap(), "names an erased episode");
+        assert!(!store.join("reasoning.jsonl").exists());
+        assert!(append_reasoning(&store, &e(&["E2"])).unwrap());
+        assert_eq!(std::fs::read_to_string(store.join("reasoning.jsonl")).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(&store);
     }
 
     /// `restore` writes the excerpts the store holds for the asked commits as notes, once.

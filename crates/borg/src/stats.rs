@@ -14,7 +14,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -416,9 +415,15 @@ fn lines(path: &Path) -> Vec<serde_json::Value> {
 /// kept anyway: corrections (episodes), outcomes, lessons, the queen's queue, imports, expert and
 /// facet calls, steering drops, and the turn ends recorded in the session state (dated by the state
 /// file's time). Only what happened before the first live event counts, so nothing is counted twice.
-/// Returns how many events it wrote; 0 when it ran before.
+/// Returns how many events it wrote; 0 when it ran before. The logs are read and the file written
+/// under the store's write fence (fence.rs): an erase never runs between, so none of the text it
+/// clears comes back here; one that holds the fence past the wait leaves it for the next call.
 pub fn backfill(home: &Path) -> usize {
     let path = backfill_path(home);
+    if path.exists() {
+        return 0;
+    }
+    let Ok(_fence) = crate::fence::around(&path) else { return 0 };
     if path.exists() {
         return 0;
     }
@@ -1165,9 +1170,9 @@ pub fn rollup(home: &Path) -> usize {
         return 0;
     }
     let lines: String = fresh.iter().map(|b| serde_json::to_string(b).unwrap_or_default() + "\n").collect();
-    let path = rollups_path(home);
-    let ok = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(lines.as_bytes()));
-    if ok.is_ok() { fresh.len() } else { 0 }
+    // Under the store's write fence (fence.rs `append`): the mesh's quarantine rewrites this log. One the
+    // fence refused is published by the next run, as any failed write is.
+    if crate::fence::append(&rollups_path(home), lines.as_bytes()).is_ok() { fresh.len() } else { 0 }
 }
 
 /// Every bucket the page shows: other nodes' published rollups, and this node's own counts folded
@@ -1189,6 +1194,7 @@ pub fn current(home: &Path) -> Vec<Bucket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn corrections_and_vetoes_count_per_session_merged_or_not() {

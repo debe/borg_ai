@@ -536,7 +536,7 @@ pub(crate) fn append(home: &Path, line: &str) -> std::io::Result<bool> {
         if text.lines().any(|l| l == line) {
             return Ok(false);
         }
-        crate::learn::append_line(&p, line).map(|()| true)
+        crate::learn::append_line_unfenced(&p, line).map(|()| true)
     })
 }
 

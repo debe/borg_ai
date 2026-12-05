@@ -949,8 +949,10 @@ fn emit(v: &Value) -> Result<(), WakeError> {
 }
 
 /// Says a wake for the messages `ids` to `session` the way `mode` does: an adapter's line names them
-/// (`n`, `ids`), for its answer (`Answer`) and for the hooks that show them meanwhile.
-fn say(mode: Mode, session: &str, text: &str, ids: &[&str]) -> Result<(), WakeError> {
+/// (`n`, `ids`), for its answer (`Answer`) and for the hooks that show them meanwhile. codex's waiter
+/// logs `logged` in its place (`<session>.log`, its stdout): the wake without the lessons' questions,
+/// so the log holds no lesson text for an erase to leave behind (forget.rs).
+fn say(mode: Mode, session: &str, text: &str, logged: &str, ids: &[&str]) -> Result<(), WakeError> {
     match mode {
         Mode::Print => {
             println!("{text}");
@@ -964,7 +966,7 @@ fn say(mode: Mode, session: &str, text: &str, ids: &[&str]) -> Result<(), WakeEr
         Mode::Queue => {
             let sent = queue(session, text);
             let how = sent.as_ref().map_or_else(|e| format!("not queued ({e})"), |()| "queued".to_string());
-            println!("{} {how}: {text}", learn::now_ms());
+            println!("{} {how}: {logged}", learn::now_ms());
             sent
         }
     }
@@ -1255,13 +1257,19 @@ impl<'a> Waiter<'a> {
         // The senders as they are named now: read only when a message wakes.
         let named = (!new.is_empty()).then(|| top::roster(self.home, now));
         let name = |m: &Message| named.as_ref().map_or_else(|| msg::sender_label(m), |(ds, names)| top::sender_name(ds, names, &self.here, m));
-        let text = match (new.is_empty(), lesson_text.is_empty()) {
-            (false, false) => format!("{}\n\n{lesson_text}", summary(&new, name)),
-            (false, true) => summary(&new, name),
-            (true, _) => lesson_text,
+        let said = (!new.is_empty()).then(|| summary(&new, name));
+        let logged = match (&said, lesson_ids.len()) {
+            (Some(m), 0) => m.clone(),
+            (Some(m), k) => format!("{m} (and {k} lessons to ask)"),
+            (None, k) => format!("[borg listen] {k} lessons to ask"),
+        };
+        let text = match (said, lesson_text.is_empty()) {
+            (Some(m), false) => format!("{m}\n\n{lesson_text}"),
+            (Some(m), true) => m,
+            (None, _) => lesson_text,
         };
         self.cut_log();
-        match say(self.mode, self.session, &text, &ids) {
+        match say(self.mode, self.session, &text, &logged, &ids) {
             Ok(()) => {
                 self.woke.extend(msg_ids.iter().map(|id| (*id).to_string()));
                 note_woken(self.home, self.session, &msg_ids, &mine);
@@ -1319,6 +1327,9 @@ impl<'a> Waiter<'a> {
 
     fn run(&mut self) -> i32 {
         loop {
+            // Each pass waits for an erase as a hook does, at most `HOOK_WAIT` in all (fence.rs): a waiter
+            // that met one erase still waits for the next.
+            crate::fence::reset_budget();
             match self.pass() {
                 Pass::Exit(code) => return code,
                 Pass::Again => {}
@@ -1539,6 +1550,13 @@ pub fn main(args: &[&str]) -> i32 {
             return if args.contains(&"--rewake") { 1 } else { 2 };
         }
     };
+    // A session's waiter (Claude Code's hook exec'd into it, codex's detached one, an adapter's stream,
+    // a background `--wait`) wakes the session: its writes that meet an erase wait at most this in all,
+    // as a hook's do, then are skipped (fence.rs). Set here, as the exec dropped the hook's, and a
+    // re-exec (reexec.rs) comes back through `main`.
+    if matches!(a.action, Action::Wait(_)) {
+        crate::fence::set_budget(crate::fence::HOOK_WAIT);
+    }
     let dir = a.dir.map_or_else(|| std::env::current_dir().unwrap_or_default(), PathBuf::from);
     let cwd = std::path::absolute(&dir).unwrap_or(dir).display().to_string();
     let route = match collective::load() {

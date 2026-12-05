@@ -593,18 +593,26 @@ fn record<'a>(findings: impl Iterator<Item = &'a Finding>, cfg: Option<&Config>,
         if known.contains(&e.id) {
             continue;
         }
-        if learn::record_episode_in(&home, &e).is_ok() {
-            known.insert(&e.id);
-            recorded += 1;
+        // `known` was read outside the fence: the append, and the event that carries the fix subject,
+        // look at the erases again under it (an episode erased since is neither).
+        let event = || {
             crate::stats::count(&home, crate::stats::REVIEW_FINDING, &f.session, |ev| {
-                ev.engineer = engineer.clone();
-                ev.repo = e.repo.clone();
-                ev.why = f.severity.clone();
+                ev.engineer.clone_from(&engineer);
+                ev.repo.clone_from(&e.repo);
+                ev.why.clone_from(&f.severity);
                 ev.text = e.regret.as_ref().map(|r| r.fix_subject.clone()).unwrap_or_default();
             });
-            if !homes.contains(&home) {
-                homes.push(home);
+        };
+        match learn::record_unerased_in(&home, &e, event) {
+            Ok(true) => {
+                known.insert(&e.id);
+                recorded += 1;
+                if !homes.contains(&home) {
+                    homes.push(home);
+                }
             }
+            Ok(false) => known.insert(&e.id),
+            Err(_) => {}
         }
     }
     (recorded, homes)

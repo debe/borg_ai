@@ -124,6 +124,8 @@ pub(crate) fn write_job(job: &Job) -> std::io::Result<PathBuf> {
     let path = file(&job.session, &format!("job.{}", job.check));
     let tmp = file(&job.session, &format!("job.{}.tmp", job.check));
     let text = serde_json::to_string(job).map_err(std::io::Error::other)?;
+    // Under the store's write fence (fence.rs): the job holds the drone's words, which an erase rewrites.
+    let _fence = crate::fence::around(&path)?;
     std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
@@ -156,6 +158,10 @@ pub(crate) fn spawn(job: &Path) -> bool {
 
 /// `borg check --job <file>`: started by a stop, never by hand.
 pub fn main(job: &str) -> i32 {
+    // As a hook's (hook.rs `main`): a check spawned by a stop never holds the store's decision lock or
+    // its session's job lock across a long wait for an erase; a write that meets one waits at most this
+    // in all, then is skipped (fence.rs).
+    crate::fence::set_budget(crate::fence::HOOK_WAIT);
     run(Path::new(job));
     0
 }
@@ -179,6 +185,7 @@ fn read_job(path: &Path) -> Option<Job> {
 /// `path` taken by this process (a rename to `<s>.job.<check>.<pid>`); None when another took it or it
 /// is gone.
 fn claim(path: &Path) -> Option<Claimed> {
+    let _fence = crate::fence::around(path).ok()?;
     let job = read_job(path)?;
     let to = file(&job.session, &format!("job.{}.{}", job.check, std::process::id()));
     std::fs::rename(path, &to).ok()?;
@@ -201,6 +208,10 @@ enum Next {
 /// the session would find it waiting and never take it.
 fn claim_next(session: &str) -> Next {
     let next = next_file(session);
+    // The store's write fence (fence.rs) for the claim or the removal, before the lock (fence.rs "Lock
+    // order"): an erase that holds it past the wait stops the look, as a job that can be neither claimed
+    // nor removed does.
+    let Ok(_fence) = crate::fence::around(&next) else { return Next::Stuck };
     live::locked(&file(session, "checking.next"), || {
         if !next.exists() {
             return Next::Empty;
@@ -225,17 +236,24 @@ fn claim_next(session: &str) -> Next {
 fn wait_next(c: Claimed) {
     let session = c.job.session.clone();
     let next = next_file(&session);
-    live::locked(&file(&session, "checking.next"), || match read_job(&next) {
-        Some(waiting) if waiting.stop_ms > c.job.stop_ms => not_run(&c.job, WHY_SUPERSEDED),
-        waiting => match std::fs::rename(&c.path, &next) {
-            Ok(()) => {
-                if let Some(w) = waiting {
-                    not_run(&w, WHY_SUPERSEDED);
+    // Under the store's write fence (fence.rs), taken before the lock. An erase that holds it past the
+    // wait leaves `c` unplaced: its file goes with it. Its count (`not_run`) is a write under the same
+    // fence, which then tries once: while the erase holds it, the count is skipped too, counted only in
+    // the fence's `.write.skipped`.
+    let Ok(_fence) = crate::fence::around(&next) else { return not_run(&c.job, WHY_UNPLACED) };
+    live::locked(&file(&session, "checking.next"), || {
+        match read_job(&next) {
+            Some(waiting) if waiting.stop_ms > c.job.stop_ms => not_run(&c.job, WHY_SUPERSEDED),
+            waiting => match std::fs::rename(&c.path, &next) {
+                Ok(()) => {
+                    if let Some(w) = waiting {
+                        not_run(&w, WHY_SUPERSEDED);
+                    }
                 }
-            }
-            // Its file goes with `c`: counted, never lost unseen.
-            Err(_) => not_run(&c.job, WHY_UNPLACED),
-        },
+                // Its file goes with `c`: counted, never lost unseen.
+                Err(_) => not_run(&c.job, WHY_UNPLACED),
+            },
+        }
     });
 }
 
@@ -267,7 +285,19 @@ fn hold(session: &str) -> Hold {
 /// than one this process checked already (one left waiting by a check that died) is superseded, never
 /// run: a check never judges older work after newer.
 fn run(path: &Path) {
-    let Some(mine) = claim(path) else { return };
+    // An erase held the store's write fence past the wait: the job is not claimed; its file waits for a
+    // stop's `sweep`. Its count (`not_run`, `unplaced`) is a write under the same fence, which then tries
+    // once: while the erase holds it, the count is skipped too, counted only in the fence's
+    // `.write.skipped`.
+    let Ok(fence) = crate::fence::around(path) else {
+        if let Some(job) = read_job(path) {
+            not_run(&job, WHY_UNPLACED);
+        }
+        return;
+    };
+    let mine = claim(path);
+    drop(fence);
+    let Some(mine) = mine else { return };
     let session = mine.job.session.clone();
     let mut mine = Some(mine);
     let mut last = i64::MIN;
@@ -327,6 +357,8 @@ pub fn index(session: &str) -> u64 {
 /// A detached check's end, under the session lock (hook.rs `run_job`): one more in `<s>.checks` when it
 /// called the model (`called`), then `<s>.checked` whole (a temporary file, then a rename).
 pub(crate) fn finish(session: &str, out: &mut Checked, called: bool) {
+    // Under the store's write fence (fence.rs); skipped when an erase holds it past the wait.
+    let Ok(_fence) = crate::fence::around(&file(session, "checked")) else { return };
     if called {
         let _ = std::fs::write(file(session, "checks"), format!("{}\n", index(session) + 1));
     }

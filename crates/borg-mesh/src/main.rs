@@ -176,6 +176,16 @@ async fn join_ticket(place: &Place, text: &str, apply: bool, paths: &[String]) -
     Ok(())
 }
 
+/// Says which logs a quarantine left because the store's write fence stayed busy (`origin::Applied`).
+fn left_busy(applied: &origin::Applied) {
+    if let Some(log) = &applied.left {
+        eprintln!(
+            "the store is busy (an erase or a borg writer held its write fence): {} and the logs after it are quarantined at the next mesh round (a sync, or the daemon's)",
+            log.display()
+        );
+    }
+}
+
 /// The collective's name and store; identity commands work for any collective, never for off.
 fn store(r: &Route) -> Result<(String, PathBuf), String> {
     match r {
@@ -229,13 +239,14 @@ async fn run(args: &[String]) -> Result<(), String> {
             let file = args.get(1).ok_or("join <membership.json|membership-history.jsonl>")?;
             let (name, home) = store(&r)?;
             let docs = membership::parse_docs(&std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))?;
-            let (doc, moved) = origin::join(&home, &name, &docs, &Cache::default()).map_err(|e| format!("{file}: {e}"))?;
+            let (doc, applied) = origin::join(&home, &name, &docs, &Cache::default()).map_err(|e| format!("{file}: {e}"))?;
             borg_mesh::steer::enforce(&home, &doc, borg::learn::now_ms());
             let me = Identity::load_or_create(&home)?.public();
             println!("joined {name} v{} as {}", doc.version, doc.role_of(&me).unwrap_or("NOT LISTED: ask the admin to invite your `borg mesh id`"));
-            if moved > 0 {
-                println!("{moved} line(s) from revoked members quarantined");
+            if applied.moved > 0 {
+                println!("{} line(s) from revoked members quarantined", applied.moved);
             }
+            left_busy(&applied);
         }
         Some("revoke") => {
             let key = args.get(1).ok_or("revoke <key>")?;
@@ -243,13 +254,14 @@ async fn run(args: &[String]) -> Result<(), String> {
             if Membership::load(&home)?.is_none() {
                 return Err(format!("{name} has no membership"));
             }
-            let (m, moved) = origin::revoke(&home, &Identity::load_or_create(&home)?, key, borg::learn::now_ms(), &Cache::default())?;
+            let (m, applied) = origin::revoke(&home, &Identity::load_or_create(&home)?, key, borg::learn::now_ms(), &Cache::default())?;
             // The revoked signer's pause stops holding here now, not at the next daemon round.
             borg_mesh::steer::enforce(&home, &m, borg::learn::now_ms());
             println!("{key} is revoked from {name} (version {}); every member that syncs learns it", m.version);
-            if moved > 0 {
-                println!("{moved} line(s) it stamped since quarantined here");
+            if applied.moved > 0 {
+                println!("{} line(s) it stamped since quarantined here", applied.moved);
             }
+            left_busy(&applied);
         }
         // `borg handoff off|on` runs this (the borg crate holds no key to sign with): not listed here.
         Some("handoffs") => {

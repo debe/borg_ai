@@ -22,6 +22,7 @@ path = "src/main.rs"
 borg = { package = "borg-ai", path = "../borg", version = "=0.13.0" }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 iroh = { version = "1.3", features = ["platform-verifier"] }
 ed25519-dalek = "3"
 blake3 = "1.8"

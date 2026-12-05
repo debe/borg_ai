@@ -1465,7 +1465,7 @@ fn append_bounded(p: &Path, text: &str, line: &str, now: i64) -> std::io::Result
 fn store(p: &Path, text: &str, line: &str, kept: &[&str], now: i64, talk: bool) -> std::io::Result<()> {
     let before = mark_of(p);
     if kept.len() == text.lines().count() + 1 {
-        crate::learn::append_line(p, line)?;
+        crate::learn::append_line_unfenced(p, line)?;
         wrote(p, before.as_deref(), Change::Appended(line.len() + 1), talk);
         return Ok(());
     }

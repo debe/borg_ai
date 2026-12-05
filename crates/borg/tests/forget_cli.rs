@@ -66,9 +66,15 @@ fn setup(name: &str) -> Root {
 
 /// `borg <args>` run from `cwd`: (stdout, stderr, exit code).
 fn borg(root: &Path, cwd: &Path, args: &[&str]) -> (String, String, i32) {
+    borg_with(root, cwd, args, &[])
+}
+
+/// `borg` with the variables `env` set too.
+fn borg_with(root: &Path, cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> (String, String, i32) {
     let out = Command::new(env!("CARGO_BIN_EXE_borg"))
         .args(args)
         .env_clear()
+        .envs(env.iter().copied())
         .env("BORG_UPDATE_CHECK", "off")
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", root.join("home"))
@@ -118,6 +124,21 @@ fn forget_dry_run_apply_and_run_again() {
     let (out, err, code) = borg(&root.0, &repo, &["memory", "forget", "L1", "--apply"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("nothing left to erase"), "{out}");
+}
+
+/// A `BORG_STATE` naming the store's own `state/` through a link to the store is that directory: the
+/// erase holds the store's fence once and finishes, never "busy" waiting for itself.
+#[test]
+fn forget_with_borg_state_the_stores_state_through_a_link() {
+    let root = setup("state-link");
+    let (repo, store) = (root.0.join("repo"), root.0.join("store/collectives/app"));
+    std::fs::create_dir_all(store.join("state")).unwrap();
+    let alias = root.0.join("alias");
+    std::os::unix::fs::symlink(&store, &alias).unwrap();
+    let (out, err, code) = borg_with(&root.0, &repo, &["memory", "forget", "L1", "--apply"], &[("BORG_STATE", &alias.join("state"))]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("erased: this cannot be undone"), "{out}{err}");
+    assert_eq!(holding(&store, "vault code 7319"), Vec::<PathBuf>::new());
 }
 
 #[test]

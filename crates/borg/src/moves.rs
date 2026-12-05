@@ -136,16 +136,37 @@ fn latest(file: &Path, id: &str) -> Option<Lesson> {
     learn::lessons(file).into_iter().find(|l| l.id == id)
 }
 
-/// Runs `f` holding the locks of `files` (live.rs `hold`), taken in path order so two moves in
-/// opposite directions never wait on each other; each file once.
-fn with_locks<T>(files: &[PathBuf], f: impl FnOnce() -> T) -> T {
-    let mut sorted: Vec<&PathBuf> = files.iter().collect();
-    sorted.sort();
-    sorted.dedup();
-    let held: Vec<_> = sorted.into_iter().map(|p| crate::live::hold(p)).collect();
+/// Runs `f` holding, in `borg learn`'s order (fence.rs "Lock order"), each kind sorted by path and
+/// each lock once, so two moves in opposite directions never wait on each other:
+/// 1. the locks of `serial`, the stores' `lessons.jsonl` (live.rs `hold_serialized`). `borg learn`
+///    holds its store's for its whole run and no hook takes them, so a move waits here for a learn run
+///    while it holds no fence and no lock a hook or an erase waits on;
+/// 2. the write fences of the stores of `serial` and `files` (fence.rs), shared: a move reads and
+///    rewrites logs an erase rewrites, and no erase runs between;
+/// 3. the locks of `files` (live.rs `hold`), the `episodes.jsonl` a hook appends to: taken last, so a
+///    move holds one only for its own work, never while it waits for a learn run or an erase.
+///
+/// # Errors
+/// When a fence is not taken (an erase held it past the wait): `f` does not run.
+fn with_locks<T>(serial: &[PathBuf], files: &[PathBuf], f: impl FnOnce() -> T) -> Result<T, crate::fence::FenceError> {
+    let sorted = |paths: &[PathBuf]| -> Vec<PathBuf> {
+        let mut v = paths.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let (serial, files) = (sorted(serial), sorted(files));
+    let lessons: Vec<_> = serial.iter().map(|p| crate::live::hold_serialized(p)).collect();
+    let mut dirs: Vec<&Path> = serial.iter().chain(&files).map(|p| crate::fence::dir_of(p)).collect();
+    dirs.sort();
+    dirs.dedup();
+    let fences = dirs.into_iter().map(crate::fence::shared).collect::<Result<Vec<_>, _>>()?;
+    let held: Vec<_> = files.iter().map(|p| crate::live::hold(p)).collect();
     let out = f();
     drop(held);
-    out
+    drop(fences);
+    drop(lessons);
+    Ok(out)
 }
 
 /// The ids of the lessons `borg move` placed in the store `home`, with the collective each came from.
@@ -294,7 +315,7 @@ pub fn move_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str,
     for home in [&from.home, &to.home] {
         std::fs::create_dir_all(home).map_err(fail)?;
     }
-    with_locks(&[from.home.join(LESSONS_FILE), to.home.join(LESSONS_FILE)], || {
+    with_locks(&[from.home.join(LESSONS_FILE), to.home.join(LESSONS_FILE)], &[], || {
         let m = plan_lesson(from, to, id, personal, me, aliases)?;
         if !m.already {
             learn::append_jsonl(&to.home.join(m.to_file), &m.copy).map_err(fail)?;
@@ -308,6 +329,7 @@ pub fn move_lesson(from: &Store, to: &Store, id: &str, personal: bool, me: &str,
         }
         Ok(m)
     })
+    .map_err(|e| format!("cannot write: {e}"))?
 }
 
 /// What moving a repo's evidence takes from one store.
@@ -413,7 +435,7 @@ fn apply_repo_from(f: &RepoFrom, to: &Store) -> std::io::Result<PathBuf> {
         }
     }
     for id in f.skipped.iter().filter(|id| !target_skipped.contains(*id)) {
-        learn::append_line(&to.home.join(SKIPPED_FILE), id)?;
+        learn::append_line_unfenced(&to.home.join(SKIPPED_FILE), id)?;
     }
     let gone: HashSet<&str> = f.moved.iter().map(|e| e.id.as_str()).collect();
     let path = f.store.home.join(EPISODES_FILE);
@@ -434,27 +456,29 @@ fn apply_repo_from(f: &RepoFrom, to: &Store) -> std::io::Result<PathBuf> {
 }
 
 /// Moves the waiting episodes of `repo` (a repo name, as episodes carry it) from `sources` to `to`, one
-/// source at a time under both stores' `episodes.jsonl` and `lessons.jsonl` locks (so a running
-/// `borg learn` on either finishes first and never learns an episode as it leaves); the dry run writes
-/// nothing.
+/// source at a time under both stores' `lessons.jsonl` locks (so a running `borg learn` on either
+/// finishes first and never learns an episode as it leaves), then their write fences and `episodes.jsonl`
+/// locks, in `borg learn`'s order (`with_locks`); the dry run writes nothing.
 ///
 /// # Errors
-/// A write that failed.
+/// A write that failed, or a fence an erase held past the wait (nothing moved from that source).
 pub fn move_repo(sources: &[Store], to: &Store, repo: &str, apply: bool) -> Result<RepoMove, String> {
     let mut out = RepoMove { repo: repo.to_string(), to: to.clone(), from: Vec::new() };
     for s in sources.iter().filter(|s| s.home != to.home) {
         let f = match apply {
             false => plan_repo_from(s, to, repo),
             true => {
-                let locks: Vec<PathBuf> = [&s.home, &to.home].iter().flat_map(|h| [h.join(EPISODES_FILE), h.join(LESSONS_FILE)]).collect();
+                let (lessons, episodes) = ([s.home.join(LESSONS_FILE), to.home.join(LESSONS_FILE)], [s.home.join(EPISODES_FILE), to.home.join(EPISODES_FILE)]);
                 std::fs::create_dir_all(&to.home).map_err(|e| format!("{}: {e}", to.name))?;
-                with_locks(&locks, || {
+                with_locks(&lessons, &episodes, || {
                     let mut f = plan_repo_from(s, to, repo);
                     if !f.moved.is_empty() {
                         f.backup = Some(apply_repo_from(&f, to)?);
                     }
                     Ok::<_, std::io::Error>(f)
                 })
+                .map_err(std::io::Error::from)
+                .and_then(|r| r)
                 .map_err(|e| format!("{}: {e}", s.name))?
             }
         };
@@ -885,7 +909,7 @@ pub fn set_aside(here: &Path, session: &str) -> std::io::Result<Option<String>> 
         if learned(here).contains(&id) || skipped_ids(here).contains(&id) {
             return Ok(None);
         }
-        learn::append_line(&here.join(SKIPPED_FILE), &id).map(|()| Some(id.clone()))
+        learn::append_line_unfenced(&here.join(SKIPPED_FILE), &id).map(|()| Some(id.clone()))
     })
 }
 
@@ -1347,6 +1371,51 @@ mod tests {
         learner.join().unwrap();
         assert_eq!(mover.join().unwrap().from[0].moved.len(), 1);
         assert!(lines(&a.home.join(EPISODES_FILE)).is_empty());
+    }
+
+    /// A move that waits for a learn run on its target (`borg learn` holds that store's lessons' lock
+    /// and appends episodes under the fence and the episodes' lock) holds neither meanwhile: an erase
+    /// takes the store's fence, and the run's (or a hook's) fenced append of an episode goes through.
+    #[test]
+    fn a_move_waiting_for_a_learn_run_holds_no_fence_and_no_episodes_lock() {
+        let root = temp("learn-order");
+        let (a, b) = (store(&root, "mine", Share::Local), store(&root, "oss", Share::Team));
+        learn::append_jsonl(&a.home.join(EPISODES_FILE), &episode("w1", "lib")).unwrap();
+        std::fs::create_dir_all(&b.home).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let learner = {
+            let lessons = b.home.join(LESSONS_FILE);
+            std::thread::spawn(move || {
+                crate::live::serialized(&lessons, || {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                })
+            })
+        };
+        held_rx.recv().unwrap();
+        let mover = {
+            let (a, b) = (a.clone(), b.clone());
+            std::thread::spawn(move || move_repo(&[a], &b, "lib", true).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!mover.is_finished(), "the move waits for the learn run");
+        let erase = crate::fence::exclusive_within(&b.home, std::time::Duration::from_millis(200));
+        assert!(erase.is_ok(), "the waiting move holds no fence of the target: {erase:?}");
+        drop(erase);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let episodes = b.home.join(EPISODES_FILE);
+        let appender = std::thread::spawn(move || {
+            let r = crate::live::fenced(&episodes, || learn::append_jsonl(&episodes, &episode("h1", "other")));
+            done_tx.send(r.is_ok()).unwrap();
+        });
+        let appended = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(appended, Ok(true), "the waiting move holds no episodes' lock");
+        go_tx.send(()).unwrap();
+        learner.join().unwrap();
+        appender.join().unwrap();
+        assert_eq!(mover.join().unwrap().from[0].moved.len(), 1);
+        assert_eq!(lines(&b.home.join(EPISODES_FILE)).len(), 2, "the learn run's episode and the moved one");
     }
 
     #[test]

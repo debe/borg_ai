@@ -602,20 +602,22 @@ fn absorb_cmd(sub: &str, home: &Path, cwd: &str, a: &Args) -> i32 {
     let kind = if sub == "absorb" { absorb::ABSORB } else { absorb::RELEASE };
     let by = learn::engineer(cwd);
     // Under learn's lock on the lessons: no merge lands between reading a lesson's version and the
-    // absorb that names it, and two commands here stamp in the order they write.
-    let (known, before, written) = crate::live::locked(&home.join("lessons.jsonl"), || {
+    // absorb that names it, and two commands here stamp in the order they write. No hook takes that lock
+    // (live.rs `serialized`), so the fenced appends under it wait for an erase or the mesh's quarantine
+    // as any command's do, the order `borg learn` takes them in.
+    let held = crate::live::serialized(&home.join("lessons.jsonl"), || -> std::io::Result<_> {
         let text = std::fs::read_to_string(home.join("lessons.jsonl")).unwrap_or_default();
         let lines = lines_by_id(&text);
         let seen = absorb::latest(&absorb::path(home), None);
         let before: HashSet<String> = seen.values().filter(|r| r.absorbed()).map(|r| r.id.clone()).collect();
         // Stamped after what it sees: a peer's clock a little ahead never makes this command lose to it.
         let now = absorb::stamp(&seen, &a.ids, learn::now_ms());
-        let written = absorb::write(home, &a.ids, kind, note.as_deref(), &by, now, &|id| current_version(&lines, id));
+        let written = absorb::write(home, &a.ids, kind, note.as_deref(), &by, now, &|id| current_version(&lines, id))?;
         // Past the lock, the lines tell only which written ids the store holds a lesson of.
-        let known: HashSet<String> = written.iter().flatten().filter(|r| lines.contains_key(r.id.as_str())).map(|r| r.id.clone()).collect();
-        (known, before, written)
+        let known: HashSet<String> = written.iter().filter(|r| lines.contains_key(r.id.as_str())).map(|r| r.id.clone()).collect();
+        Ok((known, before, written))
     });
-    let written = match written {
+    let (known, before, written) = match held {
         Ok(w) => w,
         Err(e) => {
             eprintln!("borg memory {sub}: cannot write {}: {e}", absorb::path(home).display());

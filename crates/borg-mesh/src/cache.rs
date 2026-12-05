@@ -265,6 +265,9 @@ impl Cache {
         if incoming.is_empty() {
             return Ok(0);
         }
+        // The snapshot read, the append and the settle under the store's write fence (borg fence.rs):
+        // no erase runs between what the snapshot says the log holds and the lines written from it.
+        let _fence = borg::fence::around(path).map_err(|e| e.to_string())?;
         let new: Vec<&String> = {
             let log = self.log(path);
             let mut seen = HashSet::new();
@@ -293,6 +296,9 @@ impl Cache {
         if lines::log_name(path) == lines::ABSORBED {
             return Ok(());
         }
+        // Under the store's write fence (borg fence.rs): the winners re-appended come from a snapshot
+        // of the log as it is, never from one an erase rewrote meanwhile.
+        let _fence = borg::fence::around(path).map_err(|e| e.to_string())?;
         let mut logs = lock(&self.logs);
         let mut s = self.fresh(logs.remove(path), path);
         self.decided_settled.add(s.settles_on());
@@ -312,6 +318,9 @@ impl Cache {
     /// the records written per log in hash order, each line once (origin.rs `stamp`). A log is looked at
     /// only past where it was last stamped, while neither it nor the index was read whole since.
     pub fn stamp<'l>(&self, home: &Path, me: &Identity, logs: &'l [PathBuf], now: i64) -> Result<Stamped<'l>, String> {
+        // The store's write fence (borg fence.rs) from the logs' read to the records' append: no record
+        // is written for a line an erase removed meanwhile.
+        let _fence = borg::fence::shared(home).map_err(|e| e.to_string())?;
         let index = self.origins(home);
         let (mut new, mut grown, mut fresh, mut done) = (Vec::new(), Vec::new(), BTreeSet::new(), Vec::new());
         for log in logs {

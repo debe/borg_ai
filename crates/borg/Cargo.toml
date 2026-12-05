@@ -32,6 +32,7 @@ serde.workspace = true
 # raw_value: an outcome line `borg memory forget` clears text in keeps its other fields byte for byte (forget.rs)
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip", "raw_value"] }
 regex.workspace = true
+thiserror.workspace = true
 # the expert drone: its own process group, killed with borg (expert_route.rs)
 libc = "0.2"
 # hashed session and repo ids in the outcomes the team sees (outcome.rs `tag`); the mesh uses it already

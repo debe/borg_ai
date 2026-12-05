@@ -155,19 +155,50 @@ pub fn acquire(ctx: &Path, now: i64) -> Option<Guard> {
 /// Runs `f` while holding an exclusive lock on `<file>.lock` (kept, never removed), so appends to `file`
 /// and taking it whole (a rename) never interleave: an append never lands in a file already taken.
 /// When the lock cannot be taken `f` runs unlocked: for a plain append no worse than without it.
+/// It does not hold the store's write fence (fence.rs): for a file an erase rewrites, [`fenced`]. A fence
+/// first taken inside `f` tries once ([`FileLock`]).
 pub fn locked<T>(file: &Path, f: impl FnOnce() -> T) -> T {
-    let held = lock_of(file).ok();
+    let held = lock_of(file, true).ok();
     let out = f();
-    if let Some(l) = held {
-        let _ = l.unlock();
-    }
+    drop(held);
     out
 }
 
-/// The lock of `file` (`<file>.lock`), held until the returned file is dropped; None when it cannot be
+/// [`locked`] for a lock no hook takes (the lessons' lock, which `borg learn` holds for its whole run):
+/// a fence taken inside `f` waits as it would outside it. Its holder may wait for an erase while it
+/// holds the lock, which only other commands take.
+pub fn serialized<T>(file: &Path, f: impl FnOnce() -> T) -> T {
+    let held = lock_of(file, false).ok();
+    let out = f();
+    drop(held);
+    out
+}
+
+/// [`locked`] for a read-modify-write cycle of a file `borg memory forget` rewrites: the store's write
+/// fence held shared (fence.rs `around`), then, inside it, the file's lock, so an erase never runs
+/// between the cycle's read and its write. The fence comes first: a writer that waits for an erase holds
+/// no file lock meanwhile, so another process that takes this file's lock (a hook) never waits for that
+/// erase through it. Appends inside `f` through fenced helpers join the fence for free.
+///
+/// # Errors
+/// When the fence is not taken (an erase held it past this process's wait): `f` does not run.
+pub fn fenced<T, E: From<crate::fence::FenceError>>(file: &Path, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let _fence = crate::fence::around(file)?;
+    locked(file, f)
+}
+
+/// The lock of `file` (`<file>.lock`), held until the returned guard is dropped; None when it cannot be
 /// taken (`locked` runs unlocked then too). For holding several at once (moves.rs `with_locks`).
-pub fn hold(file: &Path) -> Option<std::fs::File> {
-    lock_of(file).ok()
+#[must_use]
+pub fn hold(file: &Path) -> Option<FileLock> {
+    lock_of(file, true).ok()
+}
+
+/// [`hold`] for a lock no hook takes, as [`serialized`] takes it: not counted, so a fence its holder
+/// takes after it waits as it would outside it (moves.rs `with_locks`, the lessons' locks).
+#[must_use]
+pub fn hold_serialized(file: &Path) -> Option<FileLock> {
+    lock_of(file, false).ok()
 }
 
 /// The lock file of `file` that `locked` and `hold` take: `<file>.lock`.
@@ -176,11 +207,47 @@ pub fn lock_path(file: &Path) -> PathBuf {
     file.with_extension(format!("{}.lock", file.extension().and_then(|e| e.to_str()).unwrap_or_default()))
 }
 
-/// `<file>.lock`, opened and locked exclusively.
-fn lock_of(file: &Path) -> std::io::Result<std::fs::File> {
+thread_local! {
+    /// How many file locks ([`FileLock`]) this thread holds.
+    static FILE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds a file lock ([`FileLock`]): a store write fence it then takes tries once,
+/// never waits for an erase (fence.rs "Lock order").
+#[must_use]
+pub fn holds_file_lock() -> bool {
+    FILE_LOCKS.get() > 0
+}
+
+/// A file's lock (`<file>.lock`) this thread holds ([`locked`], [`hold`]), let go when dropped. While
+/// any is held, a fence the thread takes anew tries once instead of waiting for an erase (fence.rs "Lock
+/// order"): a process waiting for an erase never holds a lock another process (a hook) blocks on. On
+/// the thread that took it (not `Send`): the count is the thread's.
+/// One taken by [`serialized`] is not counted.
+#[derive(Debug)]
+pub struct FileLock {
+    file: std::fs::File,
+    counted: bool,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        if self.counted {
+            FILE_LOCKS.set(FILE_LOCKS.get().saturating_sub(1));
+        }
+    }
+}
+
+/// `<file>.lock`, opened and locked exclusively; `counted` among this thread's file locks.
+fn lock_of(file: &Path, counted: bool) -> std::io::Result<FileLock> {
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(file))?;
     lock.lock()?;
-    Ok(lock)
+    if counted {
+        FILE_LOCKS.set(FILE_LOCKS.get().saturating_add(1));
+    }
+    Ok(FileLock { file: lock, counted, _thread: std::marker::PhantomData })
 }
 
 /// Method: how often a holder waiting for the lock (hook.rs `judge_session`) looks at it.
@@ -295,6 +362,45 @@ mod tests {
         std::fs::create_dir_all(d.join("tasks.jsonl.lock")).unwrap();
         assert!(locked(&file, || true));
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A fenced writer that waits for an erase holds no file lock meanwhile: another writer of the file
+    /// (a hook) takes its lock at once. A fence first taken under a file lock tries once: it never waits
+    /// for an erase while it holds a lock others block on.
+    #[test]
+    fn a_writer_waiting_for_an_erase_holds_no_file_lock() {
+        let store = tmp("fence-first").parent().unwrap().to_path_buf();
+        let (episodes, other) = (store.join("episodes.jsonl"), store.join("candidates.jsonl"));
+        let erase = crate::fence::exclusive(&store).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let episodes = episodes.clone();
+            std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                fenced(&episodes, || -> std::io::Result<()> { crate::learn::append_line(&episodes, "w") })
+            })
+        };
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        let under_lock = std::thread::scope(|s| {
+            s.spawn(|| {
+                locked(&episodes, || {
+                    assert!(holds_file_lock());
+                    crate::fence::around(&other).map(drop)
+                })
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(started.elapsed() < Duration::from_secs(1), "the lock was free and the fence tried once");
+        assert!(matches!(under_lock, Err(crate::fence::FenceError::Erasing { .. })), "{under_lock:?}");
+        assert!(!writer.is_finished(), "the fenced writer still waits for the erase");
+        drop(erase);
+        writer.join().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&episodes).unwrap(), "w\n");
+        assert!(!holds_file_lock());
+        let _ = std::fs::remove_dir_all(store);
     }
 
     #[test]

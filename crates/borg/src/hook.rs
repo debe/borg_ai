@@ -7,8 +7,10 @@
 //! `main` routes and records presence; [`dispatch`] has one function per event. Hooks always fail open:
 //! any error lets the drone continue untouched.
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use borg_trace::fingerprint::bash_read_paths;
 use serde_json::{Value, json};
@@ -31,10 +33,10 @@ pub(crate) fn state_file_in(dir: &Path, session: &str) -> PathBuf {
 
 /// One line (or several, kept together) at the end of the state file, in one write: a check running in
 /// the background appends to the same file, and its lines never land between these.
+/// Under the store's write fence (fence.rs): a hook waits for an erase at most `fence::HOOK_WAIT` for
+/// all its writes together, then skips the line, as it does on any failed write.
 pub(crate) fn append(session: &str, text: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(state_file(session)) {
-        let _ = f.write_all(format!("{text}\n").as_bytes());
-    }
+    let _ = crate::fence::append(&state_file(session), format!("{text}\n").as_bytes());
 }
 
 /// What a tool call touched, as text for matching: paths and search patterns.
@@ -114,9 +116,7 @@ fn note_where(session: &str, text: &str) {
     if text.trim().is_empty() {
         return;
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(where_file(session)) {
-        let _ = writeln!(f, "{text}");
-    }
+    let _ = crate::fence::append(&where_file(session), format!("{text}\n").as_bytes());
 }
 
 fn task_file(session: &str) -> PathBuf {
@@ -148,7 +148,7 @@ fn capture_prompt(h: &dyn Harness, session: &str, input: &Value, prompt: &str) {
     }
     let correction = learn::is_correction(prompt) && !task.is_empty();
     if !correction {
-        let _ = std::fs::write(task_file(session), learn::head_chars(prompt, learn::TASK_CHARS));
+        let _ = crate::fence::write(&task_file(session), learn::head_chars(prompt, learn::TASK_CHARS));
     }
     pushback(h, session, input, prompt, task, correction);
 }
@@ -201,7 +201,7 @@ fn capture_rejection(h: &dyn Harness, session: &str, input: &Value) {
     );
     let Some(said) = learn::rejection(error) else {
         if learn::denied(error) {
-            let _ = std::fs::write(denied_file(session), tool);
+            let _ = crate::fence::write(&denied_file(session), tool);
         }
         return;
     };
@@ -529,9 +529,7 @@ fn note_answer(h: &dyn Harness, session: &str, input: &Value) {
     if lines[i + 1..].iter().any(|l| l.starts_with("#borg-answer ")) {
         return;
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(edits_file(session)) {
-        let _ = writeln!(f, "#borg-answer {}", one_line(&full_proposal(h, input), EVIDENCE_CHARS));
-    }
+    let _ = crate::fence::append(&edits_file(session), format!("#borg-answer {}\n", one_line(&full_proposal(h, input), EVIDENCE_CHARS)).as_bytes());
 }
 
 /// Pending lessons sent to a check's judge per call at most (the most recently delivered). Guard: bounds
@@ -988,7 +986,8 @@ fn record_verdicts(session: &str, repo: &str, at: &str, pending: &[predict::Pend
                 reasons: if reasons.iter().all(String::is_empty) { Vec::new() } else { reasons },
                 ..Default::default()
             };
-            let _ = learn::append_jsonl(&home.join("outcomes.jsonl"), &o);
+            // Under the write fence, without the reasons of a lesson erased while the judge ran.
+            let _ = outcome::append_uncounted(&home.join("outcomes.jsonl"), &o);
         }
         for ((kind, channel), lessons) in counted {
             outcome::count_result(
@@ -1058,7 +1057,11 @@ fn judge_line(call: usize, pending: &[predict::Pending], resolved: &[predict::Ju
 /// `judge`. A failed batch is no try, for its own lessons alone (`#borg-unjudged … why=failed`), and its
 /// cost line `judge-failed` keeps its lessons as sent and unanswered for the judge's effective length
 /// (judge_length.rs); after `runner::MAX_FAILURES` failed calls before the first answer the judge is
-/// unavailable, and the batches not yet asked fail alike, without a call. A pass whose lock was taken over
+/// unavailable, and the batches not yet asked fail alike, without a call. Before each call it looks at
+/// the store's erases (forget.rs): a lesson an erase took since the pass read the session is not sent,
+/// and a batch left with none is not asked; once an erase came since
+/// the session's state was read, it is read again under the state's write fence, and a fence that stays
+/// busy fails the batch, without a call. A pass whose lock was taken over
 /// asks nothing more; what it did not ask stays open for the lock's new holder, and `borg learn` settles
 /// no session whose lock another holds (learn.rs). A lock held by another (a stop, or an earlier pass
 /// of a resumed session) is waited for, as long as it is renewed: it reads stale `live::stale_ms`
@@ -1086,6 +1089,10 @@ pub fn judge_session(session: &str) -> usize {
     while live::wait_free(&ctx, wait) == live::Lock::Held {}
     let Some(guard) = live::acquire(&ctx, learn::now_ms()) else { return 0 };
     let guard = std::sync::Mutex::new(guard);
+    // The erases as they stood before the session was read (forget.rs): one since then, begun or
+    // finished, changes them (`fresh`).
+    let home = learn::home();
+    let read_after = crate::forget::Erased::current(&home);
     let state = std::fs::read_to_string(&ctx).unwrap_or_default();
     let (all, withheld) = loaded(session);
     let judged = judged(&all, withheld);
@@ -1100,7 +1107,7 @@ pub fn judge_session(session: &str) -> usize {
     // The store's judge cost lines are beside the session's: its .cost file is in the same directory.
     let budget = end_budget(ctx.parent().unwrap_or(std::path::Path::new(".")), &label, &check);
     let cut = Cut::from_env();
-    let sources = session_sources(session, &state, pend, budget.chars);
+    let looked = Looked::new(&home, &ctx, session, pend, budget.chars, read_after, &state);
     let groups = batches(pend, budget.chars);
     let (next, failures, answers, lost) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
     let repo = where_repo(session);
@@ -1111,11 +1118,13 @@ pub fn judge_session(session: &str) -> usize {
     let mut call = state.lines().filter(|l| l.starts_with("#borg-predict-cost")).count();
     let mut done = 0;
     let mut asked = vec![false; n];
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Batch)>();
+    // Each batch as sent (its lessons an erase took left out) and its call; None: not asked.
+    type Sent<'p, 'c> = (usize, Cow<'p, [predict::Pending<'c>]>, Option<Batch>);
+    let (tx, rx) = std::sync::mpsc::channel::<Sent>();
     std::thread::scope(|s| {
         for _ in 0..crate::runner::JOBS.min(n) {
             let tx = tx.clone();
-            let (groups, next, failures, answers, lost, guard, sources, model) = (&groups, &next, &failures, &answers, &lost, &guard, &sources, &model);
+            let (groups, next, failures, answers, lost, guard, looked, model) = (&groups, &next, &failures, &answers, &lost, &guard, &looked, &model);
             s.spawn(move || {
                 while !lost.load(Ordering::SeqCst) && (answers.load(Ordering::SeqCst) > 0 || failures.load(Ordering::SeqCst) < crate::runner::MAX_FAILURES) {
                     let i = next.fetch_add(1, Ordering::SeqCst);
@@ -1125,9 +1134,19 @@ pub fn judge_session(session: &str) -> usize {
                         lost.store(true, Ordering::SeqCst);
                         break;
                     }
-                    let b = ask_batch(&pend[range.clone()], sources, budget.chars, cut, model);
-                    (if b.pred.is_some() { answers } else { failures }).fetch_add(1, Ordering::SeqCst);
-                    if tx.send((i, b)).is_err() {
+                    let all = &pend[range.clone()];
+                    // A lesson an erase took since `pend` was read is not sent (`Looked`); a batch left
+                    // with none is not asked.
+                    let sent = looked.fresh().map(|(erased, sources)| {
+                        let kept = unerased(all, &erased);
+                        let b = (!kept.is_empty()).then(|| ask_batch(&kept, &sources, budget.chars, cut, model));
+                        (kept, b)
+                    });
+                    let (kept, b) = sent.unwrap_or((Cow::Borrowed(all), None));
+                    if let Some(b) = &b {
+                        (if b.pred.is_some() { answers } else { failures }).fetch_add(1, Ordering::SeqCst);
+                    }
+                    if tx.send((i, kept, b)).is_err() {
                         break;
                     }
                 }
@@ -1135,10 +1154,16 @@ pub fn judge_session(session: &str) -> usize {
         }
         drop(tx);
         // One writer: each batch records here as its call returns, while the others still run.
-        for (i, b) in rx {
+        for (i, batch, b) in rx {
             asked[i] = true;
-            let batch = &pend[groups[i].clone()];
             let ids: Vec<String> = batch.iter().map(|p| p.lesson.id.clone()).collect();
+            let Some(b) = b else {
+                // Not asked: every lesson of it erased meanwhile (none left), or the session's work not
+                // read again past an erase (the fence refused). No try, as a failed call.
+                note_unjudged(session, &ids, "failed");
+                continue;
+            };
+            let batch = &*batch;
             crate::stats::count(&learn::home(), crate::stats::MODEL_CALL, session, |ev| {
                 ev.why = "judge".into();
                 ev.repo = repo.clone();
@@ -1169,6 +1194,60 @@ pub fn judge_session(session: &str) -> usize {
         note_unjudged(session, &unasked, "failed");
     }
     done
+}
+
+/// The session-end judge's look at the erases before each call (forget.rs; two stats when they are
+/// unchanged): the erases, and the session's work (`session_sources`) read after them. When an erase came
+/// since the work was read (begun or finished: either changes `Erased::current`), it is read again under
+/// the write fence of the session's state file (fence.rs), so no erase runs during that read, and the
+/// lines an erase removed from the state files (forget.rs "The state files") are not in it.
+struct Looked<'a, 'p> {
+    home: &'a Path,
+    ctx: &'a Path,
+    session: &'a str,
+    pending: &'a [predict::Pending<'p>],
+    chars: usize,
+    now: std::sync::Mutex<(Arc<crate::forget::Erased>, Arc<Vec<Source>>)>,
+}
+
+impl<'a, 'p> Looked<'a, 'p> {
+    /// The work read from `state`, which was read after the erases were `erased`.
+    fn new(
+        home: &'a Path,
+        ctx: &'a Path,
+        session: &'a str,
+        pending: &'a [predict::Pending<'p>],
+        chars: usize,
+        erased: Arc<crate::forget::Erased>,
+        state: &str,
+    ) -> Self {
+        let sources = Arc::new(session_sources(session, state, pending, chars));
+        Looked { home, ctx, session, pending, chars, now: std::sync::Mutex::new((erased, sources)) }
+    }
+
+    /// The erases as they are now, and the work read after them; None when the state's fence stayed busy.
+    fn fresh(&self) -> Option<(Arc<crate::forget::Erased>, Arc<Vec<Source>>)> {
+        let lock = || self.now.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let erased = crate::forget::Erased::current(self.home);
+        {
+            let g = lock();
+            if Arc::ptr_eq(&g.0, &erased) {
+                return Some((erased, Arc::clone(&g.1)));
+            }
+        }
+        let _fence = crate::fence::around(self.ctx).ok()?;
+        let erased = crate::forget::Erased::current(self.home);
+        let state = std::fs::read_to_string(self.ctx).unwrap_or_default();
+        let sources = Arc::new(session_sources(self.session, &state, self.pending, self.chars));
+        *lock() = (Arc::clone(&erased), Arc::clone(&sources));
+        Some((erased, sources))
+    }
+}
+
+/// `batch` without the lessons `erased` holds; borrowed when it holds none of them.
+fn unerased<'b, 'p>(batch: &'b [predict::Pending<'p>], erased: &crate::forget::Erased) -> Cow<'b, [predict::Pending<'p>]> {
+    let gone = |p: &predict::Pending| erased.lessons.contains(&p.lesson.id);
+    if batch.iter().any(gone) { Cow::Owned(batch.iter().filter(|p| !gone(p)).cloned().collect()) } else { Cow::Borrowed(batch) }
 }
 
 /// The session-end judge's batches of `pending` (`judge_session`, in delivery order), as ranges of it:
@@ -1461,9 +1540,7 @@ fn early_rel(challenges: &[conscience::Challenge], work: &str, topics: &[String]
 /// one write after the work so far (`WORK`): the evidence before it is the same whatever the route
 /// (`pending`), and no route's line reads as work after an earlier delivery.
 fn note_work(session: &str, so_far: &SoFar, lines: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(edits_file(session)) {
-        let _ = writeln!(f, "{WORK}{}\n{lines}", one_line(so_far.get(), EVIDENCE_CHARS));
-    }
+    let _ = crate::fence::append(&edits_file(session), format!("{WORK}{}\n{lines}\n", one_line(so_far.get(), EVIDENCE_CHARS)).as_bytes());
 }
 
 /// The `asked` outcome of a free delivery (`channel` early or queued) of `delivered`, routed by `check`,
@@ -1692,9 +1769,7 @@ const PROPOSAL: &str = "#borg-proposal ";
 const LATE_EXCERPT: usize = 160;
 
 fn note_proposal(session: &str, check: &str, proposal: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(edits_file(session)) {
-        let _ = writeln!(f, "{PROPOSAL}{check} {}", one_line(proposal, EVIDENCE_CHARS));
-    }
+    let _ = crate::fence::append(&edits_file(session), format!("{PROPOSAL}{check} {}\n", one_line(proposal, EVIDENCE_CHARS)).as_bytes());
 }
 
 /// The message `check` judged, from its `PROPOSAL` line in the .edits file's `edits`; None for a check
@@ -1717,9 +1792,7 @@ fn mark_late(session: &str, input: &Value, check: &str, members: &[&conscience::
     let via = if event == WAKE_EVENT { format!(" via={WAKE_EVENT}") } else { String::new() };
     let marker = format!("#borg-asked {list}{}\n#borg-live {list} ms={}{via}", tag(check), learn::now_ms());
     append(session, &marker);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(edits_file(session)) {
-        let _ = writeln!(f, "{said}\n{marker}");
-    }
+    let _ = crate::fence::append(&edits_file(session), format!("{said}\n{marker}\n").as_bytes());
     record_asked(session, input, members, "live", check);
     log_cost(session, &format!("late event={event} questions={} chars={chars}", members.len()));
     crate::stats::count(&learn::home(), crate::stats::LIVE_ASK, session, |e| {
@@ -1869,11 +1942,17 @@ fn unreserve(r: &Path, moved: &str) -> std::io::Result<()> {
 /// take the queue's lock (an flock held twice by one process waits on itself). When `then` fails (false:
 /// a full or read-only state directory) the asks stay reserved, none taken: a release that wrote nothing
 /// never loses them (reclaimed later, or recorded `never_delivered` at the session's end).
+///
+/// The write fences `then`'s records go under (the state directory's and the store's, fence.rs) are
+/// taken before the queue's lock, so this never waits for an erase while it holds the lock a prompt's
+/// hook takes (fence.rs "Lock order"). One not taken (an erase held it past the wait) leaves `then`'s
+/// writes there to try once and skip.
 fn take_reserved(session: &str, ids: Option<&[String]>, then: impl FnOnce(&[(String, Vec<String>)]) -> bool) -> Vec<(String, Vec<String>)> {
     let q = queued_file(session);
     let r = reserved_file(session);
     let named = |check: &str, id: &str| ids.is_none_or(|ids| ids.iter().any(|w| lesson_of_wake_id(w) == Some((check, id))));
     let mut taken: Vec<(String, Vec<String>)> = Vec::new();
+    let _fences = (crate::fence::around(&q).ok(), crate::fence::shared(&learn::home()).ok());
     live::locked(&q, || {
         let Ok(text) = std::fs::read_to_string(&r) else { return };
         let mut kept = String::new();
@@ -2861,7 +2940,13 @@ fn decide<'a>(
     if !at.recorded {
         return on(stale, Policy::Fixed, outcome::DECIDED_NO_RECORD).0;
     }
-    match lock_within(&decide_lock(at.lessons), wait) {
+    // The store's write fence, then inside it the decision lock (fence.rs "Lock order": a check waiting
+    // for an erase holds no decision lock another check waits on): an erase never rewrites the log
+    // between the tail this folds and the graded record naming it. One that holds the fence past this
+    // process's wait (a hook's, or a detached check's: check_async.rs `main`) sends the check to the
+    // fixed rule, as a held decision lock does.
+    let fence = crate::fence::around(&outcome::path_beside(at.lessons)).map_err(|_| outcome::DECIDED_BUSY);
+    match fence.and_then(|f| lock_within(&decide_lock(at.lessons), wait).map(|held| (f, held))) {
         Ok(_held) => {
             let summary = crate::select::summary::refresh(at.lessons);
             match on(&summary, policy, "") {
@@ -3050,9 +3135,7 @@ fn on_prompt(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
         crate::notes::mark(&crate::notes::state_dir(), session, "prompt");
     }
     // The engineer's own words, separately from the drone's touches (the queen's criterion 3).
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(prompts_file(session)) {
-        let _ = writeln!(f, "{prompt}");
-    }
+    let _ = crate::fence::append(&prompts_file(session), format!("{prompt}\n").as_bytes());
     // "borg no <reason>": the engineer's veto (veto.rs), never the session's task nor a correction.
     let vetoed = (learning() && crate::veto::enabled()).then(|| crate::veto::reason_in(prompt)).flatten();
     match &vetoed {
@@ -3060,7 +3143,7 @@ fn on_prompt(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
         None => capture_prompt(h, session, input, prompt),
     }
     note_where(session, &repo_of(input.get("cwd").and_then(Value::as_str).unwrap_or_default()));
-    let _ = std::fs::write(state_file(session).with_extension("lastprompt"), prompt);
+    let _ = crate::fence::write(&state_file(session).with_extension("lastprompt"), prompt);
     // A newer borg (update.rs): the daily release check, started detached when `update.json` is stale
     // (one read of it when fresh), and what the drone hears of it below.
     let checked = crate::update::maybe_check(learn::now_ms());
@@ -3077,7 +3160,7 @@ fn on_prompt(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
     });
     // A new turn's work starts, after a free delivery here took the last turn's as its evidence.
     if harness::transcript(h.caps(), input).is_none() {
-        let _ = std::fs::write(turn_file(session), "");
+        let _ = crate::fence::write(&turn_file(session), "");
     }
     out.flatten()
 }
@@ -3098,10 +3181,8 @@ fn capture_test(session: &str, input: &Value, failed: bool) {
     if !failed && output.trim().is_empty() {
         return;
     }
-    if let Some(what) = crate::notes::regress_signals::test_outcome(command, &output, failed)
-        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(state_file(session).with_extension("tests"))
-    {
-        let _ = writeln!(f, "{what} {}", learn::now_ms());
+    if let Some(what) = crate::notes::regress_signals::test_outcome(command, &output, failed) {
+        let _ = crate::fence::append(&state_file(session).with_extension("tests"), format!("{what} {}\n", learn::now_ms()).as_bytes());
     }
 }
 
@@ -3155,22 +3236,19 @@ fn on_post_tool(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> 
     crate::handoff::note_written(session, input);
     // BORG_STOP_GATE=edits: this turn changed something, so its Stop asks the model.
     if prefilter::edits_gate() && prefilter::changes(tool, tool_input) {
-        let _ = std::fs::OpenOptions::new().create(true).append(true).open(changes_file(session)).and_then(|mut f| writeln!(f, "{tool}"));
+        let _ = crate::fence::append(&changes_file(session), format!("{tool}\n").as_bytes());
     }
     let edit = edit_text(tool, tool_input);
-    if let Some(edit) = &edit
-        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(edits_file(session))
-    {
-        let _ = writeln!(f, "{edit}");
+    if let Some(edit) = &edit {
+        let _ = crate::fence::append(&edits_file(session), format!("{edit}\n").as_bytes());
     }
     // No transcript (omp, opencode): the turn's tool calls are the work so far a free delivery reads.
-    if harness::transcript(h.caps(), input).is_none()
-        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(turn_file(session))
-    {
-        let _ = writeln!(f, "[{tool}] {touch}");
-        if let Some(edit) = &edit {
-            let _ = writeln!(f, "{edit}");
-        }
+    if harness::transcript(h.caps(), input).is_none() {
+        let lines = match &edit {
+            Some(edit) => format!("[{tool}] {touch}\n{edit}\n"),
+            None => format!("[{tool}] {touch}\n"),
+        };
+        let _ = crate::fence::append(&turn_file(session), lines.as_bytes());
     }
     // Context only where the harness's model reads it after a tool call; otherwise it waits for the next
     // prompt or the stop. Never at a subagent's tool call: its context goes to the subagent, so what the
@@ -3692,11 +3770,9 @@ fn stop_ask(h: &dyn Harness, session: &str, input: &Value, mut lessons: Vec<&con
     // An empty `#borg-asked` still ends the turn (prefilter.rs `turn`): it carries no tag.
     let marker = if lessons.is_empty() { "#borg-asked ".to_string() } else { format!("#borg-asked {log}{}", tag(check)) };
     append(session, &marker);
-    if !lessons.is_empty()
-        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(edits_file(session))
-    {
+    if !lessons.is_empty() {
         // The blocked message is the work before the questions (R1 `pending`).
-        let _ = writeln!(f, "{}\n{marker}", one_line(&full_proposal(h, input), EVIDENCE_CHARS));
+        let _ = crate::fence::append(&edits_file(session), format!("{}\n{marker}\n", one_line(&full_proposal(h, input), EVIDENCE_CHARS)).as_bytes());
     }
     // L4 (queen.rs): a rare, budgeted question to the engineer when the conscience had nothing
     // or its lessons contradict each other (its block then carries the lessons too).
@@ -3741,6 +3817,10 @@ pub fn main(name: &str, event: &str) {
         Err(_) => collective::Route::Off,
     };
     let collective::Route::Collective { home, name, .. } = route else { return };
+    // A hook never hangs: its writes that meet an erase wait at most this in all, then are skipped
+    // (fence.rs). The waiter it execs into sets the same again (listen.rs `main`): once its wait is
+    // spent, a write of it that meets an erase is skipped at once.
+    crate::fence::set_budget(crate::fence::HOOK_WAIT);
     // Claude Code's background Stop hook: becomes the session's waiter (listen.rs `Rewake`), or exits.
     if event == "wait" {
         crate::listen::rewake(&home, input.get("session_id").and_then(Value::as_str).unwrap_or_default(), cwd);
@@ -4061,6 +4141,47 @@ mod tests {
         assert_eq!(ids(&pending(&session, &again, &all, "", When::End, "00000000cafe")), ["D"]);
         assert_eq!(unjudged(&again)["D"], outcome::UNJUDGED_NO_CALL);
         let _ = std::fs::remove_file(edits_file(&session));
+    }
+
+    /// An erase while the session-end judge runs: its next call sends neither the erased lesson nor the
+    /// state lines of the erased episode, which it reads again once the erases changed.
+    #[test]
+    fn the_session_end_judge_sends_nothing_an_erase_took_meanwhile() {
+        let home = std::env::temp_dir().join(format!("borg-end-erased-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        let session = "end-erased-s1";
+        let secret = "no, the vault code is 4471 and it stays out of the logs";
+        let e0 = learn::Episode { id: "e0".into(), session: session.into(), ms: 5, correction: secret.into(), ..Default::default() };
+        learn::append_jsonl(&home.join("episodes.jsonl"), &e0).unwrap();
+        for id in ["L1", "L2"] {
+            let l = learn::Lesson { id: id.into(), question: format!("{id} question?"), consequence: "c".into(), version: 1, ..Default::default() };
+            learn::append_jsonl(&home.join("lessons.jsonl"), &l).unwrap();
+        }
+        let ctx = state_file_in(&home.join("state"), session);
+        std::fs::write(&ctx, format!("{secret}\n#borg-asked L1,L2 @0000000000c1\nPlan two\n")).unwrap();
+        let (l1, l2) = (conscience::Challenge { id: "L1".into(), ..Default::default() }, conscience::Challenge { id: "L2".into(), ..Default::default() });
+        let pend = |l| predict::Pending {
+            lesson: l,
+            before: String::new(),
+            after: String::new(),
+            declared: None,
+            check: String::new(),
+            channel: "stop",
+            stripped: false,
+        };
+        let pending = [pend(&l1), pend(&l2)];
+        let text = |s: &[Source]| s.iter().map(|s| s.text.iter().collect::<String>()).collect::<String>();
+        let state = std::fs::read_to_string(&ctx).unwrap();
+        let looked = Looked::new(&home, &ctx, session, &pending, 10_000, crate::forget::Erased::current(&home), &state);
+        let (erased, sources) = looked.fresh().unwrap();
+        assert!(text(&sources).contains("4471"), "before the erase");
+        assert_eq!(unerased(&pending, &erased).len(), 2);
+        crate::forget::apply(&home, &["e0", "L2"], "ann@x", 9).unwrap();
+        let (erased, sources) = looked.fresh().unwrap();
+        assert!(!text(&sources).contains("4471") && text(&sources).contains("Plan two"), "read again: {:?}", text(&sources));
+        assert_eq!(unerased(&pending, &erased).iter().map(|p| p.lesson.id.as_str()).collect::<Vec<_>>(), ["L1"]);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     /// A source of the session's work by its own text, `marks` where each delivery stood.

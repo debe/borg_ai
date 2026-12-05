@@ -171,9 +171,15 @@ pub fn update(
 }
 
 /// The hook's one call: updates the session's record with one atomic write. Returns the record
-/// (steering needs the session's start); `None` if it could not be written (fail open).
+/// (steering and the messages need the session's start); `None` if it could not be written (fail open).
+/// The read and the write hold the store's write fence (fence.rs), so an erase that clears the record's
+/// prompt never runs between them. One that holds it past the hook's wait leaves the record as it was:
+/// that record is returned, None only when there is none or it cannot be read.
 pub fn touch(home: &Path, collective: &str, harness: &str, event: &str, input: &Value, now: i64) -> Option<Presence> {
     let session = input.get("session_id").and_then(Value::as_str).unwrap_or("unknown");
+    let Ok(fence) = crate::fence::around(&path(home, session)) else {
+        return read(home, session);
+    };
     let p = update(read(home, session), collective, harness, event, input, now, |cwd| {
         // A session's first hook: its clone joins this machine's clone list too (handoff/clones.rs), and
         // its engineer's git user.name the store's names (names.rs).
@@ -183,16 +189,22 @@ pub fn touch(home: &Path, collective: &str, harness: &str, event: &str, input: &
         (email, borg_trace::repo_key(cwd).rsplit('/').next().unwrap_or_default().to_string())
     });
     write(home, &p).ok()?;
+    drop(fence);
     if event == "prompt" {
         prune(home, now);
     }
     Some(p)
 }
 
+/// Writes `p` whole (a temporary file, then a rename) under the store's write fence (fence.rs).
+///
+/// # Errors
+/// The fence's, or the write's.
 pub fn write(home: &Path, p: &Presence) -> std::io::Result<()> {
     let d = dir(home);
     std::fs::create_dir_all(&d)?;
     let target = path(home, &p.session);
+    let _fence = crate::fence::around(&target)?;
     let tmp = d.join(format!(".{}.{}.tmp", safe(&p.session), std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec(p).unwrap_or_default())?;
     std::fs::rename(&tmp, &target).inspect_err(|_| {
@@ -450,6 +462,35 @@ mod tests {
         let d = std::env::temp_dir().join(format!("borg-presence-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// A hook whose wait for an erase ran out writes nothing, and still gets the session's record as it
+    /// is on disk: its start, which the steering's pauses and the messages to all sessions need.
+    #[test]
+    fn a_refused_fence_returns_the_record_on_disk() {
+        let home = tmp("refused");
+        let input = json!({"session_id": "s1", "cwd": "/w", "prompt": "first"});
+        let first = touch(&home, "team", "claude", "prompt", &input, 1000).unwrap();
+        let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let erase = {
+            let (h, held, release) = (home.clone(), held.0, release.1);
+            std::thread::spawn(move || {
+                let ex = crate::fence::exclusive(&h).unwrap();
+                held.send(()).unwrap();
+                release.recv().unwrap();
+                drop(ex);
+            })
+        };
+        held.1.recv().unwrap();
+        // This process's wait on the store expires once; its writers of it try once from here on.
+        assert!(crate::fence::shared_within(&home, std::time::Duration::from_millis(10)).is_err());
+        let later = json!({"session_id": "s1", "cwd": "/w", "prompt": "second"});
+        let got = touch(&home, "team", "claude", "prompt", &later, 2000).unwrap();
+        assert_eq!((got.started, got.prompt.as_str(), got.ms), (first.started, "first", 1000), "the record as it was");
+        assert_eq!(read(&home, "s1").unwrap().prompt, "first", "nothing written");
+        release.0.send(()).unwrap();
+        erase.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn who(_: &str) -> (String, String) {

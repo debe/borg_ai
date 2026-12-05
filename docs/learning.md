@@ -301,7 +301,8 @@ borg memory forget L42 --apply    # erase it
 it was learned from. An episode id erases the episode and every lesson that lists it. Both follow the
 links further, so an episode shared by two lessons takes both. A constraint's own id (`c…`, the id
 borg asks about it under) erases that constraint alone, its lesson staying. The dry run lists the lessons, the
-episodes and each file with the lines it would lose, and changes nothing.
+episodes and each file with the lines it would lose, and changes nothing. It reads while borg keeps
+writing, so nothing it lists is guaranteed until `--apply`, which plans again.
 
 **Where it goes.** Each file is rewritten in one pass: lines naming an erased id as a whole id go
 (`L4` never matches `L42`). The lessons, episodes, candidates, constraints ratified from the lesson,
@@ -315,11 +316,64 @@ erased episode's session, each line that holds its words goes too, since its pro
 a session still running keeps the rest of its state. A line torn by a crash or a full disk that names
 an erased id goes whole: no reader can read it, and it may hold the text. A session's presence
 record, which `borg top` shows for a day, loses its prompt when that prompt was the erased episode's.
-Derived caches (`beliefs.bin`, `select-summary.json`, the vector index) are deleted and rebuilt from what
-is left. A file is written beside the original and renamed over it, so no backup of the text is left
-behind; a file with nothing to erase is not written at all. A file whose writers lock it is rewritten
-under that lock, after the store's own locks are let go; the outcome log is rewritten under the lock a
-check takes to decide. A line appended to the old file meanwhile is carried over.
+Derived caches (`beliefs.bin`, `select-summary.json`, and the vector index when it holds an erased
+lesson) are deleted and rebuilt from what is left. The vector index is checked once the erase has
+waited for any rebuild in flight, so a rebuild that read the lesson before the erase cannot put its
+vector back. A file is written beside the original and renamed over it, so no backup of the text is left
+behind; a file with nothing to erase is not written at all.
+
+**What waits during an erase.** `--apply` holds the store's write fence (`<store>/.write.lock`, and the
+same file in `BORG_STATE` when that lies outside the store) for its whole rewrite. Every borg writer of
+a file the erase changes takes the fence around its write, so nothing borg writes meanwhile is lost or
+brings erased text back. Files no erase or quarantine needs fenced (messages, which the mesh's
+quarantine excludes by their own lock, the hand-off log) and removals take no fence, so an erase never
+holds them up. The mesh's synced logs that the erase leaves alone (the statistics rollups, the team
+outcomes, the absorbs) take it for the quarantine, so their writers wait for an erase too:
+
+- A hook waits at most 1 s for all its writes together (a third of what the stop keeps for its
+  records), then skips each write it could not make, as it does when any write fails, and answers the
+  harness. The transcript sweep at a stop runs in the hook and waits the same, and so do the checks a
+  stop starts in the background and a session's wake waiter (1 s for each look at its messages). A
+  sweep whose state directory lies outside the store (`BORG_STATE`) does not wait for the store's
+  erase: its placing of episodes tries the store's fence once and keeps its place in the transcript
+  for the next sweep. `.write.skipped` beside the lock counts the writes given up, and `--apply`
+  prints how many it caused.
+- Other writers (`borg learn` and the transcript sweep it runs, the mesh, `borg move`, the web view)
+  wait at most 60 s per write, then skip the write the same way, counted too.
+- A writer takes the fence before a file lock a hook may take, and a fence taken while holding a file
+  lock (such as a sweep placing episodes into another collective) is tried once instead of waited
+  for. The one exception is the lessons' lock, which `borg learn` holds for its whole run and no hook
+  takes: under it, `borg learn` waits for an erase as any command does. `borg move` takes the lessons'
+  locks first too, then the fences, then the episodes' locks, so a move waiting for a learn run holds
+  nothing a hook or an erase waits on. So no borg process waits for
+  an erase while it holds a lock a hook needs, and an erase never holds a hook up for longer than the
+  1 s above.
+- A transcript sweep whose store's fence refused its episodes keeps its place in the transcript, so
+  the next sweep reads that part again and records them. A store that cannot be written for any other
+  reason loses that segment's episodes, and the sweep moves on. A session's end that exports the
+  session instead (opencode) keeps no place: episodes its store's fence refused (an erase that held
+  it past the 60 s wait) are not recorded.
+- The mesh's quarantine of a revoked member's lines takes the fence the way an erase does, for the
+  read and rewrite of one log, and the log's own lock inside it, which the writers of messages
+  take instead of the fence. For the lessons it takes their lock first, so it waits for a `borg learn`
+  run to end. So no line appended meanwhile is lost. Writers wait for it as for an erase. A round
+  polls for the fence at most 10 s for all its logs together (the wait for a `borg learn` run is not
+  part of that); past it, it leaves the log it is at, and the logs after it, for its next round, and
+  `borg mesh revoke` and `borg mesh join` say which log was left.
+- A peer's messages arriving while an erase or a quarantine holds the fence end that sync session with
+  an error, nothing written; the peer offers them again at the next round.
+- The erase waits at most 10 s in all for writers that hold the fences, then stops with "busy, try
+  again", having changed nothing.
+
+A rewrite of a 184 MB store took about a second. Learning that calls the model on an episode while the
+episode is erased writes no lesson of it: the answer is checked against the erases under the fence, and
+so is an answer whose prompt listed a lesson erased meanwhile (that episode waits for the next run, and
+its session is not settled before). The same holds for the judge's reasons and a check's whys in
+`outcomes.jsonl`, and for the plan of `borg reach`. A `borg learn` run (its candidates and the
+session-end judge too), `borg reach`, `borg cues` and `borg facets` look at the erases again before each
+model call: once an erase finished, they send the model none of its lessons, `borg learn` none of its
+episodes and no erased lesson among the similar ones it shows with an episode, and the session-end judge
+reads the session's state files again, as the erase left them. Writers of a borg version before the fence take none.
 
 **Never learned again.** `<store>/erased.jsonl` records each erase: the ids, the episodes' session,
 time and a hash of their words, and the hashes of the synced log lines removed. It holds no text.
@@ -350,7 +404,9 @@ lesson was delivered to, where the agent saw its question; lessons an outside st
 alone, local and pushed: the dry run prints the command that removes each one locally, and the notes
 ref's history and any remote keep it; hand-off briefs on the repos' remotes (`borg handoff done` removes
 those); and a session's presence the mesh already carried to peers. The dry run lists each one it can
-name.
+name. One it does not: the wake log of a codex session's waiter (`<store>/listen/<session>.log`) that a
+borg before this release wrote holds the questions of the lessons its wakes asked. This release logs no
+lesson text there; the log goes when the session stops listening, and is cut once past 64 KiB.
 
 **Other collectives.** `borg move` keeps a lesson's id in the collective it moves the lesson to, and an
 erase reaches one store. Erased where it was moved to, its older versions, the episodes it was learned

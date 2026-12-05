@@ -190,9 +190,10 @@ pub struct Report {
 }
 
 /// Give cues to the lessons of the store at `path` whose text has none (`key`), limited to `only` when
-/// given. An erased lesson (forget.rs) is never asked about: a sync may bring its lines back. A dry run
-/// (`apply` false) asks nothing and writes nothing. With `apply`, `jobs` calls at a time; each answer is
-/// appended to `cues.jsonl` as one line, unless its lesson was erased meanwhile. After
+/// given. An erased lesson (forget.rs) is never asked about: a sync may bring its lines back, and one
+/// erased while the run goes is skipped at its turn. A dry run (`apply` false) asks nothing and writes
+/// nothing. With `apply`, `jobs` calls at a time; each answer is appended to `cues.jsonl` as one line,
+/// unless its lesson was erased while the model answered. After
 /// `runner::MAX_FAILURES` failures without a success the run stops asking.
 pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, jobs: usize, now: i64) -> Report {
     let have = load(path);
@@ -221,7 +222,16 @@ pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, 
                         lock().failed.push(l.id.clone());
                         continue;
                     }
+                    // Erased since `todo` was made (forget.rs; two stats when the erases are unchanged): its
+                    // text, and its episodes' (an erase takes a lesson with them), never go to the model.
+                    if crate::forget::Erased::current_beside(path).lessons.contains(&l.id) {
+                        continue;
+                    }
                     let got = ask(&prompt(l, &incident(l, &episodes)), &schema()).and_then(|(v, cost)| Some((parse(&v)?, cost)));
+                    // An answer is read against the erases and written under the store's write fence
+                    // (fence.rs), so no erase runs between. Taken before the report's lock: a worker that
+                    // waits for an erase holds up no other.
+                    let fence = got.is_some().then(|| crate::fence::around(&beside(path)));
                     let mut r = lock();
                     let Some((cues, cost)) = got else {
                         failures.fetch_add(1, Ordering::SeqCst);
@@ -230,9 +240,13 @@ pub fn fill(path: &Path, only: Option<&HashSet<String>>, apply: bool, ask: Ask, 
                     };
                     successes.fetch_add(1, Ordering::SeqCst);
                     r.cost_usd += cost.unwrap_or(0.0);
+                    let Some(Ok(_fence)) = fence else {
+                        r.failed.push(l.id.clone());
+                        continue;
+                    };
                     // Erased while the model answered (`borg memory forget`): its cues would bring its
                     // text back. One small file per answer, or a failed open when there is none.
-                    if crate::forget::Erased::beside(path).lessons.contains(&l.id) {
+                    if crate::forget::Erased::current_beside(path).lessons.contains(&l.id) {
                         continue;
                     }
                     let rec =

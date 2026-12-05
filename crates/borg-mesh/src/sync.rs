@@ -668,7 +668,7 @@ impl Node {
         let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let m = members(&self.home)?;
         steer::enforce(&self.home, &m, borg::learn::now_ms());
-        origin::apply_if_new(&self.home, &m, &self.cache)
+        origin::apply_if_new(&self.home, &m, &self.cache).map(|a| a.moved)
     }
 
     /// Stamps the lines this node's hooks wrote since the last call as its own (`Store::stamp`).
@@ -1002,7 +1002,7 @@ impl Node {
         let mine = {
             let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let (held, _) = Membership::adopt(home, &docs).unwrap_or((mine, false));
-            report.quarantined += origin::apply_if_new(home, &held, &self.cache)?;
+            report.quarantined += origin::apply_if_new(home, &held, &self.cache)?.moved;
             steer::enforce(home, &held, borg::learn::now_ms()); // a node that lost the right to steer, or an expired steer, stops here
             held
         };
@@ -1299,16 +1299,19 @@ impl Store<'_> {
         Ok(())
     }
 
-    /// Writes what `stored` decided over the message log at `path` as it read (`decided`: that snapshot,
-    /// and what it takes of the offered `keep`), under the log's lock (borg msg.rs `send` and `ack` take it
-    /// too). A log that a `send` or an `ack` changed since is decided again first, so a line written in
-    /// between counts in the window and is never lost to a rewrite. A decision that writes nothing takes
-    /// no lock: it holds as of its read. The write is recorded for the log's readers (msg.rs `wrote`): seen
-    /// lines and hand-off lines alone leave its talk, so they make no hook or waiter read it again. Then
-    /// the privileged lines taken are admitted (steer.rs `admit`), and hand-off lines fence an original
-    /// here (borg handoff `merged`). The log is read through the cache, which a rewrite leaves to read it
-    /// whole again and an append extends, under the log's lock; a rewrite is decided over the file read
-    /// whole there, as a write the cache's stat cannot tell would otherwise be reverted.
+    /// Writes what `stored` decided over the message log at `path` as it read (`decided`: that snapshot, and
+    /// what it takes of the offered `keep`), under the log's lock (borg msg.rs `send` and `ack` take it too).
+    /// A log that a `send` or an `ack` changed since is decided again first, so a line written in between
+    /// counts in the window and is never lost to a rewrite. A decision that writes nothing takes no lock: it
+    /// holds as of its read. The write is recorded for the log's readers (msg.rs `wrote`): seen lines and
+    /// hand-off lines alone leave its talk, so they make no hook or waiter read it again. Then the privileged
+    /// lines taken are admitted (steer.rs `admit`), and hand-off lines fence an original here (borg handoff
+    /// `merged`). The log is read through the cache, which a rewrite leaves to read it whole again and an
+    /// append extends, under the log's lock; a rewrite is decided over the file read whole there, as a write
+    /// the cache's stat cannot tell would otherwise be reverted. The origin records go first, under the
+    /// store's write fence (origin.rs `append`), which a holder of a file lock tries once (borg fence.rs
+    /// "Lock order"): while an erase or a quarantine holds it, the batch fails with nothing written and ends
+    /// the session with that error; recon offers the lines again next round.
     fn store_messages(
         &self,
         path: &Path,
@@ -4049,7 +4052,7 @@ mod tests {
 
         let handed = std::fs::read_to_string(crate::membership::path(&a)).unwrap();
         let (got, moved) = origin::join(&b, "work", &crate::membership::parse_docs(&handed).unwrap(), &Cache::default()).unwrap();
-        assert_eq!((got.version, moved), (m.version, 1));
+        assert_eq!((got.version, moved), (m.version, origin::Applied { moved: 1, left: None }));
         assert!(!holds(&b, "lessons.jsonl", &late) && holds(&b, "lessons.jsonl", &early), "quarantined at join");
         assert!(origin::join(&b, "work", &crate::membership::parse_docs(&handed).unwrap(), &Cache::default()).is_err(), "nothing newer the second time");
 

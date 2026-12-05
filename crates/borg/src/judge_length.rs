@@ -274,7 +274,12 @@ pub fn counts(state: &Path) -> BTreeMap<String, Steps> {
         // A temp file of this writer's own: borg web's threads may recount at once.
         static WRITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp = state.join(format!("{CACHE}.{}.{}", std::process::id(), WRITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        // Under the store's write fence (fence.rs): a state file an erase passes. Skipped when an
+        // erase holds it: a cache, counted again by the next reader.
+        if let Ok(_fence) = crate::fence::around(&path)
+            && std::fs::write(&tmp, text).is_ok()
+            && std::fs::rename(&tmp, &path).is_err()
+        {
             let _ = std::fs::remove_file(&tmp);
         }
     }

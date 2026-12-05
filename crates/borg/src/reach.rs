@@ -232,8 +232,10 @@ fn me() -> String {
     crate::learn::engineer(&std::env::current_dir().unwrap_or_default().display().to_string())
 }
 
-/// Applies the answer to a reach question (queen.rs `answer`), as the engineer working here.
+/// Applies the answer to a reach question (queen.rs `answer`), as the engineer working here. Under the
+/// store's write fence from the read of the lesson to its new lines (as `apply`).
 pub fn answer(store: &Path, e: &crate::queen::Entry, text: &str) -> Result<(), String> {
+    let _fence = crate::fence::around(&store.join("lessons.jsonl")).map_err(|e| e.to_string())?;
     let id = e.evidence.first().and_then(|x| x.strip_prefix("lesson ")).ok_or("this question names no lesson")?;
     let l = crate::learn::lessons(&store.join("lessons.jsonl")).into_iter().find(|l| l.id == id).ok_or(format!("lesson {id} is not in this collective"))?;
     apply_one(store, &l, verdict(text), &me())
@@ -281,10 +283,12 @@ pub fn candidates(home: &Path, me: &str) -> Vec<Lesson> {
 /// A structured model call: the answer and its cost (learn.rs `ask_model`).
 pub type Ask = dyn Fn(&str, &serde_json::Value) -> Option<(serde_json::Value, Option<f64>)> + Sync;
 
-/// Classifies `lessons` with one model call each (`jobs` at a time). Returns the verdicts and the cost.
-/// After `runner::MAX_FAILURES` failed calls before the first answer the model is unavailable: the
-/// rest are not asked (they stay candidates for the next run).
-pub fn classify(lessons: &[Lesson], jobs: usize, ask: &Ask) -> (Vec<Verdict>, f64) {
+/// Classifies `lessons` of the store `home` with one model call each (`jobs` at a time). Returns the
+/// verdicts and the cost. Before each call it looks at the store's erases (forget.rs `Erased::current`,
+/// two stats when they are unchanged): a lesson an erase took since `lessons` was read is not sent, and
+/// gets no verdict. After `runner::MAX_FAILURES` failed calls before the first answer the model is
+/// unavailable: the rest are not asked (they stay candidates for the next run).
+pub fn classify(home: &Path, lessons: &[Lesson], jobs: usize, ask: &Ask) -> (Vec<Verdict>, f64) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let out = std::sync::Mutex::new((Vec::new(), 0.0));
     let (next, failures, answers) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
@@ -297,6 +301,9 @@ pub fn classify(lessons: &[Lesson], jobs: usize, ask: &Ask) -> (Vec<Verdict>, f6
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(l) = lessons.get(i) else { break };
+                    if crate::forget::Erased::current(home).lessons.contains(&l.id) {
+                        continue;
+                    }
                     let prompt = format!("{PROMPT}\n\nLesson (learned in repo {}):\nQuestion: {}\nConsequence: {}\n", l.repo, l.question, l.consequence);
                     let Some((v, cost)) = ask(&prompt, &schema()) else {
                         failures.fetch_add(1, Ordering::SeqCst);
@@ -312,14 +319,14 @@ pub fn classify(lessons: &[Lesson], jobs: usize, ask: &Ask) -> (Vec<Verdict>, f6
                         confident: v["confident"].as_bool().unwrap_or(false),
                         why: v["why"].as_str().unwrap_or_default().into(),
                     };
-                    let mut g = out.lock().unwrap();
+                    let mut g = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     g.0.push(verdict);
                     g.1 += cost.unwrap_or(0.0);
                 }
             });
         }
     });
-    let (mut v, cost) = out.into_inner().unwrap();
+    let (mut v, cost) = out.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     v.sort_by(|a, b| a.id.cmp(&b.id));
     (v, cost)
 }
@@ -337,6 +344,10 @@ pub struct Applied {
 /// repo verdicts are scoped, unsure ones become queen questions; team verdicts change nothing. A lesson
 /// that is no `candidate` (now) is skipped, whatever the plan says.
 pub fn apply(home: &Path, plan: &[Verdict], me: &str, now: i64) -> Result<Applied, String> {
+    // The store's write fence (fence.rs) from the read of the lessons to the last line written from
+    // them (new versions, personal copies, queen questions quoting them): an erase never runs between,
+    // so no lesson it erases comes back.
+    let _fence = crate::fence::around(&home.join("lessons.jsonl")).map_err(|e| e.to_string())?;
     let lessons = crate::learn::lessons(&home.join("lessons.jsonl"));
     let mut done = Applied::default();
     for v in plan {
@@ -430,7 +441,15 @@ pub fn main(args: &[&str]) -> i32 {
     let todo = candidates(&home, &me());
     let jobs = flag("--jobs").and_then(|j| j.parse().ok()).unwrap_or(crate::runner::JOBS);
     eprintln!("borg reach: classifying {} lessons of {name} (one model call each, {jobs} at a time)", todo.len());
-    let (plan, cost) = classify(&todo, jobs, &|p: &str, s: &serde_json::Value| crate::learn::ask_model(p, s));
+    let (plan, cost) = classify(&home, &todo, jobs, &|p: &str, s: &serde_json::Value| crate::learn::ask_model(p, s));
+    let classified = plan.len();
+    let plan = match save_plan(&home, &plan_path, plan) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("borg reach: cannot write {}: {e}", plan_path.display());
+            return 1;
+        }
+    };
     for (label, pick) in [("personal: for you only, kept in this collective", PERSONAL), ("repo: deliver only in its repo", REPO)] {
         let hits: Vec<&Verdict> = plan.iter().filter(|v| v.confident && v.reach == pick).collect();
         println!("\n{label} ({})", hits.len());
@@ -444,17 +463,25 @@ pub fn main(args: &[&str]) -> i32 {
         println!("  {}  [{}?]  {}", v.id, if v.reach.is_empty() { "team" } else { &v.reach }, crate::stats::excerpt(&v.question, PLAN_CHARS));
     }
     let team = plan.iter().filter(|v| v.confident && v.reach.is_empty()).count();
-    println!("\nteam: unchanged ({team}); {} of {} classified, ${cost:.2}", plan.len(), todo.len());
-    match std::fs::write(&plan_path, serde_json::to_string_pretty(&plan).unwrap_or_default()) {
-        Ok(()) => {
-            println!("plan: {} (apply with `borg reach --apply --plan {}`)", plan_path.display(), plan_path.display());
-            0
-        }
-        Err(e) => {
-            eprintln!("borg reach: cannot write {}: {e}", plan_path.display());
-            1
-        }
-    }
+    let gone = classified - plan.len();
+    let erased = if gone == 0 { String::new() } else { format!(", {gone} erased meanwhile (borg memory forget) and left out") };
+    println!("\nteam: unchanged ({team}); {classified} of {} classified{erased}, ${cost:.2}", todo.len());
+    println!("plan: {} (apply with `borg reach --apply --plan {}`)", plan_path.display(), plan_path.display());
+    0
+}
+
+/// Writes `plan` to `path` without the lessons an erase took while it was classified (forget.rs
+/// `Erased`): the plan quotes each lesson's question. The store's own plan (`reach-plan.json`, which an
+/// erase deletes when it names an erased lesson) is written under the store's write fence, after the
+/// look at the erases, so none runs between; a plan elsewhere (`--plan`) is out of an erase's reach and
+/// written plainly. The plan as written.
+fn save_plan(home: &Path, path: &Path, mut plan: Vec<Verdict>) -> std::io::Result<Vec<Verdict>> {
+    let own = path == home.join("reach-plan.json");
+    let _fence = if own { Some(crate::fence::around(path)?) } else { None };
+    let erased = crate::forget::Erased::read(home);
+    plan.retain(|v| !erased.lessons.contains(&v.id));
+    std::fs::write(path, serde_json::to_string_pretty(&plan)?)?;
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -484,6 +511,65 @@ mod tests {
 
     fn learned(id: &str, version: u32, reach: &str) -> Lesson {
         Lesson { id: id.into(), question: "never add a co-author trailer?".into(), consequence: "c".into(), version, reach: reach.into(), ..Default::default() }
+    }
+
+    /// A lesson erased while the plan was classified is left out of the plan written, whose verdicts
+    /// quote each lesson's question; a plan outside the store gets no lock file beside it.
+    #[test]
+    fn a_plan_leaves_out_a_lesson_erased_while_it_was_classified() {
+        let home = tmp("erased-plan");
+        for id in ["L1", "L2"] {
+            append_jsonl(&home.join("lessons.jsonl"), &learned(id, 1, "")).unwrap();
+        }
+        let plan: Vec<Verdict> = ["L1", "L2"]
+            .iter()
+            .map(|id| Verdict {
+                id: (*id).into(),
+                repo: String::new(),
+                question: format!("{id} question"),
+                reach: PERSONAL.into(),
+                confident: true,
+                why: String::new(),
+            })
+            .collect();
+        crate::forget::apply(&home, &["L1"], "ann@x", 5).unwrap();
+        let own = home.join("reach-plan.json");
+        let kept = save_plan(&home, &own, plan.clone()).unwrap();
+        assert_eq!(kept.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["L2"]);
+        let text = std::fs::read_to_string(&own).unwrap();
+        assert!(!text.contains("L1") && text.contains("L2 question"), "{text}");
+        let elsewhere = home.join("mine");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        save_plan(&home, &elsewhere.join("plan.json"), plan).unwrap();
+        assert!(!elsewhere.join(crate::fence::FILE).exists());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A lesson erased while `borg reach` classifies is not sent to the model after the erase finished:
+    /// the call that erases it is the first, the lesson's turn comes after.
+    #[test]
+    fn a_lesson_erased_during_a_run_is_not_shown_to_the_model_again() {
+        let home = tmp("erased-classify");
+        let lessons: Vec<Lesson> = ["L1", "L2", "L3"].iter().map(|id| Lesson { question: format!("{id} secret question?"), ..learned(id, 1, "") }).collect();
+        for l in &lessons {
+            append_jsonl(&home.join("lessons.jsonl"), l).unwrap();
+        }
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (seen, h) = (std::sync::Arc::clone(&prompts), home.clone());
+        let ask = move |p: &str, _: &serde_json::Value| {
+            let mut seen = seen.lock().unwrap();
+            if seen.is_empty() {
+                crate::forget::apply(&h, &["L2"], "ann@x", 5).unwrap();
+            }
+            seen.push(p.to_string());
+            Some((serde_json::json!({"reach": "team", "confident": true, "why": "w"}), None))
+        };
+        let (plan, _) = classify(&home, &lessons, 1, &ask);
+        let prompts = prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "L1 and L3 asked, L2 not");
+        assert!(prompts.iter().all(|p| !p.contains("L2 secret")), "{prompts:?}");
+        assert_eq!(plan.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["L1", "L3"]);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     fn by(l: Lesson, engineers: &[&str]) -> Lesson {
@@ -570,7 +656,7 @@ mod tests {
             };
             Some((serde_json::json!({"reach": reach, "confident": confident, "why": "w"}), Some(0.01)))
         };
-        let (plan, cost) = classify(&candidates(&team, "ann@x"), 2, &fake);
+        let (plan, cost) = classify(&team, &candidates(&team, "ann@x"), 2, &fake);
         assert_eq!((plan.len(), (cost * 100.0).round()), (4, 4.0));
         let done = apply(&team, &plan, "ann@x", 1000).unwrap();
         assert_eq!(done, Applied { personal: 1, scoped: 1, asked: 1 });
@@ -634,7 +720,7 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
             None
         };
-        assert!(classify(&lessons, 1, &dead).0.is_empty());
+        assert!(classify(&tmp("dead"), &lessons, 1, &dead).0.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), crate::runner::MAX_FAILURES);
         // One answer first: the model is there, a later failure stops nothing.
         let calls = Arc::new(AtomicUsize::new(0));
@@ -642,7 +728,7 @@ mod tests {
         let flaky = move |_: &str, _: &serde_json::Value| {
             (counted.fetch_add(1, Ordering::SeqCst) == 0).then(|| (serde_json::json!({"reach": "team", "confident": true, "why": "w"}), None))
         };
-        assert_eq!(classify(&lessons, 1, &flaky).0.len(), 1);
+        assert_eq!(classify(&tmp("flaky"), &lessons, 1, &flaky).0.len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), lessons.len(), "every lesson asked");
     }
 

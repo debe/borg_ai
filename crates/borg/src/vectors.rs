@@ -193,23 +193,27 @@ pub fn names_any(lessons: &Path, erased: &impl Fn(&str) -> bool) -> bool {
     serde_json::from_str::<Ids>(&text).is_ok_and(|m| m.lessons.is_some_and(|k| k.0.iter().any(|(id, _)| erased(id))))
 }
 
-/// Removes the vector index of `lessons`, and a rebuild's unfinished one, under the index's write lock
-/// (`borg memory forget`, forget.rs): an erased lesson's vector leaves with it. A missing index is built
-/// by the next `refresh`.
+/// Removes the vector index of `lessons` when its manifest names a lesson `erased` names ([`names_any`]),
+/// and a rebuild's unfinished one, deciding under the index's write lock (`borg memory forget`,
+/// forget.rs): a rebuild in flight, which loaded the lessons before an erase and writes their vectors
+/// after it, is waited for and its manifest read, so an erased lesson's vector never stays. Whether it
+/// removed the index; a missing index is built by the next `refresh`.
 ///
 /// # Errors
 /// When the lock cannot be taken or the index cannot be removed.
-pub fn drop_index(lessons: &Path) -> std::io::Result<()> {
+pub fn drop_index_naming(lessons: &Path, erased: &impl Fn(&str) -> bool) -> std::io::Result<bool> {
     let index = index_dir(lessons);
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(index.with_file_name("vectors.lock"))?;
     lock.lock()?;
-    for dir in [index.with_file_name("vectors.new"), index] {
+    let named = names_any(lessons, erased);
+    let gone = if named { vec![index.with_file_name("vectors.new"), index] } else { vec![index.with_file_name("vectors.new")] };
+    for dir in gone {
         match std::fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
     }
-    Ok(())
+    Ok(named)
 }
 
 #[cfg(feature = "vectors")]
@@ -856,6 +860,37 @@ mod tests {
 
     fn ranked(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A rebuild in flight during an erase (it holds the index's lock, loaded the erased lesson before
+    /// and writes its manifest after the erase planned): the erase waits for it, reads the manifest it
+    /// wrote, and removes the index. An index naming no erased lesson stays.
+    #[test]
+    fn an_erase_drops_the_index_a_rebuild_in_flight_writes_with_the_erased_lesson() {
+        let store = std::env::temp_dir().join(format!("borg-vectors-erase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(&store).unwrap();
+        let lessons = store.join("lessons.jsonl");
+        let index = index_dir(&lessons);
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(index.with_file_name("vectors.lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(!names_any(&lessons, &|id| id == "Lsec"), "planned: no index names it yet");
+        let erase = {
+            let lessons = lessons.clone();
+            std::thread::spawn(move || drop_index_naming(&lessons, &|id| id == "Lsec").unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!erase.is_finished(), "the erase waits for the rebuild");
+        std::fs::create_dir_all(&index).unwrap();
+        std::fs::write(index.join(model::MANIFEST), r#"{"lessons":{"Lkeep":1,"Lsec":2}}"#).unwrap();
+        drop(lock);
+        assert!(erase.join().unwrap(), "dropped");
+        assert!(!index.exists());
+        std::fs::create_dir_all(&index).unwrap();
+        std::fs::write(index.join(model::MANIFEST), r#"{"lessons":{"Lkeep":1}}"#).unwrap();
+        assert!(!drop_index_naming(&lessons, &|id| id == "Lsec").unwrap());
+        assert!(index.join(model::MANIFEST).exists(), "an index without an erased lesson stays");
+        let _ = std::fs::remove_dir_all(store);
     }
 
     #[test]

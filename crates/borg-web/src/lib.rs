@@ -153,7 +153,20 @@ fn series(buckets: &[stats::Bucket], first: &str, last: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Runs a handler's store work off the runtime's workers: reading the statistics, the facts or the judge
+/// lengths may save them under the store's write fence and so wait for an erase (stats.rs `backfill`,
+/// facts.rs `load`, `judge_length::counts`: borg fence.rs `WRITER_WAIT`), and the other requests go
+/// on meanwhile. `stats_of`, `feed`, `lessons`, `memory_of`, `queen`, `select_of` and `learning_of` run
+/// through it; `publish` runs its rounds the same way.
+async fn off_workers(f: impl FnOnce() -> Response + Send + 'static) -> Response {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("borg web: {e}")).into_response())
+}
+
 async fn stats_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
+    off_workers(move || stats_view(&app, &p)).await
+}
+
+fn stats_view(app: &App, p: &Pick) -> Response {
     let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
     let buckets = stats::current(&m.home);
     let mut all = stats::Bucket::default();
@@ -179,9 +192,12 @@ async fn stats_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Respons
 /// `/api/lessons`: every lesson of the collective with its memory, usage and version, most active first.
 /// The rows borrow from what one request loads ([`LessonSources`]) and are serialised once.
 async fn lessons(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
-    let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
-    let s = LessonSources::load(&m.home);
-    Json(LessonsBody { collective: &m.name, lessons: s.rows() }).into_response()
+    off_workers(move || {
+        let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
+        let s = LessonSources::load(&m.home);
+        Json(LessonsBody { collective: &m.name, lessons: s.rows() }).into_response()
+    })
+    .await
 }
 
 /// What `/api/lessons` reads of a store, once per request; its rows ([`LessonRow`]) borrow from it.
@@ -317,9 +333,12 @@ struct MemoryQuery {
 /// memory_export.rs `document`): each lesson's memory, breadth and, when an outside store holds it, its
 /// absorb and recurrence. The Knowledge view marks absorbed lessons from it.
 async fn memory_of(State(app): State<Arc<App>>, Query(q): Query<MemoryQuery>) -> Response {
-    let Some(m) = app.mind(q.c.as_deref()) else { return not_found(q.c.as_deref().unwrap_or_default()) };
-    let filter = memory_export::Filter { absorbed: q.absorbed, ..Default::default() };
-    Json(memory_export::document(&m.name, &m.home, &filter)).into_response()
+    off_workers(move || {
+        let Some(m) = app.mind(q.c.as_deref()) else { return not_found(q.c.as_deref().unwrap_or_default()) };
+        let filter = memory_export::Filter { absorbed: q.absorbed, ..Default::default() };
+        Json(memory_export::document(&m.name, &m.home, &filter)).into_response()
+    })
+    .await
 }
 
 /// What the feed shows: what people and drones did, not the routine of every turn end.
@@ -372,6 +391,10 @@ const PAGE_MAX: usize = 2000;
 
 /// This machine's notable events, newest first (peers' activity arrives as counts only).
 async fn feed(State(app): State<Arc<App>>, Query(q): Query<FeedQuery>) -> Response {
+    off_workers(move || feed_view(&app, &q)).await
+}
+
+fn feed_view(app: &App, q: &FeedQuery) -> Response {
     let Some(m) = app.mind(q.c.as_deref()) else { return not_found(q.c.as_deref().unwrap_or_default()) };
     stats::backfill(&m.home);
     let names = Book::load(&m.home, learn::now_ms());
@@ -386,18 +409,21 @@ async fn feed(State(app): State<Arc<App>>, Query(q): Query<FeedQuery>) -> Respon
 }
 
 async fn queen(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
-    let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
-    let mut entries = borg::queen::entries(&m.home);
-    entries.sort_by_key(|e| std::cmp::Reverse(e.ms));
-    // Engineers by name (names.rs), who asked and who answered.
-    let names = Book::load(&m.home, learn::now_ms());
-    for e in &mut entries {
-        e.engineer = names.display(&e.engineer);
-        e.answered_by = e.answered_by.as_deref().map(|a| names.display(a));
-    }
-    // The queen's attention reward (escalation.rs), the team's: folded from every stats bucket.
-    let attention = borg::escalation::team(&m.home);
-    Json(json!({"collective": m.name, "entries": entries, "attention": attention})).into_response()
+    off_workers(move || {
+        let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
+        let mut entries = borg::queen::entries(&m.home);
+        entries.sort_by_key(|e| std::cmp::Reverse(e.ms));
+        // Engineers by name (names.rs), who asked and who answered.
+        let names = Book::load(&m.home, learn::now_ms());
+        for e in &mut entries {
+            e.engineer = names.display(&e.engineer);
+            e.answered_by = e.answered_by.as_deref().map(|a| names.display(a));
+        }
+        // The queen's attention reward (escalation.rs), the team's: folded from every stats bucket.
+        let attention = borg::escalation::team(&m.home);
+        Json(json!({"collective": m.name, "entries": entries, "attention": attention})).into_response()
+    })
+    .await
 }
 
 async fn drones(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
@@ -572,15 +598,21 @@ async fn messages_seen(State(app): State<Arc<App>>, Query(p): Query<Pick>, Json(
 /// source, effects with intervals, label and evaluation health, pool yield, latency against the stop
 /// budget. Read from the store's selection summary, never recomputed here.
 async fn select_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
-    let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
-    let s = top::selection(&m.home.join("lessons.jsonl"), borg::select::policy());
-    Json(json!({"collective": m.name, "selection": s})).into_response()
+    off_workers(move || {
+        let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
+        let s = top::selection(&m.home.join("lessons.jsonl"), borg::select::policy());
+        Json(json!({"collective": m.name, "selection": s})).into_response()
+    })
+    .await
 }
 
 /// Whether learning works in the collective, week by week (learning.rs), backfilled from its logs.
 async fn learning_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
-    let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
-    Json(learning::view(&m.name, &m.home, m.share)).into_response()
+    off_workers(move || {
+        let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
+        Json(learning::view(&m.name, &m.home, m.share)).into_response()
+    })
+    .await
 }
 
 /// What `/api/update` serves for the collective `name` at `home`: this borg (`borg`, its mesh protocol
@@ -802,12 +834,21 @@ fn loopback(host: &str) -> bool {
 }
 
 /// Publishes this node's rollups and redacted outcomes of every collective once a minute (stats.rs
-/// `rollup`, outcome.rs `publish`).
+/// `rollup`, outcome.rs `publish`), off the runtime's workers: both append under the store's write fence
+/// and so may wait for an erase (borg fence.rs `WRITER_WAIT`). A round that panics is reported and the
+/// next one runs a minute later.
 pub async fn publish(minds: Vec<Mind>) {
+    let homes: Arc<[PathBuf]> = minds.into_iter().map(|m| m.home).collect();
     loop {
-        for m in &minds {
-            stats::rollup(&m.home);
-            outcome::publish(&m.home);
+        let round = Arc::clone(&homes);
+        let done = tokio::task::spawn_blocking(move || {
+            for home in round.iter() {
+                stats::rollup(home);
+                outcome::publish(home);
+            }
+        });
+        if let Err(e) = done.await {
+            eprintln!("borg web: publishing the rollups and outcomes failed: {e}");
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }

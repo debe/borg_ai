@@ -366,7 +366,8 @@ pub fn merge(path: &Path, incoming: &[String]) -> Result<usize, String> {
     Cache::default().merge(path, incoming)
 }
 
-/// Appends `lines` to `path`, each on a line of its own (a newline first when the file ends without one).
+/// Appends `lines` to `path`, each on a line of its own (a newline first when the file ends without one),
+/// under the store's write fence (borg fence.rs): an erase never runs during it.
 pub(crate) fn append(path: &Path, lines: &[impl AsRef<str>]) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
@@ -374,6 +375,7 @@ pub(crate) fn append(path: &Path, lines: &[impl AsRef<str>]) -> Result<(), Strin
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
+    let _fence = borg::fence::around(path).map_err(|e| e.to_string())?;
     let mut out = String::from(if ends_open(path) { "\n" } else { "" });
     for l in lines {
         out.push_str(l.as_ref());

@@ -726,7 +726,17 @@ fn next_write() -> u64 {
     WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Writes `bytes` to `path`: a temp file of its own (process, write), then a rename (module doc).
+/// [`write_atomic`] under the store's write fence (fence.rs: an erase deletes the beliefs, never while
+/// they are saved). False, nothing written, when an erase holds the fence past the wait: a cache,
+/// folded again by the next.
+fn write_fenced(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(_fence) = crate::fence::around(path) else { return false };
+    write_atomic(path, bytes)
+}
+
+/// Writes `bytes` to `path`: a temp file of its own (process, write), then a rename (module doc). No
+/// write fence: for files no erase rewrites (the hand-off state, briefs, clones); the beliefs go through
+/// `write_fenced`.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> bool {
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), next_write()));
     let ok = std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_ok();
@@ -754,12 +764,12 @@ fn store(lessons: &Path, facts: &mut Facts) {
             true => 0,
             false => new_generation(),
         };
-        if generation != 0 && !write_atomic(&regrets_beside(lessons), &encode_regrets(r, generation)) {
+        if generation != 0 && !write_fenced(&regrets_beside(lessons), &encode_regrets(r, generation)) {
             return;
         }
         (facts.generation, facts.changed) = (generation, false);
     }
-    write_atomic(&path_beside(lessons), &encode(facts));
+    write_fenced(&path_beside(lessons), &encode(facts));
 }
 
 /// Little-endian writer of the files.

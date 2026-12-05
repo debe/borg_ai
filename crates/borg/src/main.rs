@@ -181,7 +181,7 @@ fn learn_cmd(rest: &[&str]) {
     let (new, merged, waiting) = learn_store(&learn::home(), session);
     println!("{new} new lessons, {merged} merged into existing ones");
     if waiting > 0 {
-        eprintln!("borg learn: the model gave no answer; {waiting} episodes still pending, re-run `borg learn` later");
+        eprintln!("borg learn: {waiting} episodes still pending (the model gave no answer, or an erase came during the call), re-run `borg learn` later");
     }
 }
 

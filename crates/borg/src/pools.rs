@@ -200,7 +200,7 @@ pub fn log(home: &Path, rows: &Rows, c: &Check) {
         return;
     }
     if let Ok(line) = serde_json::to_string(&pooled(rows, c)) {
-        let _ = crate::learn::append_line(&path(home), &line);
+        let _ = crate::learn::append_line_unfenced(&path(home), &line);
     }
 }
 
