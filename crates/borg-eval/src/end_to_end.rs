@@ -395,8 +395,10 @@ fn git_repo(dir: &Path, files: &[(&str, &str)], email: &str) -> Result<(), EvalR
         }
         fs::write(&p, text).map_err(at(&p))?;
     }
-    let (ok, output) =
-        crate::sh(dir, &format!("git init -q && git config user.email {email} && git config user.name 'End-to-End Eval' && git add -A && git commit -qm init"))?;
+    let (ok, output) = crate::sh(
+        dir,
+        &format!("git init -q && git config user.email {email} && git config user.name 'End-to-End Eval' && git add -A && git commit -qm init"),
+    )?;
     if !ok {
         return Err(EvalRunError::GitInit { dir: dir.to_path_buf(), output });
     }
