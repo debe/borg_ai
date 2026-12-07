@@ -12,7 +12,7 @@
 //! `target/eval-runs/<run>/results.jsonl`; `summary.md` is printed.
 //!
 //! Subcommands: `report`, `sandbox-exec`, `sandbox-probe`, `net-bridge` (inside a proxied sandbox),
-//! `dogfood` (dogfood.rs), and the replay evals when their private modules are present (build.rs).
+//! `end-to-end` (end_to_end.rs), and the replay evals when their private modules are present (build.rs).
 //!
 //! Every number in this crate is an experiment parameter (or a display width): chosen for an eval,
 //! stated in its report, never a product default. A per-task `--budget-usd` and `--timeout-s` are
@@ -27,7 +27,7 @@ use std::time::Instant;
 use borg_trace::{Kind, claude};
 use serde_json::{Value, json};
 
-mod dogfood;
+mod end_to_end;
 // Replay evals over private data: optional, see build.rs. rustfmt cannot resolve absent module files, so
 // `cargo fmt` skips these; scripts/check.sh checks them with rustfmt directly when they are present.
 #[cfg(replay_evals)]
@@ -174,11 +174,11 @@ pub(crate) struct Extra {
     pub home_ro: Vec<(PathBuf, PathBuf)>,
     /// `--setting-sources` for claude (default "project"); user skills load only with "user".
     pub setting_sources: Option<String>,
-    /// A persistent HOME of its own (dogfood.rs): bound read-write at its own path and exported as
+    /// A persistent HOME of its own (end_to_end.rs): bound read-write at its own path and exported as
     /// `$HOME`, so Claude Code reads its *user* settings (hooks) from there and borg resolves its
     /// store and config under it. The real HOME stays hidden (tmpfs) and its credentials are not
     /// bound: the caller keeps a copy outside this HOME and binds it in with `file_rw` for the
-    /// sandbox's lifetime only (`dogfood::Secrets`), so no token is left in the persistent HOME and
+    /// sandbox's lifetime only (`end_to_end::Secrets`), so no token is left in the persistent HOME and
     /// nothing is written back. The environment is cleared down to `SANDBOX_HOME_ENV`, so no harness
     /// or borg variable of the caller (`CLAUDE_*`, `BORG_*`, `XDG_*`) reaches inside.
     pub sandbox_home: Option<PathBuf>,
@@ -472,7 +472,7 @@ fn sandbox_command(
             }
         }
         cmd.arg("--setenv").arg("HOME").arg(own);
-        // `<own home>/bin` first (dogfood links borg there), then the claude binary.
+        // `<own home>/bin` first (the end-to-end eval links borg there), then the claude binary.
         cmd.arg("--setenv").arg("PATH").arg(format!("{}:{}:/usr/local/bin:/usr/bin:/bin", own.join("bin").display(), home.join(".local/bin").display()));
         cmd.args(["--setenv", "DISABLE_AUTOUPDATER", "1"]);
         for (k, v) in &extra.env {
@@ -897,7 +897,7 @@ fn run(raw: &[String]) -> Result<ExitCode, EvalError> {
             preempt::expert_hook();
             return Ok(ExitCode::SUCCESS);
         }
-        Some("dogfood") => return Ok(dogfood::main(rest)),
+        Some("end-to-end") => return Ok(end_to_end::main(rest)),
         Some("sandbox-probe") => return sandbox_probe(rest).map(|()| ExitCode::SUCCESS),
         Some("net-bridge") => return net_bridge(rest),
         _ => {}

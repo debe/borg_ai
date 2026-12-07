@@ -25,7 +25,7 @@ Intervals are 95% paired-bootstrap confidence intervals unless the row names ano
 | System gate, real cross-system session | wrong-system deliveries 83 → 0; no relevant lesson lost | internal |
 | Free gate, 1,117 real turn ends | 78% skipped at 0 tokens | internal |
 | Vectors | shortlist recall +0.09, +0.14 on German work, ~120 ms | internal |
-| End-to-end run in a sandboxed home | all 18 plumbing checks pass; no measurable gain on that task | [dogfood](../reports/dogfood-e2e.md) |
+| End-to-end run in a sandboxed home | all 18 plumbing checks pass; no measurable gain on that task | [end-to-end eval](../reports/end-to-end.md) |
 | Live vs hook mode, internal task benchmark, 3 tasks × 3 seeds per mode (8 pairs) | live +0.38 criteria per task [0, +0.88], p = 0.50, 0 redo rounds vs 0.5; directional only (2 pairs differ, both in live's favour); the knowledge criteria tied in 8 of 8. Live was the default until 0.7.6, which removed it ([details](delivery.md#live-mode-removed-in-076)) | internal |
 | Decision → fix links, replay of a scripted repo with known answers | fix links 4 of 5 right, 4 of 5 reachable fixes found (subject and revert signals only; tests and prompts are not measured); no real-repo precision yet | [regress](../reports/regress.md) |
 | Review → fix findings as lessons, 14 sealed cases × 6 seeds from recurring real findings | later bugs avoided 42% → 48%, +6.3 [−5.1, +17.9] (9 cases won, 1 tied, 4 lost); a lesson handed over directly +7.3 [−4.0, +19.3]; 89% of lessons faithful to their finding, 9% add a claim it does not make. The pre-registered rule (borg beats a plain agent, interval excluding 0) was **not met**; the engineer turned it on anyway, since a user who never configures would otherwise never get it | internal |

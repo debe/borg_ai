@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(repo_key("/nonexistent/ai_lab-worktrees/lean-a"), "/nonexistent/ai_lab");
     }
 
-    /// Found by the dogfood run: a repo nested inside a worktree (there, the sandbox HOME's
+    /// Found by the end-to-end eval: a repo nested inside a worktree (there, the sandbox HOME's
     /// `work/relay` under `target/`) was recorded as the worktree's parent repo.
     #[test]
     fn a_repo_nested_in_a_worktree_keeps_its_name() {

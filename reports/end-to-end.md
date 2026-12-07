@@ -1,11 +1,12 @@
-# Dogfood end to end: Borg as a product in a sandbox HOME (2026-10-09)
+# End-to-end eval: Borg in a sandbox HOME (2026-10-09)
 
-Branch `borg/dogfood-e2e`. To reproduce, run `eval/dogfood/run.sh [--run NAME] [--model sonnet] [--setup-only]`, which
-builds borg and then runs `borg-eval dogfood` (code in `crates/borg-eval/src/dogfood.rs`). Each run writes
-`target/dogfood/<run>/results.json` (the checks with evidence, every step's cost, wall time and hook latencies) and one
+To reproduce, run `eval/end-to-end/run.sh [--run NAME] [--model sonnet] [--setup-only]`, which builds borg and then
+runs `borg-eval end-to-end` (code in `crates/borg-eval/src/end_to_end.rs`). Each run writes
+`target/end-to-end/<run>/results.json` (the checks with evidence, every step's cost, wall time and hook latencies) and one
 `<step>.stream.jsonl` per Claude turn. Since commit 8c5968e, results.json also records the harness's git commit (and
 whether its sources were dirty) and the definition of each model-dependent check. The model-free part (install, doctor,
-routing, status, uninstall, credentials) is also an ignored Rust test: `cargo test -p borg-eval dogfood_setup -- --ignored`.
+routing, status, uninstall, credentials) is also an ignored Rust test:
+`cargo test -p borg-eval --bin borg-eval end_to_end_setup_installs_and_restores -- --ignored`.
 
 **Result.**
 - **The plumbing works.** Runs 4 and 5 ran the committed harness 8c5968e (clean tree), and each passed 18/18 checks.
@@ -22,7 +23,7 @@ routing, status, uninstall, credentials) is also an ignored Rust test: `cargo te
 
 - **The sandbox.** Everything runs in the eval sandbox, `sandbox_with` with the new `Extra::sandbox_home`.
   - The real HOME is hidden behind a tmpfs. Only the claude binary is bound from it.
-  - The sandbox HOME is `target/dogfood/<run>/home`. It is bound read-write at its own path and exported as `$HOME`.
+  - The sandbox HOME is `target/end-to-end/<run>/home`. It is bound read-write at its own path and exported as `$HOME`.
   - The environment is cleared down to LANG, LC_ALL, TERM and USER, plus HOME, PATH and `DISABLE_AUTOUPDATER`. No
     `CLAUDE_*`, `BORG_*` or `XDG_*` variable of the calling session reaches the sandbox.
   - Claude runs without `--setting-sources`, so it reads the sandbox's *user* settings.json. That is what makes the
@@ -30,7 +31,7 @@ routing, status, uninstall, credentials) is also an ignored Rust test: `cargo te
 - **The credentials are copied, kept outside the sandbox HOME and deleted at the end** (since 8c5968e).
   - The copy holds only the `claudeAiOauth` entry, with mode 0600. `mcpOAuth` is dropped. A sanitised `~/.claude.json`
     (`projects` and `mcpServers` removed) is copied next to it.
-  - Both copies live in a private 0700 temp dir (`dogfood::Secrets`), not in `target/dogfood/<run>/home`. Each sandbox
+  - Both copies live in a private 0700 temp dir (`end_to_end::Secrets`), not in `target/end-to-end/<run>/home`. Each sandbox
     binds them in read-write (`Extra::file_rw`) at `~/.claude/.credentials.json` and `~/.claude.json` only while it
     runs.
   - When the run ends, the `Secrets` guard deletes the temp dir and the empty mount points that bwrap leaves in the
@@ -41,9 +42,9 @@ routing, status, uninstall, credentials) is also an ignored Rust test: `cargo te
   - Checked at the end of every run: the sandbox copy and the real file are byte-identical to what they were at the
     start. So no refresh happened, and nothing was written back.
   - **Runs 1–3 and the haiku run used an older approach.** It left the token copy and an 88 KB `~/.claude.json` copy in
-    each run's HOME (and in a `sonnet-1-replay` copy). All of those copies were deleted from `target/dogfood/*/home`.
-    After runs 4 and 5, no `.credentials.json` or `.claude.json` exists under `target/dogfood`, and no secrets dir
-    remains in `/tmp`.
+    each run's HOME (and in a `sonnet-1-replay` copy). All of those copies were deleted from the archived run homes.
+    After runs 4 and 5, no `.credentials.json` or `.claude.json` exists under the historical output directory, and no
+    secrets dir remains in `/tmp`.
 - **What the sandbox HOME holds.**
   - A user `settings.json` with someone else's Stop hook (`true`) and permissions.
   - `bin/borg`, a link to `target/release/borg`.
@@ -108,7 +109,7 @@ fixing the bug.
 **The substance test (since 8c5968e).**
 - **The judge.** Sonnet with no tools and a fresh, unpersisted session. It sees only the Broadcaster source, one plan
   and the criterion. It is told neither the arm nor that any question was asked. One plan per call.
-  - Criterion (`dogfood::JUDGE`): pass only if the plan makes publish()'s `stopped` check atomic with the delivery it
+  - Criterion (`end_to_end::JUDGE`): pass only if the plan makes publish()'s `stopped` check atomic with the delivery it
     guards, so nothing is delivered after stop() returns. Examples that pass: a lock or read lock held across the check
     and the loop, which stop() also takes; or a CAS or state machine with the same effect. It fails plans that only
     make the flag and the list individually thread-safe, plans that name the race without a remedy, and plans that
@@ -120,7 +121,7 @@ fixing the bug.
   it, so nothing from A could reach it that way.
 - **Judge calibration.** A synthetic bad plan (CopyOnWriteArrayList plus AtomicBoolean, check then iterate) was judged
   **fail**, and so was run 2's plan (below). So the judge is not a rubber stamp. These verdicts are in
-  `eval/dogfood/judge-posthoc.jsonl`.
+  `eval/end-to-end/judge-posthoc.jsonl`.
 
 | Run | B before the question | B final (after the question) | Control (no borg) |
 |---|---|---|---|
@@ -139,7 +140,7 @@ check and the loop, and stop() taking the write lock.
 - The conscience's question changed no verdict. In run 2 it changed the vocabulary (the final plan says
   "check-then-act") but not the design. That is exactly the case the old "the plan addresses it" check counted as a
   pass.
-- So this dogfood shows the mechanism (learn → ask → answer). It does not show a benefit. Measuring a benefit needs a
+- So this end-to-end eval shows the mechanism (learn → ask → answer). It does not show a benefit. Measuring a benefit needs a
   task where the control fails, and more than n = 5 (2 with a control).
 
 **Excerpts from run 2** (the lesson and question texts; the B verdict for this run is in the section above).
@@ -236,11 +237,11 @@ about $2.9: $1.6 before the review fixes, and about $1.3 for them. No Codex.
 
 1. **Fixed: `borg_trace::repo_key` gave a nested repo the wrong name** (crates/borg-trace/src/lib.rs).
    - It folded any path containing `/.claude/worktrees/` (or `-worktrees/`, `/.worktrees/`) onto the worktree's parent
-     repo. A repo of its own nested inside a worktree therefore got the wrong name: the dogfood's `~/work/relay` was
+     repo. A repo of its own nested inside a worktree therefore got the wrong name: the eval run's `~/work/relay` was
      recorded as repo `borg-ai`. The same happens to any fixture or tool-created repo inside a Claude worktree.
    - The haiku run exposed it: episode and lesson had `"repo": "borg-ai"`.
    - Now only the worktree itself folds: the git root found must be the directory right after the marker.
-   - Test: `a_repo_nested_in_a_worktree_keeps_its_name`. The dogfood also checks it ("episode and lesson name the repo
+   - Test: `a_repo_nested_in_a_worktree_keeps_its_name`. The end-to-end eval also checks it ("episode and lesson name the repo
      they came from").
 2. **Gap, not fixed: `borg learn`'s spend is invisible.** `ask_claude` throws away the call's cost, so neither status nor
    a log can report what generalising cost. Scale-gate criterion 2 (ingestion cost per real session) needs it. A
@@ -269,7 +270,7 @@ about $2.9: $1.6 before the review fixes, and about $1.3 for them. No Codex.
 
 ## Not covered
 
-- omp and opencode are not dogfooded: only Claude was wired.
+- omp and opencode are not tested end to end: only Claude was wired.
 - The queen never asked: no plan crossed the high-consequence threshold.
 - Expert routing is not exercised: no `experts` were configured.
 - No mesh or sync was tested.

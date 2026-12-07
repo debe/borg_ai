@@ -6,7 +6,7 @@ __pycache__/
 node_modules/
 .env
 .env.*
-# eval runs and sandboxes write under target/ (target/eval-runs, target/dogfood); eval data and
+# eval runs and sandboxes write under target/ (target/eval-runs, target/end-to-end); eval data and
 # borg's own stores live outside the repo (~/.local/share/borg, ~/.config/borg).
 /crates/borg-web/ui/target
 # Local working files: plans, task notes and scratch probes, never published.
@@ -18,13 +18,13 @@ node_modules/
 # Eval suites and reports are local unless published: each published one is re-included by name, so a
 # new one is published by adding its line here, never by a stray `git add`.
 /eval/*
-!/eval/dogfood/
+!/eval/end-to-end/
 !/eval/regress/
 !/eval/swe-chat/
 !/eval/trap-ledger/
 /reports/*
 !/reports/b0-vanilla-sonnet.md
-!/reports/dogfood-e2e.md
+!/reports/end-to-end.md
 !/reports/regress.md
 !/reports/swe-chat-engineering.md
 !/reports/swe-chat-engineering-transfer.md
