@@ -77,8 +77,22 @@ pub fn extend<'a>(bm25: Vec<&'a Challenge>, ranked: &[String], pool: &'a [Challe
     if k == 0 || ranked.is_empty() {
         return bm25;
     }
-    let have = Names::of(scope_text);
-    let successors = trust::successors(pool);
+    extend_in(bm25, ranked, pool, &Names::of(scope_text), &trust::successors(pool), k)
+}
+
+/// `extend` from what the caller holds that no lesson's wording changes: `have` is
+/// `Names::of(scope_text)`, `successors` is `trust::successors(pool)` (conscience.rs `rank_raw_in`).
+pub fn extend_in<'a>(
+    bm25: Vec<&'a Challenge>,
+    ranked: &[String],
+    pool: &'a [Challenge],
+    have: &Names,
+    successors: &std::collections::HashMap<String, String>,
+    k: usize,
+) -> Vec<&'a Challenge> {
+    if k == 0 || ranked.is_empty() {
+        return bm25;
+    }
     let mut seen: HashSet<&str> = bm25.iter().map(|c| c.id.as_str()).collect();
     let mut out = bm25;
     let mut added = 0;
@@ -87,7 +101,7 @@ pub fn extend<'a>(bm25: Vec<&'a Challenge>, ranked: &[String], pool: &'a [Challe
             break;
         }
         let Some(c) = pool.iter().find(|c| &c.id == id) else { continue };
-        if seen.contains(c.id.as_str()) || !conscience::in_scope(c, &have) || c.dormant || successors.contains_key(&c.id) {
+        if seen.contains(c.id.as_str()) || !conscience::in_scope(c, have) || c.dormant || successors.contains_key(&c.id) {
             continue;
         }
         seen.insert(c.id.as_str());
@@ -101,22 +115,74 @@ pub fn extend<'a>(bm25: Vec<&'a Challenge>, ranked: &[String], pool: &'a [Challe
 /// `scope_text`) extended by the vector index's hits (`extend`). Without vectors (off, no model, no index,
 /// any error) it is exactly BM25's top `n`. Also returns how many lessons the vectors added.
 pub fn shortlist<'a>(lessons: &Path, pool: &'a [Challenge], context: &str, scope_text: &str, n: usize) -> (Vec<&'a Challenge>, usize) {
+    shortlist_in(lessons, pool, &conscience::rank_scoped(pool, context, scope_text), context, scope_text, n)
+}
+
+/// `shortlist` from the BM25 ranking the caller holds: `ranked` is `rank_scoped(pool, context,
+/// scope_text)` (hook.rs `pool` ranks the pool once for the fill and the shortlist).
+pub fn shortlist_in<'a>(
+    lessons: &Path,
+    pool: &'a [Challenge],
+    ranked: &[(f64, &'a Challenge)],
+    context: &str,
+    scope_text: &str,
+    n: usize,
+) -> (Vec<&'a Challenge>, usize) {
     let k = k();
     if !enabled() || k == 0 {
-        return (conscience::select_scoped(pool, context, scope_text, n), 0);
+        return (top(ranked, n), 0);
     }
     // Ask for more than `k`: done, out-of-scope and BM25-listed hits are dropped after the search.
-    let ranked = recall(lessons, &query_tail(context), k + n + OVER_FETCH);
-    shortlist_from(pool, context, scope_text, n, &ranked)
+    let vector = recall(lessons, &query_tail(context), k + n + OVER_FETCH);
+    shortlist_ranked(pool, ranked, scope_text, n, &vector)
 }
 
 /// `shortlist` with the vector index's hits given (`ranked`, lesson ids best first; empty: BM25 alone).
 pub fn shortlist_from<'a>(pool: &'a [Challenge], context: &str, scope_text: &str, n: usize, ranked: &[String]) -> (Vec<&'a Challenge>, usize) {
-    let bm25 = conscience::select_scoped(pool, context, scope_text, n);
+    shortlist_ranked(pool, &conscience::rank_scoped(pool, context, scope_text), scope_text, n, ranked)
+}
+
+/// `shortlist_from` from the BM25 ranking the caller holds: `ranked` is `rank_scoped(pool, context,
+/// scope_text)`, `vector` the vector index's hits (lesson ids, best first).
+pub fn shortlist_ranked<'a>(
+    pool: &'a [Challenge],
+    ranked: &[(f64, &'a Challenge)],
+    scope_text: &str,
+    n: usize,
+    vector: &[String],
+) -> (Vec<&'a Challenge>, usize) {
+    extended(ranked, n, |bm25, k| extend(bm25, vector, pool, scope_text, k))
+}
+
+/// `shortlist_ranked` from what the caller holds that no lesson's wording changes (`extend_in`).
+pub fn shortlist_ranked_in<'a>(
+    pool: &'a [Challenge],
+    ranked: &[(f64, &'a Challenge)],
+    have: &Names,
+    successors: &std::collections::HashMap<String, String>,
+    n: usize,
+    vector: &[String],
+) -> (Vec<&'a Challenge>, usize) {
+    extended(ranked, n, |bm25, k| extend_in(bm25, vector, pool, have, successors, k))
+}
+
+/// `ranked`'s top `n` extended by `extend` (up to `k` vector hits; none with vectors off), and how many
+/// it added.
+fn extended<'a>(
+    ranked: &[(f64, &'a Challenge)],
+    n: usize,
+    extend: impl FnOnce(Vec<&'a Challenge>, usize) -> Vec<&'a Challenge>,
+) -> (Vec<&'a Challenge>, usize) {
+    let bm25 = top(ranked, n);
     let before = bm25.len();
-    let out = extend(bm25, ranked, pool, scope_text, if enabled() { k() } else { 0 });
+    let out = extend(bm25, if enabled() { k() } else { 0 });
     let added = out.len() - before;
     (out, added)
+}
+
+/// The first `n` lessons of `ranked` (`conscience::select_scoped` of the ranking it holds).
+fn top<'a>(ranked: &[(f64, &'a Challenge)], n: usize) -> Vec<&'a Challenge> {
+    ranked.iter().take(n).map(|(_, c)| *c).collect()
 }
 
 /// What the consequence model reads of the work (predict.rs `prompt`): the last `TAIL` characters.

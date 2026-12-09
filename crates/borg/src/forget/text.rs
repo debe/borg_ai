@@ -201,6 +201,23 @@ pub(super) const EXCERPTS: Shape = Shape {
 /// A lesson's cues (cues.rs): derived from the lesson, filled again from it.
 pub(super) const CUES: Shape = Shape { files: "cues.jsonl", fields: &[f(&["cues", "*", "text"])], act: Act::Drop };
 
+/// A lesson's rewordings (variants.rs `Line`): derived from the lesson, asked again from it. The chosen
+/// wording on top and every candidate scored.
+pub(super) const VARIANTS: Shape = Shape {
+    files: "variants.jsonl",
+    fields: &[
+        f(&["question"]),
+        f(&["facets", "*"]),
+        f(&["consequence"]),
+        f(&["why"]),
+        f(&["candidates", "*", "question"]),
+        f(&["candidates", "*", "facets", "*"]),
+        f(&["candidates", "*", "consequence"]),
+        f(&["candidates", "*", "why"]),
+    ],
+    act: Act::Drop,
+};
+
 /// The outcome log (outcome.rs `Outcome`): the judge's reasons and the check's whys, aligned with
 /// `lessons`, and the check's design moves.
 pub(super) const OUTCOMES: Shape = Shape {
@@ -301,12 +318,13 @@ pub(super) const QUARANTINE: Shape = Shape {
 };
 
 /// Every shape, as the dry run lists what was searched (`searched_line`).
-pub(super) const SHAPES: [&Shape; 18] = [
+pub(super) const SHAPES: [&Shape; 19] = [
     &LESSON,
     &EPISODE,
     &CONSTRAINT,
     &EXCERPTS,
     &CUES,
+    &VARIANTS,
     &OUTCOMES,
     &MESSAGES,
     &ABSORBS,

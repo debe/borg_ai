@@ -170,7 +170,7 @@ impl Label {
     /// Does a verdict of kind `next` replace this one? A verdict (changed, ignored, not arisen) replaces
     /// anything; a pending one (unclear, remains) an open or censored mark or another pending one, so
     /// the latest pending verdict shows; a censored mark only an open one.
-    fn yields_to(self, next: Label) -> bool {
+    pub(crate) fn yields_to(self, next: Label) -> bool {
         match next {
             Label::Changed | Label::Ignored | Label::NotArisen => true,
             Label::Unclear | Label::Remains => matches!(self, Label::Open | Label::Censored | Label::Unclear | Label::Remains),

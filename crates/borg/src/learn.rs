@@ -979,9 +979,15 @@ pub fn ask_model(prompt: &str, schema: &Value) -> Option<(Value, Option<f64>)> {
 /// `ask_model`, its `MODEL_CALL` event counted under `purpose` instead of the process's (a learn run's
 /// cues, cues.rs, are `cues`).
 pub fn ask_model_for(purpose: &str, prompt: &str, schema: &Value) -> Option<(Value, Option<f64>)> {
+    ask_model_in(&home(), purpose, prompt, schema)
+}
+
+/// `ask_model_for`, its `MODEL_CALL` event counted in the statistics of the store `store` (`borg memory
+/// reword --store` on a copy: the copy's) instead of the live home's.
+pub fn ask_model_in(store: &Path, purpose: &str, prompt: &str, schema: &Value) -> Option<(Value, Option<f64>)> {
     let started = std::time::Instant::now();
     let answer = call_model(prompt, schema);
-    crate::stats::count(&home(), crate::stats::MODEL_CALL, "", |ev| {
+    crate::stats::count(store, crate::stats::MODEL_CALL, "", |ev| {
         ev.why = purpose.into();
         ev.usd = answer.as_ref().and_then(|(_, c)| *c).unwrap_or(0.0);
         ev.dur_ms = started.elapsed().as_millis() as u64;
@@ -997,7 +1003,8 @@ fn call_model(prompt: &str, schema: &Value) -> Option<(Value, Option<f64>)> {
     crate::runner::structured(&candidates, prompt, schema, learn_timeout())
 }
 
-/// How long one learn-side model call may take (`BORG_LEARN_TIMEOUT_S`, default 300 s): it runs in
+/// How long one learn-side model call may take (`BORG_LEARN_TIMEOUT_S`, default 300 s; the cues', facets'
+/// and `borg memory reword`'s calls too): it runs in
 /// the background, but a hung runner must not keep `borg learn` alive forever.
 pub(crate) fn learn_timeout() -> std::time::Duration {
     std::time::Duration::from_secs(std::env::var("BORG_LEARN_TIMEOUT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(300))

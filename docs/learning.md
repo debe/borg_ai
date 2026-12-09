@@ -308,10 +308,11 @@ writing, so nothing it lists is guaranteed until `--apply`, which plans again.
 
 **Where it goes.** Each file is rewritten in one pass: lines naming an erased id as a whole id go
 (`L4` never matches `L42`). The lessons, episodes, candidates, constraints ratified from the lesson,
-cues, reasoning excerpts, queen questions, inbox and mesh lines. A constraint is checked under its own
+cues, rewordings (`variants.jsonl`), reasoning excerpts, queen questions, inbox and mesh lines. A constraint is checked under its own
 id, so that id is erased with the lesson, and the text logged under it goes too. The outcome log and
 the statistics keep every line, id and count, so the team's numbers do not change; only the judge's
-reasons and the graded whys of the erased lessons are cleared, and the text of a statistics event that
+reasons and the graded whys of the erased lessons are cleared (a delivery's wording hash, `ver`, stays
+as the id does: it gives none of the text back), and the text of a statistics event that
 names an erased id or is an erased episode's own correction, veto or review finding. In session state, a hook's bookkeeping line of ids (`#borg-asked L1,L2`, a queue or cost
 line) carries no text and stays, so the other lessons on it keep their asks. In the state files of an
 erased episode's session, each line that holds its words goes too, since its prompt lines carry no id;
@@ -377,7 +378,7 @@ episode is erased writes no lesson of it: the answer is checked against the eras
 so is an answer whose prompt listed a lesson erased meanwhile (that episode waits for the next run, and
 its session is not settled before). The same holds for the judge's reasons and a check's whys in
 `outcomes.jsonl`, and for the plan of `borg reach`. A `borg learn` run (its candidates and the
-session-end judge too), `borg reach`, `borg cues` and `borg facets` look at the erases again before each
+session-end judge too), `borg reach`, `borg cues`, `borg memory reword` and `borg facets` look at the erases again before each
 model call: once an erase finished, they send the model none of its lessons, `borg learn` none of its
 episodes and no erased lesson among the similar ones it shows with an episode, and the session-end judge
 reads the session's state files again, as the erase left them. Writers of a borg version before the fence take none.
@@ -415,6 +416,7 @@ read by decoding only those fields; nothing else of it is ever searched.
 | `constraints.jsonl` | text |
 | `reasoning.jsonl` | an excerpt's task and proposal and the tasks of the commits it fixed or that fixed it; a link record's decision and fix task and subject |
 | `cues.jsonl` | each cue's text |
+| `variants.jsonl` | a rewording's question, facets, consequence and reason, and each candidate's |
 | `outcomes.jsonl` | the judge's reasons, the check's whys, the check's design moves |
 | `messages.jsonl` | text; a hand-off message's note, brief head and reason |
 | `absorbed.jsonl` | note |

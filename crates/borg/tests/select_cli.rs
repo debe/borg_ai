@@ -184,6 +184,7 @@ fn a_stop_block_logs_its_check_on_the_record_and_on_every_marker() {
     // The ask names its check; delivery says what it did with the decision.
     let asked = of(&root, "asked");
     assert_eq!((asked[0]["channel"].as_str(), asked[0]["check"].as_str()), (Some("stop"), Some(check.as_str())), "{asked:?}");
+    assert!(shown_ver(&asked[0], &["Mdrain"]), "the wording it showed: {asked:?}");
     assert_eq!(routes(&root), [(check, "asked".to_string(), String::new(), vec!["Mdrain".to_string()])]);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -217,6 +218,7 @@ fn a_check_without_a_three_hands_over_free_at_its_propensity_and_logs_what_did_n
     assert!(edits[..at].lines().last().is_some_and(|l| l.starts_with("#borg-work ")), "{edits}");
     let asked = &of(&root, "asked")[0];
     assert_eq!((asked["channel"].as_str(), asked["check"].as_str(), asked["p"].clone()), (Some("queued"), Some(check.as_str()), json!(vec![1.0; shown.len()])));
+    assert!(shown_ver(asked, &shown.iter().map(String::as_str).collect::<Vec<_>>()), "the wordings it showed: {asked}");
     let rest: Vec<String> = long[shown.len()..].to_vec();
     assert_eq!(routes(&root), [(check.clone(), "free".into(), String::new(), shown), (check, "dropped_chars".into(), "budget".into(), rest)]);
     let _ = std::fs::remove_dir_all(root);
@@ -347,6 +349,19 @@ fn a_placebo_is_judged_blind_and_counts_for_nothing() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Whether the `asked` record `asked` names, aligned with `ids`, the wording each was shown in
+/// (`id@vN#hash`, conscience.rs `Challenge::ver`).
+fn shown_ver(asked: &Value, ids: &[&str]) -> bool {
+    let Some(ver) = asked["ver"].as_array() else { return false };
+    ver.len() == ids.len()
+        && ver.iter().zip(ids).all(|(v, id)| {
+            v.as_str()
+                .and_then(|v| v.strip_prefix(&format!("{id}@v")))
+                .and_then(|r| r.split_once('#'))
+                .is_some_and(|(n, h)| n.parse::<u32>().is_ok() && h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+}
+
 #[test]
 fn an_early_delivery_names_its_own_check_on_its_marker_and_record() {
     let root = setup("select-early");
@@ -361,6 +376,7 @@ fn an_early_delivery_names_its_own_check_on_its_marker_and_record() {
     assert!(edits.contains(&format!("#borg-work \n{marker}\n")), "the work so far (none yet) before it: {edits}");
     // Its score as a share of the best on-topic match, for a learned early rule: it is the best.
     assert_eq!(asked["rel"], json!([1.0]), "{asked}");
+    assert!(shown_ver(asked, &["Mdrain"]), "the wording it showed: {asked}");
     let _ = std::fs::remove_dir_all(root);
 }
 

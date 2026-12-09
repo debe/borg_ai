@@ -95,7 +95,13 @@ fn clip(s: &str) -> String {
 /// lesson: its episodes stay on the peer).
 #[must_use]
 pub fn incident(l: &Lesson, episodes: &HashMap<String, learn::Episode>) -> String {
-    match l.episodes.iter().find_map(|e| episodes.get(e).filter(|e| !e.correction.trim().is_empty())) {
+    incident_of(&l.episodes, episodes)
+}
+
+/// `incident` of a lesson that lists the episodes `ids` (a conscience `Challenge`'s, variants.rs).
+#[must_use]
+pub fn incident_of(ids: &[String], episodes: &HashMap<String, learn::Episode>) -> String {
+    match ids.iter().find_map(|e| episodes.get(e).filter(|e| !e.correction.trim().is_empty())) {
         Some(e) => format!("agent's proposal: {}\nengineer's correction: {}", clip(&e.agent), clip(&e.correction)),
         None => "(no incident recorded)".into(),
     }

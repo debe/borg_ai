@@ -524,9 +524,10 @@ All are optional.
 | Variable | Default | Effect |
 |---|---|---|
 | `BORG_LEARN` | on | `off`: record no episodes or outcomes (for eval drones) |
-| `BORG_LEARN_MODEL` | the harness's (Codex: none, see *Model runner*) | Model for `borg learn`, `assimilate`, `reach`, `facets` and `cues` (see *Model runner*); `off`: no model call, episodes and correction candidates wait |
+| `BORG_LEARN_MODEL` | the harness's (Codex: none, see *Model runner*) | Model for `borg learn`, `assimilate`, `reach`, `facets`, `cues` and `memory reword` (see *Model runner*); `off`: no model call, episodes and correction candidates wait |
 | `BORG_CUES` | on | `off`: `borg learn` writes no retrieval cues for the lessons it learned (`borg cues --apply` still does). Cues are logged as a score only and change nothing a drone sees ([The pool log](learning.md#the-pool-log)) |
-| `BORG_LEARN_TIMEOUT_S` | `300` | Time limit of one learning-side model call; the session-end judge's call also stays within twice `BORG_PREDICT_TIMEOUT_S`, so the session lock it holds never reads stale |
+| `BORG_REWORD` | on | `off`: `borg memory reword` asks nothing and writes nothing. Its rewordings (a chosen candidate, or `kept`, with every candidate scored) go to the store's local `variants.jsonl` and change nothing a drone sees; scoring them replays the store at 0 tokens. Its calls use `BORG_LEARN_MODEL` and `BORG_LEARN_TIMEOUT_S`, `--jobs` (default 4) at once; its prompts are sized by the effective length of the judge `BORG_PREDICT_MODEL` picks, measured from the cost lines in `BORG_STATE` (`BORG_END_BUDGET` does not apply) ([commands](commands.md)) |
+| `BORG_LEARN_TIMEOUT_S` | `300` | Time limit of one learning-side model call (`borg memory reword`'s too); the session-end judge's call also stays within twice `BORG_PREDICT_TIMEOUT_S`, so the session lock it holds never reads stale |
 | `BORG_REGRESS` | `links` | [Decision → fix links](#decision--fix-links): `learn` also makes fix links regret episodes (team or private); `off`: no links |
 | `BORG_REGRESS_MIN_AGE` | `2d` | Least age of a decision a fix may link to, by commit times: `2d`, `12h`, `90m`, or seconds |
 | `BORG_REGRESS_TIMEOUT_S` | `10` | Time limit of each git call while linking; `0` makes none, so nothing is linked |

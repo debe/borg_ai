@@ -104,19 +104,55 @@ pub fn line_with(c: &Challenge, correction: Option<&str>) -> String {
     }
 }
 
-/// A line's cost in tokens, estimated at `CHARS_PER_TOKEN` (and the newline).
+/// A line's cost in tokens, estimated at `CHARS_PER_TOKEN` (and the newline): `line`'s length,
+/// counted without building it (`line_chars`), since a check costs every eligible lesson, some twice.
 pub fn cost(c: &Challenge) -> usize {
-    (line(c).chars().count() + 1).div_ceil(CHARS_PER_TOKEN)
+    let correction = (line_format() == Line::A2).then_some(c.correction.as_str());
+    (line_chars(c, correction) + 1).div_ceil(CHARS_PER_TOKEN)
+}
+
+/// What `line_with` puts between a line and the correction, and after it.
+const SAID_OPEN: &str = " | the engineer's correction: \"";
+
+/// `line_with(c, correction)`'s length in characters, without allocating. O(text).
+fn line_chars(c: &Challenge, correction: Option<&str>) -> usize {
+    let flat = |s: &str, n: usize| {
+        let m = flat_chars(s);
+        if m > n { n + 1 } else { m }
+    };
+    let mut chars = c.id.chars().count() + 3 + flat(&c.question, QUESTION_CHARS);
+    if !c.consequence.trim().is_empty() {
+        chars += 4 + flat(&c.consequence, CONSEQUENCE_CHARS);
+    }
+    match correction.map(flat_chars).filter(|&w| w > 0) {
+        Some(said) => chars + SAID_OPEN.chars().count() + said + 1,
+        None => chars,
+    }
+}
+
+/// The characters of `s`'s words joined by single spaces (`line_with`'s `words`).
+fn flat_chars(s: &str) -> usize {
+    let (chars, words) = s.split_whitespace().fold((0, 0), |(chars, words), w| (chars + w.chars().count(), words + 1usize));
+    chars + words.saturating_sub(1)
 }
 
 /// The lessons of `pool` the Stop path allows, in store order. `ranked` is `rank_scoped` over the same
 /// pool and context: a dormant lesson stays only if it ranks there (a strong match).
 pub fn eligible<'a>(pool: &'a [Challenge], ranked: &[(f64, &'a Challenge)], scope_text: &str) -> Vec<&'a Challenge> {
-    let have = Names::of(scope_text);
-    let successors = crate::trust::successors(pool);
+    eligible_in(pool, ranked, &Names::of(scope_text), &crate::trust::successors(pool))
+}
+
+/// `eligible` from what the caller holds that no lesson's wording changes: `have` is
+/// `Names::of(scope_text)`, `successors` is `trust::successors(pool)` (conscience.rs `rank_raw_in`).
+pub fn eligible_in<'a>(
+    pool: &'a [Challenge],
+    ranked: &[(f64, &'a Challenge)],
+    have: &Names,
+    successors: &std::collections::HashMap<String, String>,
+) -> Vec<&'a Challenge> {
     let recalled: HashSet<&str> = ranked.iter().map(|(_, c)| c.id.as_str()).collect();
     pool.iter()
-        .filter(|c| !c.off_system && conscience::in_scope(c, &have) && !successors.contains_key(&c.id))
+        .filter(|c| !c.off_system && conscience::in_scope(c, have) && !successors.contains_key(&c.id))
         .filter(|c| !c.dormant || recalled.contains(c.id.as_str()))
         .collect()
 }
@@ -156,6 +192,18 @@ pub fn select_filled<'a>(
     shortlist: impl FnOnce() -> Vec<&'a Challenge>,
     ranked: &[(f64, &'a Challenge)],
     tokens: usize,
+) -> Filled<'a> {
+    select_filled_with(eligible, shortlist, ranked, tokens, &cost)
+}
+
+/// `select_filled` with each lesson's line cost from `cost` (`cost` itself, or what a caller holds of
+/// it: wording_replay.rs keeps each lesson's).
+pub fn select_filled_with<'a>(
+    eligible: Vec<&'a Challenge>,
+    shortlist: impl FnOnce() -> Vec<&'a Challenge>,
+    ranked: &[(f64, &'a Challenge)],
+    tokens: usize,
+    cost: &dyn Fn(&Challenge) -> usize,
 ) -> Filled<'a> {
     let allowed: HashSet<&str> = eligible.iter().map(|c| c.id.as_str()).collect();
     let mut rest: Vec<&Challenge> = eligible.clone();
@@ -227,6 +275,12 @@ pub fn tail_k(costs: &[usize], s: f64, tokens: usize) -> usize {
 /// Nothing, at chance 0, when nothing was dropped.
 #[must_use]
 pub fn tail<'a>(dropped: &[&'a Challenge], seed: u64, s: f64, tokens: usize) -> (Vec<(usize, &'a Challenge)>, f64) {
+    tail_with(dropped, seed, s, tokens, &cost)
+}
+
+/// `tail` with each lesson's line cost from `cost` (`select_filled_with`).
+#[must_use]
+pub fn tail_with<'a>(dropped: &[&'a Challenge], seed: u64, s: f64, tokens: usize, cost: &dyn Fn(&Challenge) -> usize) -> (Vec<(usize, &'a Challenge)>, f64) {
     let costs: Vec<usize> = dropped.iter().map(|c| cost(c)).collect();
     let (n, k) = (dropped.len(), tail_k(&costs, s, tokens));
     if k == 0 {
@@ -306,16 +360,29 @@ pub fn explore<'a>(
     s: f64,
     seed: u64,
 ) -> Explored<'a> {
+    explore_with(eligible, shortlist, ranked, tokens, s, seed, &cost)
+}
+
+/// `explore` with each lesson's line cost from `cost` (`select_filled_with`).
+pub fn explore_with<'a>(
+    eligible: Vec<&'a Challenge>,
+    shortlist: impl FnOnce() -> Vec<&'a Challenge>,
+    ranked: &[(f64, &'a Challenge)],
+    tokens: usize,
+    s: f64,
+    seed: u64,
+    cost: &dyn Fn(&Challenge) -> usize,
+) -> Explored<'a> {
     let fits = eligible.iter().map(|c| cost(c)).sum::<usize>() <= tokens;
     let prefix = if fits { tokens } else { ((1.0 - s) * tokens as f64).floor() as usize };
-    let filled = select_filled(eligible, shortlist, ranked, prefix);
+    let filled = select_filled_with(eligible, shortlist, ranked, prefix, cost);
     let at = filled.order.len();
     let used: usize = filled.order.iter().map(|c| cost(c)).sum();
     let window = tokens.saturating_sub(used);
     let costs: Vec<usize> = filled.dropped.iter().map(|c| cost(c)).collect();
     let tau = greedy(&costs, window);
     let b_seed = seed ^ u64::from_be_bytes(*b"boundary");
-    let (drawn, pt) = if at == 0 { (Vec::new(), 0.0) } else { tail(&filled.dropped, seed, s, tokens) };
+    let (drawn, pt) = if at == 0 { (Vec::new(), 0.0) } else { tail_with(&filled.dropped, seed, s, tokens, cost) };
     let mut boundary = draw_boundary(&costs, &drawn.iter().map(|(i, _)| *i).collect::<Vec<_>>(), window, tau, b_seed);
     let pt = if drawn.is_empty() { 0.0 } else { pt };
     let k = drawn.len();
@@ -419,6 +486,32 @@ mod tests {
 
     fn ids(v: &[&Challenge]) -> Vec<String> {
         v.iter().map(|c| c.id.clone()).collect()
+    }
+
+    #[test]
+    fn line_chars_counts_exactly_the_line_line_with_builds() {
+        let texts = [
+            String::new(),
+            " \t\n ".into(),
+            "Q?".into(),
+            "  two   spaces\tand\ttabs\n\nand lines  ".into(),
+            "nbsp\u{a0}and\u{3000}ideographic space".into(),
+            "äöü ß — 日本語 ✓".repeat(20),
+            "x".repeat(QUESTION_CHARS - 1),
+            "x".repeat(QUESTION_CHARS),
+            "x".repeat(QUESTION_CHARS + 1),
+            format!("{} {}", "y".repeat(CONSEQUENCE_CHARS - 1), "z"),
+            "é".repeat(CONSEQUENCE_CHARS + 1),
+            format!("w {}", "v ".repeat(400)),
+        ];
+        for q in &texts {
+            for c in &texts {
+                for said in [None, Some(""), Some("  "), Some(q.as_str()), Some(c.as_str())] {
+                    let l = Challenge { id: "lesson-ü1".into(), question: q.clone(), consequence: c.clone(), ..Default::default() };
+                    assert_eq!(line_chars(&l, said), line_with(&l, said).chars().count(), "{q:?} {c:?} {said:?}");
+                }
+            }
+        }
     }
 
     #[test]

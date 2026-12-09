@@ -377,6 +377,13 @@ pub struct Outcome {
     /// no score gates it; empty when no plain lesson was on topic to scale by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rel: Vec<f64>,
+    /// `asked`: per lesson (aligned with `lessons`), the stored wording it was delivered at (conscience.rs
+    /// `Challenge::ver`: `id@vN#hash`, pools.rs `ver`'s form), so a verdict, which joins its `asked` record
+    /// by session, check and lesson, knows which version of a lesson it judged. Empty in records from
+    /// before 0.14.1. Local: `share` copies it not. Like the id, it stays through an erase (forget.rs):
+    /// the hash is of the whole stored text and gives none of it back, as in `pools.jsonl`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ver: Vec<String>,
     /// A delivery's actual route for every lesson of the record (one of `ROUTES`), and why: a drop's
     /// cause, or why a delivered lesson stayed unjudged (no later call, the judge's slots, its tries);
     /// on `graded`, why its check fell back to the fixed rule (`DECIDED_BUSY`, `DECIDED_NO_LOCK`,
@@ -968,6 +975,8 @@ pub(crate) struct OutcomeRef<'a> {
     _pt: f64,
     #[serde(default, rename = "rel")]
     _rel: Each<f64>,
+    #[serde(default, rename = "ver")]
+    _ver: Each<Str>,
     #[serde(default, rename = "route")]
     _route: Str,
     #[serde(default, rename = "reason")]
@@ -2072,7 +2081,7 @@ mod tests {
         };
         let delivered = Outcome { check: "0123456789ab".into(), route: ROUTE_DROPPED_CHARS.into(), reason: "budget".into(), ..o(ASKED, "s", &["B"], 6) };
         let judged = Outcome { check: "0123456789ab".into(), judge: 2, stripped: true, ..o(CHANGED, "s", &["A"], 7) };
-        let early = Outcome { channel: "early".into(), rel: vec![0.75], ..o(ASKED, "s", &["D"], 8) };
+        let early = Outcome { channel: "early".into(), rel: vec![0.75], ver: vec!["D@v2#00aa".into()], ..o(ASKED, "s", &["D"], 8) };
         // Shareable kinds carrying every per-check field, so `share` is put to the test on each.
         let carried = Outcome { nofree: g.nofree.clone(), xk: g.xk, xs: g.xs, tail: g.tail.clone(), pt: g.pt, rel: vec![0.75], ..judged.clone() };
         for x in [&g, &delivered, &judged, &early, &carried] {
@@ -2084,13 +2093,37 @@ mod tests {
         assert!(share(&g, "n1").is_none(), "graded stays local");
         for x in [&delivered, &judged, &early, &carried] {
             let shared = serde_json::to_string(&share(x, "n1").unwrap()).unwrap();
-            for field in
-                ["check", "0123456789ab", "route", "reason", "judge", "stripped", "nofree", "N9", "xk", "xs", "tail", "T9", "pt", "0.125", "rel", "0.75"]
-            {
+            for field in [
+                "check",
+                "0123456789ab",
+                "route",
+                "reason",
+                "judge",
+                "stripped",
+                "nofree",
+                "N9",
+                "xk",
+                "xs",
+                "tail",
+                "T9",
+                "pt",
+                "0.125",
+                "rel",
+                "0.75",
+                "ver",
+                "00aa",
+            ] {
                 assert!(!shared.contains(field), "{field}: {shared}");
             }
         }
         assert!(ROUTES.iter().all(|r| !r.is_empty() && !r.contains(' ')), "one word each");
+    }
+
+    #[test]
+    fn an_older_asked_record_reads_and_writes_without_its_wording() {
+        let old = serde_json::to_string(&o(ASKED, "s", &["A"], 5)).unwrap();
+        assert!(!old.contains("ver"), "a record without it writes the line an older binary wrote");
+        assert!(serde_json::from_str::<Outcome>(&old).unwrap().ver.is_empty(), "an older line reads with none");
     }
 
     #[test]
@@ -2401,6 +2434,8 @@ mod tests {
             with(r#""psi":true"#),
             with(r#""pw":[true]"#),
             with(r#""pw":[1e400]"#),
+            with(r#""ver":[1]"#),
+            with(r#""ver":"L1@v1#00""#),
             // Wrong types and missing fields among those a fold reads, and the required `repo`.
             a.replace(r#""ms":7"#, r#""ms":7.5"#),
             a.replace(r#""ms":7"#, r#""ms":9223372036854775808"#),

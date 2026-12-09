@@ -20,9 +20,12 @@
 //!   reasons, a hook's answer and the statistics about it name that id, never the lesson's. A constraint
 //!   asked for by that id is erased alone, its lesson staying (that lesson may never have reached here).
 //! - `reasoning.jsonl`: the excerpts naming an erased episode (`episodes`). `cues.jsonl`: the lessons' cues.
+//!   `variants.jsonl`: the lessons' rewordings (variants.rs), variants and voids.
 //! - `outcomes.jsonl`: every line stays, with its ids and counts (the engineer's decision: verdicts stay
 //!   under the opaque lesson id). Only the judge's `reasons` and the check's `whys` aligned with an erased
-//!   lesson are cleared; that line alone is written anew, its other fields keeping their bytes.
+//!   lesson are cleared; that line alone is written anew, its other fields keeping their bytes. An `asked`
+//!   record's `ver` (`id@vN#hash`) stays as the id does: the hash is of the whole stored text and gives
+//!   none of it back, as in `pools.jsonl`, which no rule here changes.
 //! - `queen/queue.jsonl`, `steer/inbox.jsonl`, `mesh/quarantine.jsonl`, `mesh/directives.jsonl`: every
 //!   line that names an erased id as a whole token (`names`). In the queen's queue also the question,
 //!   asked and answered, that an erased lesson written from a queen answer (`queen-<decision key>`) came
@@ -72,7 +75,8 @@
 //! put text in, by path (a lesson's question, situations, consequence, history, overrides, facets, scope
 //! and decision question; an episode's task, agent, correction, refused tool call and regret; a
 //! constraint's, message's or directive's text and a hand-off event's note, brief head and why; a
-//! reasoning excerpt's task and proposal and its links' tasks and subjects; a cue's text; an outcome's
+//! reasoning excerpt's task and proposal and its links' tasks and subjects; a cue's text; a rewording's question,
+//! facets, consequence and why, its candidates' too; an outcome's
 //! reasons, whys and moves; an absorb's note; a queen question's question, options, default, evidence,
 //! answer, dismissal and payload; a statistics event's text, and its `why` for a queen dismissal or a
 //! review finding; a presence record's prompt; a hand-off log's note, brief head and why; a fence's
@@ -166,7 +170,7 @@
 //! its constraints (a line received or imported again is never delivered), `assimilate_dir.rs`'s import,
 //! the reasoning excerpts notes.rs `attach` reads from a session's state files before it writes their git
 //! notes (`append_reasoning`: one naming an erased episode is not appended), and the paths that call a
-//! model on what they read before (cues.rs `fill`, facets.rs, learn.rs `learn_unlocked`, `borg reach`'s
+//! model on what they read before (cues.rs `fill`, variants.rs `fill`, facets.rs, learn.rs `learn_unlocked`, `borg reach`'s
 //! plan, reach.rs `save_plan`, and every outcome line with the judge's reasons or a check's whys,
 //! outcome.rs `append_uncounted`, which the hooks' judge and checks write through): an answer for a
 //! lesson or episode erased while the model ran is not written, or for an outcome line written without
@@ -174,7 +178,7 @@
 //! erase runs between the look and the write (learn.rs also refuses an answer whose prompt listed a lesson
 //! erased meanwhile). The runs that call a model once per item of a list made at their start (`borg
 //! learn`'s episodes and its candidates' batches, the session-end judge's batches, hook.rs
-//! `judge_session`, `borg reach`'s classification, reach.rs `classify`, the cues, the facets) also look at
+//! `judge_session`, `borg reach`'s classification, reach.rs `classify`, the cues, the rewordings, the facets) also look at
 //! the erases before each call: an episode or lesson an erase took is not sent, nor listed among `borg
 //! learn`'s similar lessons, after that erase finished, and the session-end judge reads the session's
 //! state again, under the fence, once an erase came since it read it. A recapture matches by id, by
@@ -322,7 +326,7 @@
 //! episode files twice (the erased episodes' keys and words, then the rule) and the constraints twice
 //! (the ids ratified from an erased lesson or asked for as their own, then the rule); a line of the
 //! lessons and episodes is parsed whole only when its id is erased. The files a rule cannot change are
-//! not passed: the lessons, cues, constraints and outcome log when no lesson is erased, the episode files
+//! not passed: the lessons, cues, rewordings, constraints and outcome log when no lesson is erased, the episode files
 //! and the reasoning when no episode is (nor read for keys), the origin records when no synced line is
 //! removed, and the team outcomes, the messages and the absorbs unless an erase names a hash or a phrase
 //! is searched for; a line of the outcome log is parsed only when it names an erased lesson. A line of a
@@ -354,7 +358,7 @@
 //! when there is none; a plan reads it once. [`uncarried`] reads `mesh/versions.json` and, only when a member
 //! is on an older protocol, `erased.jsonl` once; a node looks for erases to apply after each session
 //! through `Erased::current`. A guarded write (outcome.rs `append_uncounted`, `borg
-//! learn`'s lessons, the cues and facets) looks through `Erased::current`: two stats, and the pass again
+//! learn`'s lessons, the cues, rewordings and facets) looks through `Erased::current`: two stats, and the pass again
 //! only when one of them changed. While `erasing.json` exists, each look at it (`pending`, which
 //! `--apply` takes twice) scans `erased.jsonl` once more for its record (`recorded`), and `--apply` scans
 //! it once more after appending its record, to see it read back before `erasing.json` goes.
@@ -616,8 +620,9 @@ fn team_of(line: &str, now: i64) -> Option<RecordRef<'_>> {
     })
 }
 
-/// What every erase of a store reached, read once (`erased.jsonl` and an erase in progress).
-#[derive(Debug, Default, Clone)]
+/// What every erase of a store reached, read once (`erased.jsonl` and an erase in progress). Two reads
+/// are equal when they found the same erases (variants.rs compares them so).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Erased {
     /// Erased lesson and episode ids. Keyed by std's `SipHash`: in a later release these strings arrive
     /// from peers, who could choose ids that collide under `FxHash` (facts.rs `Fx`).
@@ -1247,8 +1252,10 @@ fn is_tmp(path: &Path) -> bool {
 /// temporary file beside any of them is deleted (`Rule::Leftover`). Each with what `--text` searches of
 /// it (text.rs).
 fn targets(home: &Path) -> Vec<Target> {
-    use text::{ABSORBS, CONSTRAINT, CUES, DIRECTIVES, EPISODE, EXCERPTS, FENCES, HANDOFFS, LESSON, MESSAGES, OUTCOMES, PRESENCE, QUARANTINE, QUEUE, STATS};
-    let top: [(&str, Rule, bool, Searched); 12] = [
+    use text::{
+        ABSORBS, CONSTRAINT, CUES, DIRECTIVES, EPISODE, EXCERPTS, FENCES, HANDOFFS, LESSON, MESSAGES, OUTCOMES, PRESENCE, QUARANTINE, QUEUE, STATS, VARIANTS,
+    };
+    let top: [(&str, Rule, bool, Searched); 13] = [
         (LESSONS, Rule::Lessons, true, Searched::Json(&LESSON)),
         (crate::reach::PERSONAL_FILE, Rule::Lessons, false, Searched::Json(&LESSON)),
         ("episodes.jsonl", Rule::Episodes, false, Searched::Json(&EPISODE)),
@@ -1257,6 +1264,7 @@ fn targets(home: &Path) -> Vec<Target> {
         (crate::veto::FILE, Rule::Constraints, true, Searched::Json(&CONSTRAINT)),
         (REASONING, Rule::Reasoning, true, Searched::Json(&EXCERPTS)),
         ("cues.jsonl", Rule::Cues, false, Searched::Json(&CUES)),
+        (crate::variants::FILE, Rule::Cues, false, Searched::Json(&VARIANTS)),
         ("outcomes.jsonl", Rule::Outcomes, false, Searched::Json(&OUTCOMES)),
         (crate::outcome::TEAM_FILE, Rule::Plain, true, Searched::None),
         (crate::msg::FILE, Rule::Messages, true, Searched::Json(&MESSAGES)),
@@ -4023,6 +4031,9 @@ mod tests {
                 "whys": [KEEP, format!("about {SECRET}")], "moves": ["edit"]})
                 .to_string(),
                 serde_json::json!({"kind": "asked", "session": "s3", "lessons": ["Lkeep"], "ms": 6, "repo": "app"}).to_string(),
+                serde_json::json!({"kind": "asked", "session": "s3", "lessons": ["Lsec", "Lkeep"], "ms": 7, "repo": "app",
+                "ver": ["Lsec@v2#00aa", "Lkeep@v1#00bb"]})
+                .to_string(),
             ],
         );
         put(
@@ -4094,8 +4105,14 @@ mod tests {
         // Outcomes: every line, id and count stays; only the erased lesson's text goes.
         let outcomes = std::fs::read_to_string(home.join("outcomes.jsonl")).unwrap();
         let lines: Vec<&str> = outcomes.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert!(lines[0].contains(r#""lessons":["Lsec","Lkeep"]"#) && lines[0].contains(r#""reasons":["","prefer small commits applied"]"#), "{}", lines[0]);
+        assert_eq!(
+            lines[3],
+            serde_json::json!({"kind": "asked", "session": "s3", "lessons": ["Lsec", "Lkeep"], "ms": 7, "repo": "app", "ver": ["Lsec@v2#00aa", "Lkeep@v1#00bb"]})
+                .to_string(),
+            "a wording hash stays, as the id does"
+        );
         assert!(lines[0].contains(r#""future_field":1.5"#), "unknown fields keep their bytes");
         assert!(lines[1].contains(r#""whys":["prefer small commits",""]"#), "{}", lines[1]);
         assert_eq!(lines[2], serde_json::json!({"kind": "asked", "session": "s3", "lessons": ["Lkeep"], "ms": 6, "repo": "app"}).to_string());
@@ -4124,6 +4141,29 @@ mod tests {
         assert!(again.is_empty(), "{again:?}");
         assert_eq!(snapshot(&home), after, "a second apply is a no-op");
         assert_eq!(plan(&home, &["nope"]).unknown, ["nope"]);
+    }
+
+    /// A lesson's rewordings (variants.rs) go with it by id, its variants, `kept` lines (their candidates'
+    /// text with them) and voids alike, whatever wording they rewrote; the other lesson's stay byte for
+    /// byte.
+    #[test]
+    fn an_erase_takes_the_lessons_rewordings() {
+        let home = store("variants");
+        let variant = |id: &str, q: &str| {
+            serde_json::json!({"id": id, "base": format!("{id}@v1#00aa"), "question": q, "consequence": "c", "why": "w", "ms": 3, "model": "m", "usd": 0.0})
+                .to_string()
+        };
+        let void = serde_json::json!({"id": "Lsec", "base": "Lsec@v2#00bb", "ms": 4, "model": "m", "usd": 0.0, "void": "paraphrase"}).to_string();
+        let kept = serde_json::json!({"id": "Lsec", "base": "Lsec@v2#00bb", "ms": 5, "model": "m", "usd": 0.0, "void": "kept",
+            "candidates": [{"direction": "narrow", "question": "q", "facets": [format!("{SECRET} rotation")], "consequence": "c", "why": "w"}]})
+        .to_string();
+        let file = home.join(crate::variants::FILE);
+        put(&file, &[variant("Lsec", &format!("Before a deploy, is {SECRET} kept out?")), void, kept, variant("Lkeep", KEEP)]);
+        let shown = plan(&home, &["Lsec"]).describe("default").join("\n");
+        assert!(shown.contains("variants.jsonl: remove 3 line(s)"), "{shown}");
+        apply(&home, &["Lsec"], "ann@example.com", 99).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{}\n", variant("Lkeep", KEEP)));
+        assert_eq!(holding(&home, SECRET), Vec::<PathBuf>::new(), "no byte of the text is left");
     }
 
     /// The guards: the erased episode is held (by id, and by session and words for a recapture under
@@ -6134,6 +6174,32 @@ mod tests {
             ],
         );
         plant(home.join("cues.jsonl"), vec![json!({"id": "Lk0", "version": 1, "key": "k", "cues": [{"kind": "prompt", "text": t()}], "ms": 3}).to_string()]);
+        let variant = |key: &str| {
+            let mut v = json!({"id": "Lk0", "base": "Lk0@v1#00aa", "question": "q", "facets": ["f"], "consequence": "c", "why": "w", "ms": 3, "model": "m",
+                "usd": 0.0, "chosen": 0, "direction": "narrow",
+                "candidates": [{"direction": "narrow", "question": "q", "facets": ["f"], "consequence": "c", "why": "w", "score": {}}]});
+            v[key] = if key == "facets" { json!(["f", t()]) } else { t().into() };
+            v.to_string()
+        };
+        // A candidate of a `kept` line: its question, a facet, its consequence, its why.
+        let kept = |key: &str| {
+            let mut c = json!({"direction": "broaden", "question": "q", "facets": ["f"], "consequence": "c", "why": "w", "score": {}});
+            c[key] = if key == "facets" { json!(["f", t()]) } else { t().into() };
+            json!({"id": "Lk0", "base": "Lk0@v1#00aa", "ms": 3, "model": "m", "usd": 0.0, "void": "kept", "candidates": [c]}).to_string()
+        };
+        plant(
+            home.join(crate::variants::FILE),
+            vec![
+                variant("question"),
+                variant("facets"),
+                variant("consequence"),
+                variant("why"),
+                kept("question"),
+                kept("facets"),
+                kept("consequence"),
+                kept("why"),
+            ],
+        );
         plant(
             outcomes.clone(),
             vec![

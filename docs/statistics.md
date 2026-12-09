@@ -247,7 +247,11 @@ before it (no channel; it is counted as the `veto` event, not as an outcome kind
 and `graded` records also carry `p`, each lesson's probability of being asked under the policy in force,
 for off-policy evaluation (for an early delivery, the share of the session's draws that deliver it; for
 a queued hand-over, the routing check's `pf`). An early delivery's `asked` record also carries `rel`,
-each lesson's score as a share of the best on-topic match, for a learned early rule.
+each lesson's score as a share of the best on-topic match, for a learned early rule. Since 0.14.1 every
+`asked` record also carries `ver`, the stored wording each lesson was delivered at (`id@vN#hash`, the
+hash over its question, situations and consequence at that version), so a verdict, joined to its
+`asked` record by session, check and lesson, knows which version of the lesson it judged. It stays
+local, like the selection records, and an erase keeps it as it keeps the id.
 
 **Selection records** (local, never in the team file). A `graded` record is one model call of a check,
 also one that found nothing applying: its `check` id, the `policy` (`fixed`, `cap`, `attention` or

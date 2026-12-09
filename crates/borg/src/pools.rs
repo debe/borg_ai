@@ -317,7 +317,7 @@ pub fn pooled(rows: &Rows, c: &Check) -> Pooled {
         pt: rows.pt,
         moves_from: moves.map(|(check, _)| check),
         ids: rows.rows.iter().map(|l| l.id.clone()).collect(),
-        ver: rows.rows.iter().map(|l| format!("{}@v{}#{}", l.id, l.version, crate::cues::key(&l.question, &l.situations, &l.consequence))).collect(),
+        ver: rows.rows.iter().map(|l| l.ver()).collect(),
         role: rows.role.clone(),
         pb: opt(rows.pb.clone()),
         pi: rows.pi.iter().map(|x| r4(*x)).collect(),

@@ -101,6 +101,10 @@ pub const GROUPS: &[(&str, &[Command])] = &[
                         "erase lessons and episodes for good (a dry run without --apply); a team collective's members erase the team's too",
                     ),
                     ("forget --text PHRASE|- [--apply]", "erase everything holding a phrase (- reads it from stdin)"),
+                    (
+                        "reword [--apply] [--before MS] [--store DIR] [--dir DIR] [--copied-from DIR] [--jobs N]",
+                        "candidate wordings of too-broad lessons, scored by the replay; a winner into variants.jsonl (a dry run without --apply)",
+                    ),
                 ],
                 crate::memory_export::SUBS,
                 crate::memory_export::FLAGS,
@@ -227,6 +231,15 @@ pub const DEBUG: &[Command] = &[
     },
     cmd("vectors", &[("--query [--store LESSONS]", "the vector shortlist for a context on stdin")], &[], &["--query", "--store"]),
     cmd("ope", &[("[--dir DIR | --file FILE] [--json]", "off-policy estimates of the belief's hand-set weights")], &[], &["--dir", "--file", "--json"]),
+    cmd(
+        "wording",
+        &[(
+            "--store DIR [--before MS] [--copied-from DIR] [--store DIR ...] [--json]",
+            "tier 1 of the rewording test: the ranking replayed with each lesson's rewrite",
+        )],
+        &[],
+        &["--store", "--before", "--copied-from", "--json"],
+    ),
     cmd(
         "select",
         &[(

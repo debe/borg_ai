@@ -1,6 +1,7 @@
 //! The judge's effective length (0.7.6): the largest prompt the consequence model still judges about as
 //! well as a short one, measured per model on its own task from the judge's cost lines, and the
-//! session-end judge's prompt budget from it (hook.rs `end_budget`).
+//! session-end judge's prompt budget from it (hook.rs `end_budget`). `borg memory reword` sizes its prompts by
+//! the same length (variants.rs `budget`: the judge `BORG_PREDICT_MODEL` picks, the cost lines of `BORG_STATE`).
 //!
 //! **Definition** (NoLiMa, ICML 2025, arXiv 2502.05167: a model's effective length is the longest
 //! context at which it keeps at least 85% of its short-context score). The score here is the judge's

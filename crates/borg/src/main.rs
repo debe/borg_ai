@@ -265,6 +265,7 @@ fn debug_cmd(args: &[&str]) {
         ["vectors", rest @ ..] if rest.contains(&"--query") => std::process::exit(borg::vectors::main(rest)),
         ["ope", rest @ ..] => std::process::exit(borg::ope::main(rest)),
         ["select", rest @ ..] => std::process::exit(borg::select::replay::main(rest)),
+        ["wording", rest @ ..] => std::process::exit(borg::wording_replay::main(rest)),
         [] | ["help" | "-h" | "--help"] => print!("{}", help(atty(std::io::stdout()), true)),
         _ => {
             eprint!("{}", help(atty(std::io::stderr()), true));
@@ -305,7 +306,7 @@ fn main() {
         }
         ["vectors", rest @ ..] => std::process::exit(borg::vectors::main(rest)),
         ["debug", rest @ ..] => debug_cmd(rest),
-        // `borg memory export|absorb|release|forget` (memory_export.rs, forget.rs); `borg debug memory` is the memory view.
+        // `borg memory export|absorb|release|forget|reword` (memory_export.rs, forget.rs, variants.rs); `borg debug memory` is the memory view.
         ["memory", rest @ ..] => std::process::exit(borg::memory_export::main(rest)),
         ["setup", rest @ ..] => std::process::exit(borg::install::setup::main(rest)),
         ["completions", rest @ ..] => std::process::exit(borg::completions::main(rest)),

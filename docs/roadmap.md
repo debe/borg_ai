@@ -206,6 +206,52 @@ ask).
 
 - The replay's cold start grows about quadratically with sessions.
 
+## Lesson wording: what a lesson says
+
+Selection is learned; the wording of a lesson never was. One fixed prompt writes it, and only merges
+reword it. Since 0.14.1 every `asked` record carries the wording it delivered (`ver`).
+
+**Measured (2026-12-08, offline):**
+- **About 1 judged lesson in 5 is too broad.** It is delivered on every channel where its point never
+  comes up, more often than chance allows.
+- **Too broad costs most in early delivery.** "Never came up" verdicts: early 83%, live and queued about
+  50%, the blocking turn end about 1%.
+- **A one-shot rewrite of the too-broad lessons failed the offline replay.** It cut deliveries where the
+  point never came up (−0.24) but lost too many where it did (−0.11, lower bound −0.19 against a −0.10
+  bar). The rewrites generalised instead of narrowing and dropped the rare words the useful cases
+  matched on.
+- **The replay** (`borg debug wording`) reproduces past early and live deliveries at 0.84–0.99 within the
+  last 28 days. Queued is reproduced at 0.52–0.72, and older sessions are not reproducible.
+
+**Attempt 2 (run 2026-12-09; readout pending).**
+- **The method:**
+  - Several candidates per too-broad lesson: narrower, broader, or other trigger words, rewriting
+    question and facets together.
+  - Each is scored by the replay on the 28 days before the run, on channels it reproduces.
+  - The original stays unless a candidate loses no useful delivery and cuts a useless one.
+- **The run, on two stores:**
+  - 59 lessons were flagged. 39 had no evidence: the replay never delivers them where their point came
+    up, so they are not asked.
+  - 20 were asked for $0.44 in all.
+  - A candidate won for 6 (narrow 3, broaden 2, re-term 1); 14 kept their wording; 0% void.
+- **The test** is on sessions after the run, at 117 labelled deliveries or on 2027-01-20.
+
+**Ideas from world-model research, and their status:**
+
+| Idea | Use here | Status |
+|---|---|---|
+| Configurator (LeCun, *A Path Towards Autonomous Machine Intelligence*) | a derivation prompt learned per knowledge area | waits for a rewrite that passes; two areas are weak as a whole |
+| Counterfactual world models | a randomised old-vs-new arm to prove a rewording helps | served offline by the replay for now; a live arm only after an offline pass |
+| Violation of expectation (surprise) | when to derive a lesson: when existing lessons failed to predict a correction | measured: surprise-born lessons come up less (.32 vs .41) but change the work more (.74 vs .51); no slice yet |
+| H-JEPA, hierarchical planning | plan-level lessons early, edit-level lessons at the turn end | measured: early comes up .14 but changes the work .77 when it does; attempt 2 reports a 0-token "no early delivery" probe |
+| VICReg / LeJEPA collapse | whitening the lesson vectors | failed: r@10 −0.044 |
+| Value-guided planning | — | parked: too few positives |
+| LLM-JEPA, VL-JEPA, PLDM, LeWorldModel, Causal-JEPA | — | not applicable: no model is trained here, or they are about vision and robotics |
+
+**Too narrow** (a lesson not delivered where its concern recurred) cannot be diagnosed yet. Too few
+replayable cases exist, and nothing records when a lesson version was learned. Recording that learn
+time comes first.
+
 ## Messages and the mesh
 
 - **The two-node simulation covers more of the sync.** `crates/borg-mesh/tests/two_nodes_cli.rs` runs

@@ -430,8 +430,9 @@ fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
     h
 }
 
-/// The regularised incomplete beta function I_x(a, b): the Beta(a, b) CDF at x.
-fn beta_cdf(a: f64, b: f64, x: f64) -> f64 {
+/// The regularised incomplete beta function I_x(a, b): the Beta(a, b) CDF at x (variants.rs's flag
+/// rule reads it too).
+pub(crate) fn beta_cdf(a: f64, b: f64, x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -466,20 +467,23 @@ pub fn interval(a: f64, b: f64, level: f64) -> (f64, f64) {
 // ---------------------------------------------------------------- the command
 
 /// `borg memory`'s subcommands and flags (completions.rs).
-pub const SUBS: &[&str] = &["export", "absorb", "release", "forget"];
-pub const FLAGS: &[&str] = &["--json", "--dir", "--absorbed", "--since", "--note", "--apply", "--text"];
+pub const SUBS: &[&str] = &["export", "absorb", "release", "forget", "reword"];
+pub const FLAGS: &[&str] = &["--json", "--dir", "--absorbed", "--since", "--note", "--apply", "--text", "--before", "--store", "--copied-from", "--jobs"];
 
 const USAGE: &str = "usage: borg memory export [--json] [--dir DIR] [--absorbed] [--since YYYY-MM-DD]
        borg memory absorb <id>... [--note TEXT] [--dir DIR] [--json]
        borg memory release <id>... [--dir DIR] [--json]
        borg memory forget <lesson-id|episode-id>... [--dir DIR] [--apply]
        borg memory forget --text PHRASE|- [--dir DIR] [--apply]
+       borg memory reword [--apply] [--before MS] [--store DIR] [--dir DIR] [--copied-from DIR] [--jobs N]
   export: each lesson's evidence (0 tokens); absorb: a lesson is now held outside Borg, which stops
   delivering it; release: Borg delivers it again; forget: erases lessons and episodes from borg's store
   on this machine, text and all, for good (a dry run without --apply), and in a team collective the
   members erase the team lessons and synced lines too; --text: everything whose text fields hold
   the phrase, whole, case-insensitive (the dry run lists the fields searched; - reads it from stdin,
-  out of the shell's history)";
+  out of the shell's history); reword: candidate wordings of too-broad lessons, scored by a replay
+  and kept only when one wins, written to the local variants.jsonl (a dry run with its cost without
+  --apply; variants.rs)";
 
 /// The parsed arguments after the subcommand.
 #[derive(Debug, Default, PartialEq)]
@@ -519,9 +523,15 @@ fn usage() -> i32 {
     2
 }
 
-/// `borg memory <export|absorb|release|forget> ...`; the exit code.
+/// `borg memory <export|absorb|release|forget|reword> ...`; the exit code.
 pub fn main(args: &[&str]) -> i32 {
     let Some((&sub, rest)) = args.split_first() else { return usage() };
+    // Its own flags and store (`--store` for a copy of one): variants.rs parses them.
+    if sub == "reword" {
+        return crate::variants::main(rest, &|store: &std::path::Path, prompt: &str, schema: &serde_json::Value| {
+            learn::ask_model_in(store, "reword", prompt, schema)
+        });
+    }
     let Some(a) = parse(rest) else { return usage() };
     let valid = match sub {
         "export" => a.ids.is_empty() && a.note.is_none() && !a.apply && a.text.is_none(),

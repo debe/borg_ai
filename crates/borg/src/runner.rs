@@ -110,14 +110,14 @@ pub const OMP_DEFAULT: &str = "claude-sonnet-5";
 const OMP_MODEL_ENV: &str = "BORG_OMP_MODEL";
 const OMP_OWN: &str = "default";
 
-/// A batch of model calls (`borg learn`, `borg facets`, `borg assimilate --from-dir`, `borg reach`, the
-/// session-end judge's batches, hook.rs `judge_session`) stops asking after this many failed calls
+/// A batch of model calls (`borg learn`, `borg facets`, `borg cues`, `borg memory reword`, `borg assimilate
+/// --from-dir`, `borg reach`, the session-end judge's batches, hook.rs `judge_session`) stops asking after this many failed calls
 /// (learn: in a row; the parallel batches: before the first success).
 /// Guard: the model is unavailable (quota, login, network), and asking about every remaining item
 /// would burn time, and the quota once it is back, one failed call per item.
 pub const MAX_FAILURES: usize = 3;
 
-/// How many model calls a batch command runs at once unless `--jobs` (or `BORG_ASSIMILATE_JOBS`)
+/// How many model calls a batch command (`borg memory reword` among them) runs at once unless `--jobs` (or `BORG_ASSIMILATE_JOBS`)
 /// says otherwise; the session-end judge's batches (hook.rs `judge_session`) always this many. Guard: one child CLI per item at once would hit the provider's rate limit and
 /// the machine's memory; the batches are bounded by this, not by their size.
 pub const JOBS: usize = 4;

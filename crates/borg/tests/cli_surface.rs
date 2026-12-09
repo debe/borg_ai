@@ -115,6 +115,7 @@ const DEBUG_PROBES: &[(&str, &[&str])] = &[
     ("vectors", &["--query", "--store", "missing.jsonl"]),
     ("ope", &["--zz-probe"]),
     ("select", &["--zz-probe"]),
+    ("wording", &["--zz-probe"]),
 ];
 
 #[test]

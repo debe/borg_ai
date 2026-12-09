@@ -466,7 +466,7 @@ fn applied_in(state: &str) -> impl Iterator<Item = &str> {
 
 /// Asked or handed over in this session, acted on or not: free context comes once per session, so
 /// none of these goes free again (`queued`, `early`), done or not.
-fn had_in(state: &str) -> std::collections::HashSet<&str> {
+pub(crate) fn had_in(state: &str) -> std::collections::HashSet<&str> {
     let mut had = listed(state, "#borg-asked ");
     had.extend(listed(state, "#borg-early "));
     had.extend(listed(state, "#borg-queued "));
@@ -1568,6 +1568,7 @@ fn record_delivery(session: &str, input: &Value, delivered: &[&conscience::Chall
         p: p.into_iter().map(outcome::round_p).collect(),
         check: check.into(),
         rel,
+        ver: delivered.iter().map(|c| c.ver()).collect(),
         ..Default::default()
     };
     let _ = outcome::append(&learn::home().join("outcomes.jsonl"), &asked);
@@ -1774,7 +1775,7 @@ fn note_proposal(session: &str, check: &str, proposal: &str) {
 
 /// The message `check` judged, from its `PROPOSAL` line in the .edits file's `edits`; None for a check
 /// that wrote none (a live check's ask from before 0.7.6).
-fn proposal_of<'e>(edits: &'e str, check: &str) -> Option<&'e str> {
+pub(crate) fn proposal_of<'e>(edits: &'e str, check: &str) -> Option<&'e str> {
     if check.is_empty() {
         return None;
     }
@@ -2452,8 +2453,9 @@ fn pool<'a>(session: &str, w: &Work<'a>, text: &str) -> Result<Pool<'a>, Verdict
     // where the model call dwarfs loading the embedder). Top 30 found as much as top 20 + vectors; both
     // together find the most (internal evaluation "vectors", not published).
     let started = std::time::Instant::now();
-    let shortlist_now = || {
-        let (list, added) = crate::vectors::shortlist(&lessons_path(), w.challenges, text, w.scope_text, crate::vectors::SHORTLIST);
+    // `ranked` is `rank_scoped(w.challenges, text, w.scope_text)`: the whole pool's ranking, read once.
+    let shortlist_now = |ranked: &[(f64, &'a conscience::Challenge)]| {
+        let (list, added) = crate::vectors::shortlist_in(&lessons_path(), w.challenges, ranked, text, w.scope_text, crate::vectors::SHORTLIST);
         if crate::vectors::enabled() {
             log_cost(session, &format!("vectors added={added} ms={}", started.elapsed().as_millis()));
         }
@@ -2482,7 +2484,8 @@ fn pool<'a>(session: &str, w: &Work<'a>, text: &str) -> Result<Pool<'a>, Verdict
         // fills its last share by a draw at the boundary of the fill order, and shows a uniform tail
         // sample of the lessons the budget dropped after it (its stable prefix stays), so the yield of
         // fill positions past the budget is measured; each lesson's chance is known (pools.rs).
-        let e = crate::whole::explore(eligible, shortlist_now, &ranked, tokens, crate::whole::boundary_share(), tail_seed(session, w.check, w.summary));
+        let e =
+            crate::whole::explore(eligible, || shortlist_now(&ranked), &ranked, tokens, crate::whole::boundary_share(), tail_seed(session, w.check, w.summary));
         let sampled = if e.tail.is_empty() { String::new() } else { format!(" tail={}", e.tail.len()) };
         log_cost(
             session,
@@ -2500,7 +2503,7 @@ fn pool<'a>(session: &str, w: &Work<'a>, text: &str) -> Result<Pool<'a>, Verdict
         let crate::whole::Explored { filled, tail, pt, boundary, .. } = e;
         (shown, n, filled.order, tail, pt, boundary, tokens, rows)
     } else {
-        let list = shortlist_now();
+        let list = shortlist_now(&conscience::rank_scoped(w.challenges, text, w.scope_text));
         (list.clone(), list.len(), list, Vec::new(), 0.0, Vec::new(), 0, None)
     };
     // R1: the same call judges what the drone did with lessons delivered earlier this session.
@@ -2974,7 +2977,7 @@ fn graded_log() -> PathBuf {
 
 /// The seed of a check's tail sample (whole.rs `tail`): its own stream of the check's seed (select.rs
 /// `seed`, which reads only the session, channel and check; the tag spells "tailpool").
-fn tail_seed(session: &str, check: &str, summary: &crate::select::summary::Summary) -> u64 {
+pub(crate) fn tail_seed(session: &str, check: &str, summary: &crate::select::summary::Summary) -> u64 {
     let ctx = crate::select::Ctx {
         session,
         check,
@@ -3754,6 +3757,7 @@ fn record_asked(session: &str, input: &Value, lessons: &[&conscience::Challenge]
         base,
         scoped,
         check: check.into(),
+        ver: lessons.iter().map(|c| c.ver()).collect(),
         ..Default::default()
     };
     let _ = outcome::append(&learn::home().join("outcomes.jsonl"), &asked);

@@ -245,6 +245,15 @@ pub fn with_corrections(lessons: &Path, cs: &mut [Challenge]) {
 pub const CONSTRAINT: &str = "constraint";
 
 impl Challenge {
+    /// Which stored wording of the lesson this is: `id@vN#hash`, the hash over its question, situations
+    /// and consequence at that version (cues.rs `key`; a render may show less, or add its `overrides`).
+    /// Logged with each pool row (pools.rs `ver`) and with each lesson an `asked` record delivers
+    /// (outcome.rs `Outcome::ver`), so a verdict knows the version it judged.
+    #[must_use]
+    pub fn ver(&self) -> String {
+        format!("{}@v{}#{}", self.id, self.version, crate::cues::key(&self.question, &self.situations, &self.consequence))
+    }
+
     /// A standing lesson: a constraint an engineer ratified (veto.rs `ratify`). Consolidated, never
     /// dormant, its weight and trust fixed (no outcome or author moves them), and delivered early
     /// whenever its scope is in play, whatever the match, on every harness that takes prompt context
@@ -537,11 +546,25 @@ pub fn raw(challenges: &[Challenge], context: &str) -> Vec<f64> {
 }
 
 /// `rank_scoped` from the word matches `raw` computed (aligned with `challenges`).
-pub fn rank_raw<'a>(challenges: &'a [Challenge], mut raw: Vec<f64>, scope_text: &str) -> Vec<(f64, &'a Challenge)> {
+pub fn rank_raw<'a>(challenges: &'a [Challenge], raw: Vec<f64>, scope_text: &str) -> Vec<(f64, &'a Challenge)> {
+    // The scope text's names are read only when a lesson is scoped (`rank_raw_in`).
+    let have = if challenges.iter().any(|c| !c.scope.is_empty()) { Names::of(scope_text) } else { Names::default() };
+    rank_raw_in(challenges, raw, &have, &trust::successors(challenges))
+}
+
+/// `rank_raw` from what the caller holds of its inputs that no lesson's wording changes: `have` is
+/// `Names::of(scope_text)` (read only when a lesson is scoped), `successors` is
+/// `trust::successors(challenges)` (it reads ids, links, sources, engineers, trust and origins, never a
+/// question, facet or consequence). wording_replay.rs builds both once per check, then swaps wordings.
+pub fn rank_raw_in<'a>(
+    challenges: &'a [Challenge],
+    mut raw: Vec<f64>,
+    have: &Names,
+    successors: &std::collections::HashMap<String, String>,
+) -> Vec<(f64, &'a Challenge)> {
     if challenges.iter().any(|c| !c.scope.is_empty()) {
-        let have = Names::of(scope_text);
         for (r, c) in raw.iter_mut().zip(challenges) {
-            if !in_scope(c, &have) || c.off_system {
+            if !in_scope(c, have) || c.off_system {
                 *r = 0.0;
             }
         }
@@ -553,7 +576,6 @@ pub fn rank_raw<'a>(challenges: &'a [Challenge], mut raw: Vec<f64>, scope_text: 
             *r = 0.0;
         }
     }
-    let successors = trust::successors(challenges);
     let mut relevance = raw.clone();
     if !successors.is_empty() {
         let at: std::collections::HashMap<&str, usize> = challenges.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
@@ -608,7 +630,8 @@ pub fn segments(text: &str) -> Vec<String> {
     out
 }
 
-/// A text as its name parts, indexed for contiguous lookups.
+/// A text as its name parts, indexed for contiguous lookups. The default holds no name.
+#[derive(Default)]
 pub struct Names {
     seq: Vec<String>,
     at: std::collections::HashMap<String, Vec<usize>>,
@@ -689,63 +712,148 @@ pub fn documents(c: &Challenge) -> Vec<Vec<String>> {
 /// means in `bm25`; term frequency and length are per document. Groups of one document score as `bm25`
 /// does. Only query words are counted, which keeps a 1k-lesson store with facets fast.
 pub fn bm25_groups(groups: &[Vec<Vec<String>>], query: &str, second: f64) -> Vec<f64> {
-    let (k1, b) = (BM25_K1, BM25_B);
-    let n = groups.len().max(1) as f64;
-    let ndocs = groups.iter().map(Vec::len).sum::<usize>().max(1) as f64;
-    let avg = groups.iter().flatten().map(Vec::len).sum::<usize>() as f64 / ndocs;
+    Bm25::new(groups, query).scores(second)
+}
+
+/// `bm25_groups`' index of groups against one query, kept so one group can be replaced (`set`) and the
+/// scores read again (`scores`) without counting the others or the query again: the wording replay
+/// swaps one lesson's documents per probe (wording_replay.rs). Its scores are `bm25_groups`' bit for
+/// bit: the same counts, the same integer totals, the same summation order.
+#[derive(Debug, Clone)]
+pub struct Bm25 {
+    /// Each distinct query word by its index (`query_index`).
+    index: std::collections::HashMap<String, usize>,
+    /// Per document of each group: (query word, tf), ordered by query word (`count_group`).
+    counted: Vec<Vec<Vec<(usize, f64)>>>,
+    /// Each document's length in tokens, per group.
+    lens: Vec<Vec<usize>>,
+    /// The number of documents and the sum of their lengths (`avg`'s integer totals).
+    docs: usize,
+    length: usize,
+}
+
+impl Bm25 {
+    /// The index of `groups` against `query`. O(document tokens + query).
+    #[must_use]
+    pub fn new(groups: &[Vec<Vec<String>>], query: &str) -> Bm25 {
+        let index = query_index(query);
+        let counted = groups.iter().map(|g| count_group(g, &index)).collect();
+        let lens: Vec<Vec<usize>> = groups.iter().map(|g| g.iter().map(Vec::len).collect()).collect();
+        let docs = lens.iter().map(Vec::len).sum();
+        let length = lens.iter().flatten().sum();
+        Bm25 { index, counted, lens, docs, length }
+    }
+
+    /// Group `g` replaced by `docs` (a lesson's `documents`): its tf recounted, the totals adjusted. A `g`
+    /// out of range changes nothing. O(`docs`' tokens).
+    pub fn set(&mut self, g: usize, docs: &[Vec<String>]) {
+        let (Some(counted), Some(lens)) = (self.counted.get_mut(g), self.lens.get_mut(g)) else { return };
+        *counted = count_group(docs, &self.index);
+        self.docs -= lens.len();
+        self.length -= lens.iter().sum::<usize>();
+        *lens = docs.iter().map(Vec::len).collect();
+        self.docs += lens.len();
+        self.length += lens.iter().sum::<usize>();
+    }
+
+    /// Each group's score, in group order (`bm25_groups`). O(counted).
+    #[must_use]
+    pub fn scores(&self, second: f64) -> Vec<f64> {
+        let (k1, b) = (BM25_K1, BM25_B);
+        let avg = self.length as f64 / self.docs.max(1) as f64;
+        let idf = idf_of(&self.counted, self.index.len());
+        self.counted
+            .iter()
+            .zip(&self.lens)
+            .map(|(g, lens)| {
+                let (mut best, mut next) = (0.0f64, 0.0f64);
+                for (tf, &len) in g.iter().zip(lens) {
+                    let norm = k1 * (1.0 - b + b * len as f64 / avg);
+                    let s: f64 = tf.iter().map(|&(q, f)| idf.get(q).copied().unwrap_or(0.0) * f * (k1 + 1.0) / (f + norm)).sum();
+                    if s > best {
+                        (best, next) = (s, best);
+                    } else if s > next {
+                        next = s;
+                    }
+                }
+                best + second * next
+            })
+            .collect()
+    }
+}
+
+/// Each distinct word of `query` (`tokens`), by its index: the order of first occurrence. O(query).
+fn query_index(query: &str) -> std::collections::HashMap<String, usize> {
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for t in tokens(query) {
         let next = index.len();
         index.entry(t).or_insert(next);
     }
-    // Per document: (query word, tf), ordered by query word, so equal documents sum in the same order.
-    let counted: Vec<Vec<Vec<(usize, f64)>>> = groups
+    index
+}
+
+/// Per document of one group: (query word, tf), ordered by query word, so equal documents sum in the
+/// same order. Only query words are counted. O(document tokens).
+fn count_group(group: &[Vec<String>], index: &std::collections::HashMap<String, usize>) -> Vec<Vec<(usize, f64)>> {
+    group
         .iter()
-        .map(|g| {
-            g.iter()
-                .map(|d| {
-                    let mut tf: Vec<(usize, f64)> = Vec::new();
-                    for q in d.iter().filter_map(|t| index.get(t.as_str())) {
-                        match tf.iter_mut().find(|(x, _)| x == q) {
-                            Some((_, f)) => *f += 1.0,
-                            None => tf.push((*q, 1.0)),
-                        }
-                    }
-                    tf.sort_by_key(|(q, _)| *q);
-                    tf
-                })
-                .collect()
+        .map(|d| {
+            let mut tf: Vec<(usize, f64)> = Vec::new();
+            for q in d.iter().filter_map(|t| index.get(t.as_str())) {
+                match tf.iter_mut().find(|(x, _)| x == q) {
+                    Some((_, f)) => *f += 1.0,
+                    None => tf.push((*q, 1.0)),
+                }
+            }
+            tf.sort_by_key(|(q, _)| *q);
+            tf
         })
-        .collect();
-    let mut df = vec![0.0f64; index.len()];
+        .collect()
+}
+
+/// Each of `words` query words' idf over `counted`'s groups: a word's document frequency counts the
+/// groups that hold it (`bm25_groups`). O(counted).
+fn idf_of(counted: &[Vec<Vec<(usize, f64)>>], words: usize) -> Vec<f64> {
+    let n = counted.len().max(1) as f64;
+    let mut df = vec![0.0f64; words];
     let mut seen: Vec<usize> = Vec::new();
-    for g in &counted {
+    for g in counted {
         seen.clear();
         for &(q, _) in g.iter().flatten() {
             if !seen.contains(&q) {
                 seen.push(q);
-                df[q] += 1.0;
+                if let Some(d) = df.get_mut(q) {
+                    *d += 1.0;
+                }
             }
         }
     }
-    let idf: Vec<f64> = df.iter().map(|&d| (1.0 + (n - d + 0.5) / (d + 0.5)).ln()).collect();
-    counted
-        .iter()
-        .zip(groups)
-        .map(|(g, docs)| {
-            let (mut best, mut next) = (0.0f64, 0.0f64);
-            for (tf, d) in g.iter().zip(docs) {
-                let norm = k1 * (1.0 - b + b * d.len() as f64 / avg);
-                let s: f64 = tf.iter().map(|&(q, f)| idf[q] * f * (k1 + 1.0) / (f + norm)).sum();
-                if s > best {
-                    (best, next) = (s, best);
-                } else if s > next {
-                    next = s;
-                }
-            }
-            best + second * next
-        })
-        .collect()
+    df.iter().map(|&d| (1.0 + (n - d + 0.5) / (d + 0.5)).ln()).collect()
+}
+
+/// The words group `g` of `index`'s groups (a lesson's `documents`) shares with its query, each with
+/// the idf `bm25_groups` weighs it by there: most informative first (idf descending, then the word).
+/// Empty for a `g` out of range. The wording track's "words the useful deliveries matched on"
+/// (wording_replay.rs `LessonScores::matched`). O(counted + query).
+pub(crate) fn matched_terms(index: &Bm25, g: usize) -> Vec<(String, f64)> {
+    let Some(group) = index.counted.get(g) else { return Vec::new() };
+    let idf = idf_of(&index.counted, index.index.len());
+    let mut words: Vec<&str> = vec![""; index.index.len()];
+    for (w, &i) in &index.index {
+        if let Some(slot) = words.get_mut(i) {
+            *slot = w;
+        }
+    }
+    let mut out: Vec<(String, f64)> = Vec::new();
+    for &(q, _) in group.iter().flatten() {
+        if let (Some(w), Some(&x)) = (words.get(q), idf.get(q))
+            && !out.iter().any(|(o, _)| o == w)
+        {
+            out.push(((*w).to_string(), x));
+        }
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
 }
 
 /// The top `k` ranked challenges.
@@ -966,10 +1074,17 @@ pub fn early<'a>(challenges: &'a [Challenge], context: &str, topics: &[String], 
 /// `early`'s pool of plain lessons before the slots: every on-topic lesson not done over `RELATIVE` ×
 /// the best of them, with its score. Never a standing lesson: those need no match (`standing_pool`).
 pub fn early_pool<'a>(challenges: &'a [Challenge], context: &str, topics: &[String], done: &HashSet<&str>) -> Vec<(f64, &'a Challenge)> {
+    early_pool_from(&rank(challenges, context), topics, done)
+}
+
+/// `early_pool` from the ranking of the lessons over the context the caller holds (`ranked`, as `rank`
+/// returns it).
+pub fn early_pool_from<'a>(ranked: &[(f64, &'a Challenge)], topics: &[String], done: &HashSet<&str>) -> Vec<(f64, &'a Challenge)> {
     let on_topic = Names::of_all(topics.iter().map(String::as_str));
     let any = topics.iter().any(|t| t == ANY);
-    let ranked: Vec<(f64, &Challenge)> = rank(challenges, context)
-        .into_iter()
+    let ranked: Vec<(f64, &Challenge)> = ranked
+        .iter()
+        .copied()
         .filter(|(_, c)| !c.standing() && ((!c.scope.is_empty() && c.scope.iter().any(|s| on_topic.contains(s))) || (any && c.consolidated)))
         .collect();
     // The best on-topic match, done or not, sets the bar (as in `budget`).
@@ -1901,5 +2016,121 @@ output arc puts the job back into Queued, and the shift-start reset arc is remov
         let groups = [documents(&x), vec![tokens("other words entirely")]];
         let expect = 2f64.ln() * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 0.6));
         assert!((bm25_groups(&groups, "irrelevant", 0.0)[0] - expect).abs() < 1e-12);
+    }
+
+    /// `bm25_groups` as it was before `matched_terms` was split out of it (0.14.1): the oracle that
+    /// the split changed no score.
+    fn bm25_groups_0_14_1(groups: &[Vec<Vec<String>>], query: &str, second: f64) -> Vec<f64> {
+        let (k1, b) = (BM25_K1, BM25_B);
+        let n = groups.len().max(1) as f64;
+        let ndocs = groups.iter().map(Vec::len).sum::<usize>().max(1) as f64;
+        let avg = groups.iter().flatten().map(Vec::len).sum::<usize>() as f64 / ndocs;
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for t in tokens(query) {
+            let next = index.len();
+            index.entry(t).or_insert(next);
+        }
+        let counted: Vec<Vec<Vec<(usize, f64)>>> = groups
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .map(|d| {
+                        let mut tf: Vec<(usize, f64)> = Vec::new();
+                        for q in d.iter().filter_map(|t| index.get(t.as_str())) {
+                            match tf.iter_mut().find(|(x, _)| x == q) {
+                                Some((_, f)) => *f += 1.0,
+                                None => tf.push((*q, 1.0)),
+                            }
+                        }
+                        tf.sort_by_key(|(q, _)| *q);
+                        tf
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut df = vec![0.0f64; index.len()];
+        let mut seen: Vec<usize> = Vec::new();
+        for g in &counted {
+            seen.clear();
+            for &(q, _) in g.iter().flatten() {
+                if !seen.contains(&q) {
+                    seen.push(q);
+                    df[q] += 1.0;
+                }
+            }
+        }
+        let idf: Vec<f64> = df.iter().map(|&d| (1.0 + (n - d + 0.5) / (d + 0.5)).ln()).collect();
+        counted
+            .iter()
+            .zip(groups)
+            .map(|(g, docs)| {
+                let (mut best, mut next) = (0.0f64, 0.0f64);
+                for (tf, d) in g.iter().zip(docs) {
+                    let norm = k1 * (1.0 - b + b * d.len() as f64 / avg);
+                    let s: f64 = tf.iter().map(|&(q, f)| idf[q] * f * (k1 + 1.0) / (f + norm)).sum();
+                    if s > best {
+                        (best, next) = (s, best);
+                    } else if s > next {
+                        next = s;
+                    }
+                }
+                best + second * next
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matched_terms_split_leaves_every_score_bit_identical() {
+        let mut fill = ch("fill", "Is P@8 split into fill@8 and relevance among filled slots? slots slots");
+        fill.facets = vec!["empty result slots counted as irrelevant products".into(), "irrelevant irrelevant fillRate".into()];
+        let cs = [fill, ch("judge", "Is the replay judge exactly the named model?"), ch("empty", ""), ch("slots", "Are empty slots irrelevant?")];
+        let groups: Vec<Vec<Vec<String>>> = cs.iter().map(documents).collect();
+        let queries = ["empty slots look irrelevant, the judge replay model; fill rate", "slots slots slots", "nothing here", "", "fillRate judge"];
+        for query in queries {
+            for second in [0.0, 0.5] {
+                let (old, new) = (bm25_groups_0_14_1(&groups, query, second), bm25_groups(&groups, query, second));
+                let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&old), bits(&new), "{query} / {second}");
+            }
+        }
+        // The shared words, rarest first: "fill"/"rate" are in one lesson, "slots"/"irrelevant"/"empty" in two.
+        let index = Bm25::new(&groups, queries[0]);
+        let terms = matched_terms(&index, 0);
+        let words: Vec<&str> = terms.iter().map(|(w, _)| w.as_str()).collect();
+        assert_eq!(words, ["fill", "rate", "empty", "irrelevant", "slots"], "{terms:?}");
+        assert!(terms[0].1 > terms[2].1);
+        assert_eq!(matched_terms(&index, 1).iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(), ["judge", "model", "replay", "the"]);
+        assert!(matched_terms(&index, 2).is_empty() && matched_terms(&index, 9).is_empty());
+    }
+
+    /// `Bm25::set` then `scores` is a fresh `bm25_groups` over the swapped groups, bit for bit: a group
+    /// of several facets, a question alone, an empty group, a group that grows and one that shrinks,
+    /// and a swap back to where it started.
+    #[test]
+    fn a_replaced_group_scores_bit_identical_to_a_fresh_index() {
+        let mut fill = ch("fill", "Is P@8 split into fill@8 and relevance among filled slots? slots slots");
+        fill.facets = vec!["empty result slots counted as irrelevant products".into(), "irrelevant irrelevant fillRate".into()];
+        let cs = [fill, ch("judge", "Is the replay judge exactly the named model?"), ch("empty", ""), ch("slots", "Are empty slots irrelevant?")];
+        let mut many = ch("many", "Which judge model replays the empty slots?");
+        many.facets = vec!["fill rate of the slots".into(), "the named model judges".into(), "".into(), "irrelevant products".into()];
+        let swaps = [many, ch("none", ""), ch("short", "slots"), cs[0].clone(), cs[2].clone()];
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for query in ["empty slots look irrelevant, the judge replay model; fill rate", "slots slots slots", "nothing here", ""] {
+            let mut groups: Vec<Vec<Vec<String>>> = cs.iter().map(documents).collect();
+            let mut index = Bm25::new(&groups, query);
+            for g in [0, 2, 1, 3, 0] {
+                for swap in &swaps {
+                    let docs = documents(swap);
+                    index.set(g, &docs);
+                    groups[g] = docs;
+                    for second in [0.0, 0.5] {
+                        assert_eq!(bits(&index.scores(second)), bits(&bm25_groups(&groups, query, second)), "{query} / group {g} / {} / {second}", swap.id);
+                    }
+                    assert_eq!(matched_terms(&index, g), matched_terms(&Bm25::new(&groups, query), g));
+                }
+            }
+            index.set(9, &[]);
+            assert_eq!(bits(&index.scores(0.0)), bits(&bm25_groups(&groups, query, 0.0)), "a group out of range changes nothing");
+        }
     }
 }

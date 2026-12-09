@@ -3,6 +3,21 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.14.1 (unreleased)
+
+### Added
+
+- Every `asked` record names the stored wording each lesson was delivered at (`ver`, `id@vN#hash`), so a
+  verdict can be joined to the version of the lesson it judged. Local only; `borg debug wording` reads it.
+  [Details](https://github.com/debe/borg_ai/blob/main/docs/statistics.md)
+- `borg memory reword`: candidate wordings for lessons that keep coming up where their point never
+  arises, each scored offline against past sessions; the stored wording is kept unless a candidate wins.
+  Writes only a local `variants.jsonl`; nothing a drone sees changes. A test, not a default.
+  [Details](https://github.com/debe/borg_ai/blob/main/docs/commands.md)
+- `borg debug wording`: replays the production ranking on past checks to compare a lesson's stored and
+  reworded wording, 0 model calls.
+  [Details](https://github.com/debe/borg_ai/blob/main/docs/commands.md)
+
 ## 0.14.0 (2026-12-07)
 
 ### Added

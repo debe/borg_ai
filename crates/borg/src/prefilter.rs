@@ -43,10 +43,28 @@ pub fn turn(context: &str) -> &str {
 /// The gate's score of the state file + final message: this turn's best lesson match over the
 /// store's largest idf. 0 for an empty store or a turn that matches nothing.
 pub fn score(challenges: &[Challenge], context: &str) -> f64 {
-    let n = challenges.len() as f64;
-    let top = conscience::rank(challenges, &conscience::work_text(turn(context))).first().map(|(s, _)| *s).unwrap_or(0.0);
-    let idf_max = (1.0 + (n - 0.5) / 1.5).ln();
-    if idf_max > 0.0 { top / idf_max } else { 0.0 }
+    let work = conscience::work_text(turn(context));
+    score_raw(challenges, conscience::raw(challenges, &work), &work)
+}
+
+/// `score` from the turn's word matches the caller holds: `raw` is `conscience::raw` of `challenges`
+/// over `work`, the turn's work text (`conscience::work_text(turn(context))`).
+pub fn score_raw(challenges: &[Challenge], raw: Vec<f64>, work: &str) -> f64 {
+    over_idf(challenges.len(), conscience::rank_raw(challenges, raw, work).first().map(|(s, _)| *s))
+}
+
+/// `score_raw` from what the caller holds of the turn that no lesson's wording changes: `have` is
+/// `conscience::Names::of(work)`, `successors` is `trust::successors(challenges)` (conscience.rs
+/// `rank_raw_in`).
+pub fn score_in(challenges: &[Challenge], raw: Vec<f64>, have: &conscience::Names, successors: &std::collections::HashMap<String, String>) -> f64 {
+    over_idf(challenges.len(), conscience::rank_raw_in(challenges, raw, have, successors).first().map(|(s, _)| *s))
+}
+
+/// The best match `top` (0 without one) over the largest idf of a store of `n` lessons; 0 for an empty
+/// store.
+fn over_idf(n: usize, top: Option<f64>) -> f64 {
+    let idf_max = (1.0 + (n as f64 - 0.5) / 1.5).ln();
+    if idf_max > 0.0 { top.unwrap_or(0.0) / idf_max } else { 0.0 }
 }
 
 /// The threshold in force: `BORG_PREFILTER` = "off" (None: always ask the model), a number, or unset
@@ -63,6 +81,13 @@ pub fn threshold() -> Option<f64> {
 pub fn skip(challenges: &[Challenge], context: &str) -> Option<f64> {
     let threshold = threshold()?;
     let s = score(challenges, context);
+    (s < threshold).then_some(s)
+}
+
+/// `skip` from the turn's word matches and what the caller holds of the turn (`score_in`).
+pub fn skip_in(challenges: &[Challenge], raw: Vec<f64>, have: &conscience::Names, successors: &std::collections::HashMap<String, String>) -> Option<f64> {
+    let threshold = threshold()?;
+    let s = score_in(challenges, raw, have, successors);
     (s < threshold).then_some(s)
 }
 
