@@ -327,6 +327,25 @@ retrieval cues `borg learn` writes per lesson, the design moves of the previous 
 value from its verdicts, vectors. They are logged only, never put in the prompt; `borg status` and
 `borg web` show why first applies sat low in the order. [The pool log](https://github.com/debe/borg_ai/blob/main/docs/learning.md#the-pool-log)
 
+**Ranking.** When a check's lessons do not all fit its token budget, an order decides which ones fill
+it. Today's order takes the shortlist first (the 30 best word matches, then the lessons the vectors
+found), then the rest by word match times the lesson's weight and its authors' trust. Each collective
+also learns its own order from its pool log: the odds that a shown lesson changes the work, per token
+it costs, from the same word match, weight and trust, its length, how close it comes to the best match,
+whether the vectors found it, its activation, its value from earlier verdicts, and an effect per lesson.
+The learned order is anchored on today's: at the model's starting point it is today's order exactly,
+shortlist included. A collective uses its learned order as soon as it has a change to learn from. The
+random fill at the end of the budget stays, so at each refit Borg measures the order that filled each
+pool against today's on the same draws. Where the learned order measures worse (the whole 95% interval
+below 0, over at least 4 sessions that differ), the collective goes back to today's order. As that
+evidence ages out of the newest 256 sessions the refit reads, the learned order returns by itself. A collective's order is its own: lessons
+that arrive by an import or a move start with no effect of their own and rank on what they are. Borg
+refits it at every session end, in the background; an erase deletes it until the next one. It forgets
+older sessions when that predicts better, so after a large import the order follows the new sessions'
+verdicts quickly. `borg status` (the `ranking` line) and the Conscience tab of `borg web` show which
+order is in use and why, how far it moved, how often it changed a pool, and that value; `borg debug
+ope --store DIR` values a model offline, out of sample.
+
 **Outcomes and belief.** Every delivery is logged with the check that routed it and its probability,
 and what followed (changed, ignored, corrected anyway, vetoed, regretted, tested) moves the lesson's
 usefulness belief. A lesson nobody judged, or whose point never came up, counts as unknown, not as

@@ -72,6 +72,7 @@
 //!   tag, so a clone whose directory name differs in case from the lesson's repo does not age it.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::conscience::Challenge;
 use crate::outcome::{self, Outcome};
@@ -231,6 +232,112 @@ impl Memory {
             None => self.mean(),
         };
         squash(self.activation) * (0.5 + x)
+    }
+
+    /// α of the value posterior (reports/importance.md, "Slice I1 pre-registration"): `1 + changed`.
+    /// The value posterior is the belief over P(the work changes | the point arises), so `tested`
+    /// (the session's tests going green, about the work, not about the point) is left out. O(1).
+    pub fn value_alpha(&self) -> f64 {
+        1.0 + f64::from(self.changed)
+    }
+
+    /// β of the value posterior: `1 + ignored + CORRECTED_W·corrected + VETOED_W·vetoed`, the belief's
+    /// result kinds and weights without `regretted`: I0 found regret credit spread over about 40 lessons
+    /// per finding, noise for any one lesson. O(1).
+    pub fn value_beta(&self) -> f64 {
+        f64::from(1 + self.ignored + outcome::CORRECTED_W * self.corrected + VETOED_W * self.vetoed)
+    }
+
+    /// The value posterior's mean, `value_alpha / (value_alpha + value_beta)`: 0.5 without results. O(1).
+    pub fn value_mean(&self) -> f64 {
+        let a = self.value_alpha();
+        a / (a + self.value_beta())
+    }
+
+    /// Slice I1's arm B1 weight: `squash(0) × (0.5 + x)`, the shape of `weight` with the frequency
+    /// factor (activation) removed and the value posterior in place of the belief. x is the draw from
+    /// the value posterior seeded by (`session`, `id`), or its mean without a session, so the weight lies
+    /// in (0.5, 1.5). Replay only; production ranking uses `weight`. O(α + β) for the draw (bounded by
+    /// `sample_beta`'s scaling), O(1) without a session.
+    pub fn value_weight(&self, id: &str, session: Option<&str>) -> f64 {
+        let x = match session {
+            Some(s) => draw(self.value_alpha(), self.value_beta(), seed(s, id)),
+            None => self.value_mean(),
+        };
+        squash(0.0) * (0.5 + x)
+    }
+}
+
+/// Why a consequence map (`read_consequence`) cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum ConsequenceError {
+    /// The file cannot be read.
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file is no JSON object of lesson id to number (a number beyond f64's range lands here too).
+    #[error("{}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A lesson's consequence is not a finite number above 0.
+    #[error("{}: consequence of lesson {id} is not a finite number above 0", path.display())]
+    Invalid { path: PathBuf, id: String },
+    /// The map was fit before another instant than the replay window's start: fit later, it read the
+    /// consequence orders of checks inside the window B2 is judged on; fit earlier, it belongs to
+    /// another window.
+    #[error(
+        "{}: fit on the checks before {fit_before_ms}, but the replay window starts at {from_ms}: pass the --before the map was fit for, or refit it",
+        path.display()
+    )]
+    Window { path: PathBuf, fit_before_ms: i64, from_ms: i64 },
+}
+
+/// The consequence map file (`read_consequence`): the instant its fit stops and the map. Keys are owned:
+/// the map outlives the file's text (it rides in the ranking arm), so borrowing them would only defer
+/// the same one copy per key.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsequenceFile {
+    /// The fit read only the graded checks with ms below this: the replay window's start.
+    fit_before_ms: i64,
+    /// Lesson id to c.
+    c: HashMap<String, f64>,
+}
+
+/// Reads Slice I1's consequence map (arm B2) for the replay window starting at `from_ms`: a JSON object
+/// `{"fit_before_ms": ms, "c": {lesson_id: c}}` written by eval/importance/importance.py `consequence`:
+/// c = (1 + iso(tier)) / mean, iso the I0 Bradley-Terry score mapped isotonically onto the severity
+/// tiers (0 to 3; counted from 1 so a nit-tier lesson keeps a non-zero weight), fit only on the graded
+/// checks with ms < `fit_before_ms`, the mean over the scored lessons (reports/importance.md, the I1
+/// amendments). The fit must stop exactly at the window's start, so B2 never reads the consequence
+/// orders of the checks it is judged on. A lesson missing from it counts as 1 (the caller's choice).
+/// O(n) in the file's size.
+///
+/// # Errors
+///
+/// `Io` when the file cannot be read, `Parse` when it is no such object (a bare `{id: c}` map
+/// included), `Window` when `fit_before_ms` is not `from_ms`, `Invalid` for a value that is not finite
+/// or not above 0.
+pub fn read_consequence(path: &Path, from_ms: i64) -> Result<HashMap<String, f64>, ConsequenceError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConsequenceError::Io { path: path.to_path_buf(), source })?;
+    let file: ConsequenceFile = serde_json::from_str(&text).map_err(|source| ConsequenceError::Parse { path: path.to_path_buf(), source })?;
+    if file.fit_before_ms != from_ms {
+        return Err(ConsequenceError::Window { path: path.to_path_buf(), fit_before_ms: file.fit_before_ms, from_ms });
+    }
+    checked_consequence(path, file.c)
+}
+
+/// `map` unchanged if every value is finite and above 0, else `Invalid` for the first offender. O(n).
+fn checked_consequence(path: &Path, map: HashMap<String, f64>) -> Result<HashMap<String, f64>, ConsequenceError> {
+    match map.iter().find(|(_, c)| !(c.is_finite() && **c > 0.0)) {
+        Some((id, _)) => Err(ConsequenceError::Invalid { path: path.to_path_buf(), id: id.clone() }),
+        None => Ok(map),
     }
 }
 
@@ -1060,5 +1167,99 @@ mod tests {
             })
             .collect();
         assert!(firsts.len() >= 5, "{firsts:?}");
+    }
+
+    fn counts(changed: u32, ignored: u32, corrected: u32, vetoed: u32, regretted: f64, tested: u32) -> Memory {
+        Memory { activation: -3.0, changed, ignored, corrected, vetoed, regretted, tested, consolidated: false, dormant: true }
+    }
+
+    #[test]
+    fn the_value_posterior_is_beta_of_changed_against_ignored_corrected_and_vetoed() {
+        // Beta(1 + 4, 1 + 3 + 2·2 + 3·1) = Beta(5, 11): mean 5/16.
+        let m = counts(4, 3, 2, 1, 0.0, 0);
+        assert_eq!((m.value_alpha(), m.value_beta()), (5.0, 11.0));
+        assert!((m.value_mean() - 5.0 / 16.0).abs() < 1e-12);
+        assert_eq!(counts(0, 0, 0, 0, 0.0, 0).value_mean(), 0.5);
+        // Regretted and tested move the belief, never the value posterior.
+        let noisy = counts(4, 3, 2, 1, 2.5, 7);
+        assert_eq!((noisy.value_alpha(), noisy.value_beta(), noisy.value_mean()), (m.value_alpha(), m.value_beta(), m.value_mean()));
+        assert!(noisy.mean() != m.mean());
+    }
+
+    #[test]
+    fn the_value_weight_drops_activation_and_lies_in_half_to_one_and_a_half() {
+        let m = counts(4, 3, 2, 1, 2.5, 7);
+        // Without a session: squash(0) = 1, so 0.5 + the mean, whatever the activation.
+        assert_eq!(squash(0.0), 1.0);
+        assert!((m.value_weight("L", None) - (0.5 + 5.0 / 16.0)).abs() < 1e-12);
+        let hot = Memory { activation: 4.0, ..m.clone() };
+        assert_eq!(hot.value_weight("L", None), m.value_weight("L", None));
+        // With a session: one stable draw per (session, id), in [0.5, 1.5].
+        for i in 0..200 {
+            let s = format!("s{i}");
+            let w = m.value_weight("L", Some(&s));
+            assert_eq!(w, m.value_weight("L", Some(&s)));
+            assert_eq!(w, hot.value_weight("L", Some(&s)));
+            assert!((0.5..=1.5).contains(&w), "{w}");
+        }
+        assert!(m.value_weight("L", Some("s1")) != m.value_weight("M", Some("s1")) || m.value_weight("L", Some("s2")) != m.value_weight("M", Some("s2")));
+        // The draw is the value posterior's (arm B1's exploration factor in the replay), never the
+        // belief's, which tested and regretted move.
+        let mut belief_differs = false;
+        for i in 0..50 {
+            let s = format!("s{i}");
+            assert_eq!(m.value_weight("L", Some(&s)), 0.5 + draw(m.value_alpha(), m.value_beta(), seed(&s, "L")));
+            belief_differs |= m.value_weight("L", Some(&s)) != 0.5 + draw(m.alpha(), m.beta(), seed(&s, "L"));
+        }
+        assert!(belief_differs, "the noisy memory's belief draw differs from its value draw");
+    }
+
+    #[test]
+    fn read_consequence_accepts_a_positive_map_fit_for_the_window_and_names_each_failure() {
+        let dir = std::env::temp_dir().join(format!("borg-memory-consequence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let map = |c: &str| format!(r#"{{"fit_before_ms": 40000, "c": {c}}}"#);
+        let ok = read_consequence(&write("ok.json", &map(r#"{"L1": 0.5, "L2": 1.5, "L3": 1}"#)), 40_000).unwrap();
+        assert_eq!(ok.len(), 3);
+        assert_eq!((ok["L1"], ok["L2"], ok["L3"]), (0.5, 1.5, 1.0));
+        for (name, text, bad) in [("zero.json", map(r#"{"L1": 1, "L2": 0}"#), "L2"), ("neg.json", map(r#"{"L3": -1.0}"#), "L3")] {
+            match read_consequence(&write(name, &text), 40_000) {
+                Err(ConsequenceError::Invalid { id, .. }) => assert_eq!(id, bad),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        // A map fit up to another instant than the window's start is refused, later (it read the window)
+        // or earlier (another window).
+        for from in [39_999, 40_001] {
+            match read_consequence(&write("window.json", &map(r#"{"L1": 1}"#)), from) {
+                Err(ConsequenceError::Window { fit_before_ms: 40_000, from_ms, .. }) => assert_eq!(from_ms, from),
+                other => panic!("{from}: {other:?}"),
+            }
+        }
+        // JSON has no NaN or infinity: an out-of-range number fails to parse, NaN in code is Invalid. A
+        // bare map without its fit instant, or with a stray field, is no map file.
+        for (name, text) in [
+            ("big.json", map(r#"{"L1": 1e400}"#)),
+            ("list.json", "[1, 2]".into()),
+            ("text.json", map(r#"{"L1": "high"}"#)),
+            ("cut.json", map(r#"{"L1": 1"#)),
+            ("bare.json", r#"{"L1": 1}"#.into()),
+            ("stray.json", r#"{"fit_before_ms": 40000, "c": {}, "L1": 1}"#.into()),
+            ("nofit.json", r#"{"c": {"L1": 1}}"#.into()),
+        ] {
+            assert!(matches!(read_consequence(&write(name, &text), 40_000), Err(ConsequenceError::Parse { .. })), "{name}");
+        }
+        for c in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                matches!(checked_consequence(Path::new("c.json"), HashMap::from([("L9".to_string(), c)])), Err(ConsequenceError::Invalid { id, .. }) if id == "L9")
+            );
+        }
+        assert!(matches!(read_consequence(&dir.join("missing.json"), 40_000), Err(ConsequenceError::Io { .. })));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

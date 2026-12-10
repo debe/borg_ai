@@ -373,14 +373,25 @@ pub struct Outcome {
     pub pt: f64,
     /// An early delivery's record: per lesson (aligned with `lessons`), its score as a share of the best
     /// on-topic match, done or not (conscience.rs `early_pool`, the share `RELATIVE` bars; hook.rs
-    /// `early_rel`), rounded as `p` is, for a learned early rule. A standing lesson has one too, though
+    /// `rel_in`), rounded as `p` is, for a learned early rule. A standing lesson has one too, though
     /// no score gates it; empty when no plain lesson was on topic to scale by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rel: Vec<f64>,
+    /// An early delivery's record (Slice R1): per lesson (aligned with `lessons`), its ranking features at
+    /// the delivery (rank.rs `features`, by position in `rank::NAMES`' order, 4 decimals; hook.rs
+    /// `early_features`), beside its propensity `p`, so the early channel's order can be learned as the
+    /// pool's is; null for a lesson with none (a standing lesson, which no score ranks). Its `q` is 0: a
+    /// hook reads no outcome log, and the early channel's fit rebuilds q from this log at the record's ms
+    /// (pools.rs `before`, the log is append-only). Empty in other records and before R1. Protocol: a list
+    /// of any length, never a fixed array, so a record written under another `rank::K` still reads (a
+    /// reader takes the first min(len, K) by position; `NAMES` only grows at its end). Local: `share`
+    /// copies it not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<Option<Vec<f64>>>,
     /// `asked`: per lesson (aligned with `lessons`), the stored wording it was delivered at (conscience.rs
     /// `Challenge::ver`: `id@vN#hash`, pools.rs `ver`'s form), so a verdict, which joins its `asked` record
     /// by session, check and lesson, knows which version of a lesson it judged. Empty in records from
-    /// before 0.14.1. Local: `share` copies it not. Like the id, it stays through an erase (forget.rs):
+    /// before 0.15.0. Local: `share` copies it not. Like the id, it stays through an erase (forget.rs):
     /// the hash is of the whole stored text and gives none of it back, as in `pools.jsonl`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ver: Vec<String>,
@@ -975,6 +986,8 @@ pub(crate) struct OutcomeRef<'a> {
     _pt: f64,
     #[serde(default, rename = "rel")]
     _rel: Each<f64>,
+    #[serde(default, rename = "features")]
+    _features: Each<Option<Each<f64>>>,
     #[serde(default, rename = "ver")]
     _ver: Each<Str>,
     #[serde(default, rename = "route")]
@@ -2081,7 +2094,13 @@ mod tests {
         };
         let delivered = Outcome { check: "0123456789ab".into(), route: ROUTE_DROPPED_CHARS.into(), reason: "budget".into(), ..o(ASKED, "s", &["B"], 6) };
         let judged = Outcome { check: "0123456789ab".into(), judge: 2, stripped: true, ..o(CHANGED, "s", &["A"], 7) };
-        let early = Outcome { channel: "early".into(), rel: vec![0.75], ver: vec!["D@v2#00aa".into()], ..o(ASKED, "s", &["D"], 8) };
+        let early = Outcome {
+            channel: "early".into(),
+            rel: vec![0.75],
+            ver: vec!["D@v2#00aa".into()],
+            features: vec![Some(vec![1.5, 0.25, 0.0, 3.25, 0.75, 0.0, 0.5, 0.125])],
+            ..o(ASKED, "s", &["D"], 8)
+        };
         // Shareable kinds carrying every per-check field, so `share` is put to the test on each.
         let carried = Outcome { nofree: g.nofree.clone(), xk: g.xk, xs: g.xs, tail: g.tail.clone(), pt: g.pt, rel: vec![0.75], ..judged.clone() };
         for x in [&g, &delivered, &judged, &early, &carried] {
@@ -2112,11 +2131,28 @@ mod tests {
                 "0.75",
                 "ver",
                 "00aa",
+                "features",
+                "3.25",
             ] {
                 assert!(!shared.contains(field), "{field}: {shared}");
             }
         }
         assert!(ROUTES.iter().all(|r| !r.is_empty() && !r.contains(' ')), "one word each");
+    }
+
+    /// An early `asked` record keeps its delivery whatever the number of features it logged: a record
+    /// written under another `rank::K` (one fewer, one more, a lesson without) reads as `Outcome` and as
+    /// `OutcomeRef`, so no reader drops the line.
+    #[test]
+    fn an_early_record_with_another_number_of_features_still_reads() {
+        for n in [crate::rank::K - 1, crate::rank::K, crate::rank::K + 1] {
+            let x: Vec<f64> = (0..n).map(|i| i as f64 / 8.0).collect();
+            let early = Outcome { channel: "early".into(), features: vec![Some(x.clone()), None], ..o(ASKED, "s", &["D", "S"], 8) };
+            let line = serde_json::to_string(&early).unwrap();
+            let owned = serde_json::from_str::<Outcome>(&line).unwrap();
+            assert_eq!(owned.features, [Some(x), None], "{line}");
+            assert!(serde_json::from_str::<OutcomeRef>(&line).is_ok(), "{line}");
+        }
     }
 
     #[test]

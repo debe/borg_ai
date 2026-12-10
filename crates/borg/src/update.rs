@@ -219,8 +219,12 @@ pub(crate) fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, p)
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, p));
+    // A failed write leaves no temporary file behind (it may name what the file holds).
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 // ---------------------------------------------------------------- the hook
@@ -937,6 +941,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A write whose rename fails (here onto a directory that holds a file) leaves no temporary file.
+    #[test]
+    fn a_failed_atomic_write_leaves_no_temporary_file() {
+        let d = tmp("atomic");
+        let target = d.join("model.json");
+        std::fs::create_dir_all(target.join("inside")).unwrap();
+        assert!(write_atomic(&target, b"{}").is_err());
+        let left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["model.json"], "only the directory it could not replace");
+        write_atomic(&d.join("ok.json"), b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("ok.json")).unwrap(), "{}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

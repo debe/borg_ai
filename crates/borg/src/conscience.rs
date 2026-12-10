@@ -869,7 +869,7 @@ pub fn select_scoped<'a>(challenges: &'a [Challenge], context: &str, scope_text:
 /// An early delivery takes lessons scoring at least this share of the best on-topic match (`early`).
 /// Baseline: today's early rule (R3b, internal evaluation "phase-r"), kept until a learned early rule
 /// is fitted on the share each early delivery's record carries per lesson (outcome.rs `rel`, hook.rs
-/// `early_rel`; empty when no plain lesson was on topic). Those records hold only delivered lessons, and
+/// `rel_in`; empty when no plain lesson was on topic). Those records hold only delivered lessons, and
 /// every plain one scored at least this bar, so a rule fitted on them alone can learn to raise it, not
 /// what a lower bar would admit.
 pub const RELATIVE: f64 = 0.5;
@@ -2018,7 +2018,7 @@ output arc puts the job back into Queued, and the shift-start reset arc is remov
         assert!((bm25_groups(&groups, "irrelevant", 0.0)[0] - expect).abs() < 1e-12);
     }
 
-    /// `bm25_groups` as it was before `matched_terms` was split out of it (0.14.1): the oracle that
+    /// `bm25_groups` as it was before `matched_terms` was split out of it (0.15.0): the oracle that
     /// the split changed no score.
     fn bm25_groups_0_14_1(groups: &[Vec<Vec<String>>], query: &str, second: f64) -> Vec<f64> {
         let (k1, b) = (BM25_K1, BM25_B);

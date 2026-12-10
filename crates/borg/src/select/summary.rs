@@ -167,6 +167,20 @@ pub enum Label {
 }
 
 impl Label {
+    /// The label a verdict record of `kind` gives (outcome.rs `asked_…`), None for any other kind: the
+    /// one map from verdict kinds to labels (this fold, `fold_final`).
+    #[must_use]
+    pub(crate) fn of_kind(kind: &str) -> Option<Label> {
+        match kind {
+            outcome::CHANGED => Some(Label::Changed),
+            outcome::IGNORED => Some(Label::Ignored),
+            outcome::UNCLEAR => Some(Label::Unclear),
+            outcome::NOT_ARISEN => Some(Label::NotArisen),
+            outcome::REMAINS => Some(Label::Remains),
+            _ => None,
+        }
+    }
+
     /// Does a verdict of kind `next` replace this one? A verdict (changed, ignored, not arisen) replaces
     /// anything; a pending one (unclear, remains) an open or censored mark or another pending one, so
     /// the latest pending verdict shows; a censored mark only an open one.
@@ -190,6 +204,23 @@ impl Label {
     #[must_use]
     pub fn verdict(self) -> bool {
         matches!(self, Label::Changed | Label::Ignored | Label::NotArisen)
+    }
+}
+
+/// One verdict record folded into each (session, check, lesson)'s final label `finals`: a record of
+/// `kind` on channel `channel` at check `check` labels each of `keys` when its label `yields_to` it.
+/// Placebos and records without a check join nothing, and a kind without a label is skipped. The one
+/// rule rank.rs (`changed_in`) and wording_replay.rs (`finals`) join verdicts by. O(keys).
+pub(crate) fn fold_final<K: std::hash::Hash + Eq>(finals: &mut HashMap<K, Label>, kind: &str, channel: &str, check: &str, keys: impl IntoIterator<Item = K>) {
+    if channel == outcome::PLACEBO || check.is_empty() {
+        return;
+    }
+    let Some(next) = Label::of_kind(kind) else { return };
+    for k in keys {
+        let e = finals.entry(k).or_default();
+        if e.yields_to(next) {
+            *e = next;
+        }
     }
 }
 
@@ -793,13 +824,12 @@ impl Summary {
             _ => {}
         }
         let Ok(o) = serde_json::from_str::<Outcome>(line) else { return };
+        if let Some(label) = Label::of_kind(&o.kind) {
+            self.verdict(&o, label, ix);
+            return;
+        }
         match o.kind.as_str() {
             outcome::GRADED => self.graded(&o, ix),
-            outcome::CHANGED => self.verdict(&o, Label::Changed, ix),
-            outcome::IGNORED => self.verdict(&o, Label::Ignored, ix),
-            outcome::UNCLEAR => self.verdict(&o, Label::Unclear, ix),
-            outcome::NOT_ARISEN => self.verdict(&o, Label::NotArisen, ix),
-            outcome::REMAINS => self.verdict(&o, Label::Remains, ix),
             outcome::NOT_CORRECTED => self.settled(&o, ix),
             outcome::ASKED | outcome::DELIVERY => self.delivered(&o, ix),
             // A session without a graded check or settle has nothing to tally: no entry for it.

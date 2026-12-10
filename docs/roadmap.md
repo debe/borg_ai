@@ -209,7 +209,7 @@ ask).
 ## Lesson wording: what a lesson says
 
 Selection is learned; the wording of a lesson never was. One fixed prompt writes it, and only merges
-reword it. Since 0.14.1 every `asked` record carries the wording it delivered (`ver`).
+reword it. Since 0.15.0 every `asked` record carries the wording it delivered (`ver`).
 
 **Measured (2026-12-08, offline):**
 - **About 1 judged lesson in 5 is too broad.** It is delivered on every channel where its point never
@@ -251,6 +251,80 @@ reword it. Since 0.14.1 every `asked` record carries the wording it delivered (`
 **Too narrow** (a lesson not delivered where its concern recurred) cannot be diagnosed yet. Too few
 replayable cases exist, and nothing records when a lesson version was learned. Recording that learn
 time comes first.
+
+## Lesson importance: value over frequency
+
+The worry: as stores grow, lessons of small value fill the budget and push out the ones that change
+the work. A lesson's weight today is its activation (how often and how recently it was used) times a
+draw from its usefulness.
+
+**Measured (2026-12-09, offline, 0 tokens):**
+- **Severity is its own axis.** Reviewer severity (blocker to nit) is independent of how often a point
+  comes up and of how often it changes the work. A pairwise consequence scale from the logged order of
+  deliveries is valid but weak.
+- **Ranking by value instead of frequency failed its replay.** Past checks of two stores (28 days each)
+  were replayed with the weight replaced by the value posterior, P(the work changes | the point comes
+  up), at the logged budget and at half of it. The pre-registered bars were all missed: the lessons
+  that change the work were delivered less, not more, under pressure (−0.14, lower bound −0.24), and
+  adding the severity scale made it worse.
+- **Neither ranking tells a useful delivery from a wasted one.** Split by the real verdict, the value
+  ranking drops deliveries that changed the work and deliveries whose point never came up at the same
+  rate, and fills the slots with lessons that have no verdict there. Whether a lesson's point comes up
+  depends on the check, not on the lesson's past value.
+- **The waste is "never came up", not "ignored":** 73% of early deliveries; ignored deliveries are rare.
+- `borg debug wording --ranking` runs such replays.
+
+- **How much a change mattered, measured pairwise.** A model compared 3,480 pairs of real changes
+  ("which prevented the more costly mistake?"), blind to frequency, store and severity ($7.76). The scale
+  is consistent (78% of swapped repeats agree) and agrees with reviewer severity it never saw (τ 0.22,
+  lower bound 0.16). Low-impact lessons are doc and cleanup sweeps; high-impact ones are races, hot-path
+  cost and false PASS verdicts.
+- **Today's ranking is indifferent to impact.** Under a halved budget it keeps high- and low-impact
+  changes alike (0.49 against 0.52 mid-turn). Lessons of low impact take about a third of early delivery.
+- **A learned ranking failed its replay (2026-12-10).** Each lesson was ranked by expected impact per
+  token: the chance that delivering it changes the work, times its measured impact, divided by its size.
+  The chance came from a model fit on past outcomes, with frequency, usefulness, relevance and the
+  channel as inputs whose weights it learned. Fit only on the weeks before the replayed ones, about 500
+  labels, it predicted the replayed weeks worse than a constant. Every bar was missed, and even with
+  impact known in hindsight it failed. Impact did shift early delivery toward high-impact changes
+  (+0.20 top minus bottom quartile, against −0.03 today), but not significantly.
+- **This replay cannot prove a different ranking.** Labels exist only for what today's rule delivered.
+  A ranking that swaps a third of the deliveries is scored as losing them, and what it swaps in has no
+  label. The bars measure how far a ranking moves from today's, not whether it is better.
+
+- **An off-policy test from the pool's own random draws works (2026-12-10).** Every check shows the
+  grading model some lessons outside the ranking, drawn at random with a logged chance. Weighting their
+  real outcomes by that chance values any ranking without the replay's bias; the logs hold enough of
+  them (effective sample over 2,800 per ranking).
+  - **Today's order barely separates value.** A lesson the ranking left out, shown by the random draw,
+    changed the work as often as one it ranked in (0.87% against 0.90% per shown lesson).
+  - **Impact runs against frequency of change.** Lessons whose past changes mattered most change the
+    work less often (AUC 0.40 within the random draws), so weighting by impact gained nothing.
+  - **A learned ranking by expected changes per token** fit 41% more (shorter) lessons into the same
+    budget and gained +0.30 changes per check [+0.02, +0.60]. The pre-registered impact-weighted bar was
+    missed (+0.25 [−0.06, +0.63]), and with exact chances only the gain is not significant.
+  - **Paid judging cannot tighten it.** The noise is which few shown lessons the grader delivers (2%),
+    not whether their point came up; even an outcome model that knew every delivery would narrow the
+    interval by a fifth. A blind judge was built and reviewed, then stopped at $0.
+
+**Next.** Ranking is the main hand-set part of delivery (relevance × frequency × usefulness × trust,
+fixed early cutoffs), and the off-policy estimate is the instrument to replace it:
+- **Built (Slice R1, 2026-12-10): value per token, live, per collective, reverted by its measured
+  value.** Each collective fits its own ranking at the session end (I3's prior sd and lesson effects,
+  anchored on today's fill order, shortlist included) and uses it by default once it has a change to
+  learn from; the pool's random draws stay, so every refit values the learned orders that filled the
+  pools against today's, and an interval below 0 from at least 4 differing sessions reverts the
+  collective to today's order while that evidence stays in the newest 256 sessions. Fit before the
+  off-policy test's window and valued on it, R1's own form gained +0.21 changes per check
+  [+0.01, +0.49] over today's 0.57 (+38%). A held-out log-likelihood gate was built first and dropped:
+  it kept today's order on both stores. `borg debug ope --store` is the estimate in Rust, valuing a
+  model only out of sample. Only live use can tell whether the grader treats more, shorter lessons in
+  the same tokens the same way.
+- **The early and queued channels** keep today's order; early deliveries log their ranking features so
+  the next slice can learn the early order the same way.
+- **Relevance at the check stays the bottleneck:** no ranking tells which lessons will change the work.
+- Pool budgets cannot be judged by replay until it reproduces the live and queued channels (0.75 and
+  0.57 against the 0.80 anchor).
 
 ## Messages and the mesh
 

@@ -264,3 +264,29 @@ fn a_restatement_after_an_older_tagged_record_sets_aside_the_latest_prompt() {
     let skipped = std::fs::read_to_string(corp.join("episodes-not-lessons.txt")).unwrap_or_default();
     assert!(!skipped.contains(veto[0]["id"].as_str().unwrap()), "the older veto is not set aside: {skipped}");
 }
+
+/// A lesson move fits no ranking (rank.rs): the fit reads only a store's pool log and outcomes, which a
+/// move leaves as they were, so the command returns without one and the next session end refits each
+/// store as usual; the moved lesson ranks in its new store at no lesson effect meanwhile.
+#[test]
+fn a_lesson_move_fits_no_ranking() {
+    let root = setup("rank");
+    let app = root.join("work/app");
+    let (corp, oss) = (store(&root, "corp"), store(&root, "oss"));
+    append(
+        &corp.join("lessons.jsonl"),
+        &json!({"id": "L1", "origin_ms": 1, "repo": "lib", "question": "Does the parser keep upstream's grammar?", "situations": [], "consequence": "forks drift",
+        "support": 1, "episodes": ["e1"], "history": [], "version": 1, "engineers": ["me@x"]}),
+    );
+    for s in [&corp, &oss] {
+        std::fs::create_dir_all(s).unwrap();
+        std::fs::write(s.join("pools.jsonl"), "").unwrap();
+    }
+    let (_, err, code) = borg(&root, &app, &["move", "L1", "--to", "oss", "--apply"]);
+    assert_eq!(code, Some(0), "{err}");
+    for s in [&corp, &oss] {
+        assert!(!s.join("rank-model.json").exists(), "{}: no fit in the move", s.display());
+        let fits = lines(&s.join("stats/events.jsonl")).into_iter().filter(|e| e["kind"] == "rank_fit").count();
+        assert_eq!(fits, 0);
+    }
+}

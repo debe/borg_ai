@@ -748,8 +748,9 @@ fn watched(home: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
         // Learning health folds the lessons, the rollups and the local events.
         ("learning", vec![home.join("lessons.jsonl"), home.join("stats.jsonl"), stats::events_path(home)]),
         // The selection summary's cache, and the outcome log whose tail it folds on every read; the pool
-        // log its miss causes fold (borg pools.rs).
-        ("select", vec![home.join(borg::select::summary::CACHE), home.join("outcomes.jsonl"), borg::pools::path(home)]),
+        // log its miss causes fold (borg pools.rs); the store's ranking the view shows (borg top.rs
+        // `ranking`), written by a refit after the summary and deleted by an erase.
+        ("select", vec![home.join(borg::select::summary::CACHE), home.join("outcomes.jsonl"), borg::pools::path(home), borg::rank::path(home)]),
         // The Cube (mesh.rs): the messages, who was shown them and the hand-offs, the lessons and who
         // stamped them, the absorbs, this node's sessions, the drones and its links. Not the stats event
         // log, which changes on every hook and moves none of it.
@@ -1046,8 +1047,9 @@ mod tests {
         assert_eq!(rows, [("Ann".into(), 28, 3), ("David (david.a@example.com)".into(), 1, 1), ("David (david.b@example.com)".into(), 2, 1)]);
     }
 
-    /// The page refetches the selection when its summary cache, the outcome log the summary folds, or
-    /// the pool log changes; the cache and the pool log alone change no other view.
+    /// The page refetches the selection when its summary cache, the outcome log the summary folds, the
+    /// pool log or the store's ranking changes; the cache, the pool log and the ranking alone change no
+    /// other view.
     #[test]
     fn the_selection_view_follows_its_summary_and_the_outcomes() {
         let home = std::env::temp_dir().join(format!("borg-web-watch-select-{}", std::process::id()));
@@ -1063,7 +1065,14 @@ mod tests {
         assert!(changed(&cached, &logged).contains(&"select"));
         // The pool log its miss causes fold.
         std::fs::write(borg::pools::path(&home), "{}\n").unwrap();
-        assert_eq!(changed(&logged, &fingerprint(&home)), ["select"]);
+        let pooled = fingerprint(&home);
+        assert_eq!(changed(&logged, &pooled), ["select"]);
+        // The ranking a refit writes after the summary, and an erase deletes.
+        std::fs::write(borg::rank::path(&home), "{}").unwrap();
+        let ranked = fingerprint(&home);
+        assert_eq!(changed(&pooled, &ranked), ["select"]);
+        std::fs::remove_file(borg::rank::path(&home)).unwrap();
+        assert_eq!(changed(&ranked, &fingerprint(&home)), ["select"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 

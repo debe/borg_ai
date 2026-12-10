@@ -157,3 +157,104 @@ fn shadow_scores_never_reach_the_prompt() {
     assert_eq!(with.len(), 2);
     assert_eq!(with, without, "byte-identical prompts");
 }
+
+/// The prefix of a pool line (`ids` up to `prefix`), in fill order.
+fn prefix_of(p: &Value) -> Vec<String> {
+    let n = p["prefix"].as_u64().unwrap() as usize;
+    p["ids"].as_array().unwrap()[..n].iter().map(|x| x.as_str().unwrap().to_string()).collect()
+}
+
+/// The store's ranking (rank.rs, Slice R1) at a pool the budget cuts. Without a model, and with one at
+/// its prior, the pool fills in today's order and its line says so (`rank` today, nothing moved), each
+/// row with its line's tokens. A learned model (here one lesson's effect, the oldest of six that tie on
+/// their words, so last in today's order) fills the prefix by its key: that lesson first, the line naming
+/// the model's hash and that the prefix moved.
+#[test]
+fn a_learned_ranking_fills_the_prefix_and_names_itself() {
+    let env: Vec<(&str, &str)> = ENV.into_iter().chain([("BORG_STOP_POOL_TOKENS", "90")]).collect();
+    let run = |name: &str, model: Option<&borg::rank::RankModel>| -> Value {
+        let root = setup(name);
+        if let Some(m) = model {
+            borg::rank::write(&corp(&root), m).unwrap();
+        }
+        turn(&root, "r1", "Tidy the budget handling of the Orion net", &env);
+        let pools = lines(&corp(&root).join("pools.jsonl"));
+        let _ = std::fs::remove_dir_all(root);
+        let [p] = &pools[..] else { panic!("one line per check: {pools:?}") };
+        p.clone()
+    };
+    let today = run("rank-none", None);
+    let prior = run("rank-prior", Some(&borg::rank::RankModel::prior()));
+    for p in [&today, &prior] {
+        assert_eq!((p["rank"].as_str(), p["moved"].as_bool()), (Some("today"), Some(false)), "{p}");
+        assert_eq!(p["tokens"].as_array().map(Vec::len), p["ids"].as_array().map(Vec::len), "tokens aligned with ids: {p}");
+        assert!(p["tokens"].as_array().unwrap().iter().all(|t| t.as_u64().is_some_and(|t| t > 0)), "{p}");
+    }
+    assert_eq!(prefix_of(&prior), prefix_of(&today), "a model at its prior is today's order");
+    assert!(!prefix_of(&today).contains(&"G0".to_string()), "the premise: today's prefix leaves G0 out: {today}");
+    let at = |p: &Value, id: &str| p["ids"].as_array().unwrap().iter().position(|x| x == id).unwrap();
+    assert!(today["bm25q"][at(&today, "G0")].as_f64().unwrap() > 0.0, "G0 matches the work: {today}");
+
+    let mut learned = borg::rank::RankModel { lessons: [("G0".to_string(), 20.0)].into(), ..borg::rank::RankModel::prior() };
+    learned.hash = learned.content_hash();
+    assert!(!learned.is_prior());
+    let p = run("rank-learned", Some(&learned));
+    assert_eq!((p["rank"].as_str(), p["moved"].as_bool()), (Some(learned.hash.as_str()), Some(true)), "{p}");
+    assert_eq!(prefix_of(&p).first().map(String::as_str), Some("G0"), "the learned key fills first: {p}");
+    // Each row's place in today's fill order, a permutation, so an estimate replays today's on these draws.
+    let mut places: Vec<u64> = p["today"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+    places.sort_unstable();
+    assert_eq!(places, (0..p["ids"].as_array().unwrap().len() as u64).collect::<Vec<_>>(), "{p}");
+    for q in [&today, &prior] {
+        assert_eq!(q["today"], serde_json::json!([]), "today's order logs no places: {q}");
+        assert_eq!(q["rel"].as_array().map(Vec::len), q["ids"].as_array().map(Vec::len), "{q}");
+    }
+    // Every line logs each row's place in the order that filled it, a permutation (rank.rs `fill_order`).
+    for q in [&today, &prior, &p] {
+        let mut fill: Vec<u64> = q["fill"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect();
+        fill.sort_unstable();
+        assert_eq!(fill, (0..q["ids"].as_array().unwrap().len() as u64).collect::<Vec<_>>(), "{q}");
+    }
+    // The draws past the prefix stay exact for this order: 1 in the prefix, pt + (1 − pt)·π_b past it.
+    let prefix = p["prefix"].as_u64().unwrap() as usize;
+    let (pi, pt) = (floats(&p["pi"]), p["pt"].as_f64().unwrap());
+    assert!(pi[..prefix].iter().all(|x| *x == Some(1.0)) && pi[prefix..].iter().all(|x| x.is_some_and(|x| x >= (pt * 1e4).round() / 1e4 - 1e-9)), "{p}");
+
+    // The same learned model reverted by its measured value (rank.rs `RankModel::in_use`) fills the
+    // pool as today's order does: the same order, prefix, chances and log columns; only the draws,
+    // seeded by each run's own check id, may differ.
+    let worse = borg::rank::Monitor { since_ms: 1, checks: 40, sessions: 9, differed: 6, mean: -0.4, lo: -0.7, hi: -0.1 };
+    let reverted = borg::rank::RankModel { value: Some(worse), reverted: true, ..learned.clone() };
+    assert!(borg::rank::reverts(reverted.value.as_ref()) && !reverted.in_use());
+    let r = run("rank-reverted", Some(&reverted));
+    for key in ["rank", "moved", "today", "fill", "pi", "pt", "prefix", "budget", "tokens", "rel", "bm25q", "w", "trust", "flags"] {
+        assert_eq!(r[key], today[key], "{key}: a reverted model fills as today's order: {r}");
+    }
+    assert_eq!(prefix_of(&r), prefix_of(&today), "{r}");
+    let ids = |p: &Value| p["ids"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids(&r), ids(&today), "the same eligible lessons");
+}
+
+/// A learned order fills a pool only where the pool's row lands in the model's own store (hook.rs
+/// `records_reach_gate`): with the stop's own check (`BORG_ASYNC=off`) or with learning off no row records
+/// it, so today's order fills the pool and its cost line names no model.
+#[test]
+fn a_learned_ranking_fills_only_pools_whose_row_it_records() {
+    let mut learned = borg::rank::RankModel { lessons: [("G0".to_string(), 20.0)].into(), ..borg::rank::RankModel::prior() };
+    learned.hash = learned.content_hash();
+    for (name, off) in [("rank-sync", ("BORG_ASYNC", "off")), ("rank-unlearned", ("BORG_LEARN", "off"))] {
+        let env: Vec<(&str, &str)> = ENV.into_iter().filter(|(k, _)| *k != off.0).chain([off, ("BORG_STOP_POOL_TOKENS", "90")]).collect();
+        let root = setup(name);
+        borg::rank::write(&corp(&root), &learned).unwrap();
+        hook(&root, "r2", "prompt", json!({"prompt": "Tidy the budget handling of the Orion net"}), &env);
+        hook(&root, "r2", "post_tool", json!({"tool_name": "Edit", "tool_input": {"file_path": "/x/net.rs", "new_string": "reset arc"}}), &env);
+        hook(&root, "r2", "stop", json!({"last_assistant_message": "I drop the budget token with a reset arc.", "stop_hook_active": false}), &env);
+        until("the pool's cost line", || state(&root, "r2", "cost").contains("pool mode=all"));
+        let lock = corp(&root).join("state/r2.checking.lock");
+        until("the check to end", || std::fs::OpenOptions::new().write(true).open(&lock).map_or(true, |f| f.try_lock().map(|()| f.unlock()).is_ok()));
+        let cost = state(&root, "r2", "cost");
+        assert!(cost.contains("budget=full") && !cost.contains("rank="), "{name}: today's order fills the pool: {cost}");
+        assert!(!corp(&root).join("pools.jsonl").exists(), "{name}: no pool row");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

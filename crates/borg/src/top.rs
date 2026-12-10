@@ -613,6 +613,49 @@ pub struct Selection {
     /// from `Selection::of`, and None before a check logged its pool.
     pub boundary: f64,
     pub misses: Option<crate::pools::Misses>,
+    /// The store's ranking (rank.rs, `ranking`): the order its pools fill in and how far it moved from
+    /// today's. Read by `selection`; None from `Selection::of`, and None while the store has no model.
+    pub ranking: Option<Ranking>,
+    /// Why the store's model file is refused (rank.rs `RankError`: another version, a torn file, a hash
+    /// not its content's), so the hooks fill pools in today's order; None when it reads or is missing.
+    /// `borg status` says it; the page does not read it yet, so it is serialised only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranking_refused: Option<String>,
+}
+
+/// A store's ranking (rank.rs) as `borg status` and the web's Conscience tab show it (`ranking_line`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Ranking {
+    /// Whether the hooks fill the store's pools in its learned order (rank.rs `RankModel::in_use`); false:
+    /// today's order, and `because` says why.
+    pub learned: bool,
+    /// Why today's order fills the pools (`because`): no change label yet, a failed fit, or the learned
+    /// order measured worse; None when the learned order is in use. `reverted`: that last reason (rank.rs
+    /// `RankModel::reverted`), whose text already holds the value.
+    pub because: Option<String>,
+    pub reverted: bool,
+    /// Its forgetting's half-life in sessions (None: none), and the features whose coefficients moved off
+    /// their prior mean (`RankModel::moved`) of all (`rank::K`).
+    pub half_life: Option<u32>,
+    pub moved: usize,
+    pub features: usize,
+    /// What it was fit on: sessions, the shown lessons it read, the rows it fit (every positive and the
+    /// sampled negatives), positives, whether the fit converged; when it was fit (epoch ms).
+    pub sessions: u32,
+    pub shown: u32,
+    pub rows: u32,
+    pub positives: u32,
+    pub converged: bool,
+    pub at_ms: i64,
+    /// The pool checks a learned order filled in the whole pool log (all time, not the refit's window),
+    /// and of them those whose prefix differed from today's (pools.rs `Misses::learned`, `moved`).
+    pub checks: u64,
+    pub differs: u64,
+    /// The learned orders that filled the store's pools against today's: logged − today in changes per
+    /// check with its 95% interval, over the checks a learned order filled in the newest sessions the
+    /// refit read (`sessions`; rank.rs `RankModel::value`, measured at the refit; `n` the checks); None
+    /// before a learned order filled one.
+    pub value: Option<Estimate>,
 }
 
 /// The randomised question-count test of the learned policy (select/policy.rs `choose`; docs/delivery.md
@@ -1016,6 +1059,8 @@ impl Selection {
             judge: Vec::new(),
             boundary: 0.0,
             misses: None,
+            ranking: None,
+            ranking_refused: None,
         }
     }
 
@@ -1066,7 +1111,101 @@ pub fn selection(lessons: &Path, policy: select::Policy) -> Selection {
     s.boundary = crate::whole::boundary_share();
     // The pool log beside the store's outcomes (pools.rs `path`).
     s.misses = lessons.parent().map(crate::pools::misses).filter(|m| m.checks > 0);
+    match lessons.parent().map(|home| ranking(home, s.misses.as_ref())) {
+        Some(Ok(r)) => s.ranking = r,
+        Some(Err(e)) => s.ranking_refused = Some(e.to_string()),
+        None => {}
+    }
     s
+}
+
+/// The ranking of the store at `home` (`Ranking`): its model (rank.rs `stored`), the checks a learned
+/// order filled from the pool log's fold `misses` (pools.rs `Misses`), and the value the refit measured
+/// (rank.rs `RankModel::value`; never computed here). None without a model file.
+///
+/// # Errors
+///
+/// As rank.rs `read`: a model file that cannot be read or is refused.
+pub fn ranking(home: &Path, misses: Option<&crate::pools::Misses>) -> Result<Option<Ranking>, crate::rank::RankError> {
+    let Some(m) = crate::rank::stored(home)? else { return Ok(None) };
+    let value =
+        m.value
+            .map(|v| Estimate { name: "logged − today".into(), unit: "changes per check".into(), mean: v.mean, lo: v.lo, hi: v.hi, n: u64::from(v.checks) });
+    Ok(Some(Ranking {
+        learned: m.in_use(),
+        because: m.today_because().map(|t| today_because(t, value.as_ref())),
+        reverted: m.today_because() == Some(crate::rank::Today::Reverted),
+        half_life: m.half_life,
+        moved: m.moved(),
+        features: crate::rank::K,
+        sessions: m.sessions,
+        shown: m.shown,
+        rows: m.rows,
+        positives: m.positives,
+        converged: m.converged,
+        at_ms: m.at_ms,
+        checks: misses.map_or(0, |x| x.learned),
+        differs: misses.map_or(0, |x| x.moved),
+        value,
+    }))
+}
+
+/// Why a store's ranking is today's (`Ranking::because`, shown by `ranking_line` and the web's Conscience
+/// tab): no change label to fit on, a fit that failed, or the learned order measured worse (`value`, the
+/// refit's measure; rank.rs module doc states when a revert lifts).
+#[must_use]
+pub fn today_because(t: crate::rank::Today, value: Option<&Estimate>) -> String {
+    use crate::rank::Today;
+    match (t, value) {
+        (Today::NoLabel, _) => "no change label to learn from yet".into(),
+        (Today::FitFailed, _) => "the fit failed, so today's stays".into(),
+        (Today::Reverted, Some(v)) => format!(
+            "the learned order measured worse: {:+.2} [{:+.2}, {:+.2}] changes per check over {} checks; today's holds while that evidence stays in the newest {} sessions",
+            v.mean,
+            v.lo,
+            v.hi,
+            v.n,
+            crate::select::policy::FIT_SESSIONS
+        ),
+        (Today::Reverted, None) => {
+            format!("the learned order measured worse; today's holds while that evidence stays in the newest {} sessions", crate::select::policy::FIT_SESSIONS)
+        }
+    }
+}
+
+/// The store's ranking as one line (`borg status`): the order in use, and for a learned one its
+/// half-life, the features it moved, how often it changed a pool's prefix and its value against today's;
+/// for a model file the hooks refuse (`Selection::ranking_refused`), why.
+#[must_use]
+pub fn ranking_line(r: Option<&Ranking>, refused: Option<&str>) -> String {
+    if let Some(why) = refused {
+        return format!("today's order (the model file is refused: {why}; the next `borg learn` writes a new one)");
+    }
+    let Some(r) = r else {
+        return "today's order (no model yet: `borg learn` fits one once the store logs its pools)".into();
+    };
+    let fit = format!("fit on {} sessions, {} changes of {} shown lessons ({} rows fit)", r.sessions, r.positives, r.shown, r.rows);
+    let value = r.value.as_ref().map(|v| {
+        format!(
+            "learned orders against today's on their checks of the newest {} sessions: {:+.2} [{:+.2}, {:+.2}] changes per check over {} checks",
+            r.sessions, v.mean, v.lo, v.hi, v.n
+        )
+    });
+    if !r.learned {
+        let why = r.because.as_deref().unwrap_or("no learned order in use");
+        let mut parts = vec![format!("today's order: {why} · {fit}")];
+        // A revert's reason already holds the value.
+        parts.extend(value.filter(|_| !r.reverted));
+        return parts.join(" · ");
+    }
+    let half = r.half_life.map_or("no forgetting".to_string(), |h| format!("half-life {h} sessions"));
+    let mut parts = vec![format!("learned ({half}, {} of {} features moved off today's) · {fit}", r.moved, r.features)];
+    parts.push(match r.checks {
+        0 => "no pool check filled by it yet".into(),
+        n => format!("filled {n} pool checks in all, prefix differed from today's in {} ({:.0}%)", r.differs, 100.0 * r.differs as f64 / n as f64),
+    });
+    parts.push(value.unwrap_or_else(|| "value against today's not measured yet (measured at the next refit after a learned order fills a pool)".into()));
+    parts.join(" · ")
 }
 
 /// `n` with its thousands grouped (`72,000`).
@@ -1700,6 +1839,78 @@ corp (team): 3 drone(s), 2 active, 1 remote
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The ranking line: no model, today's with each reason (no change label, a failed fit, the learned
+    /// order measured worse), and a learned order with how far it moved the pools and the refit's
+    /// measured value.
+    #[test]
+    fn the_ranking_line_says_which_order_fills_the_pool() {
+        use crate::rank::Today;
+        assert!(ranking_line(None, None).starts_with("today's order (no model yet"), "{}", ranking_line(None, None));
+        let today = Ranking {
+            because: Some(today_because(Today::NoLabel, None)),
+            features: 8,
+            sessions: 54,
+            shown: 44_842,
+            rows: 10_575,
+            positives: 0,
+            converged: true,
+            ..Ranking::default()
+        };
+        assert_eq!(
+            ranking_line(Some(&today), None),
+            "today's order: no change label to learn from yet · fit on 54 sessions, 0 changes of 44842 shown lessons (10575 rows fit)"
+        );
+        let worse = Estimate { mean: -0.3, lo: -0.6, hi: -0.02, n: 40, ..Estimate::default() };
+        let reverted =
+            Ranking { because: Some(today_because(Today::Reverted, Some(&worse))), reverted: true, value: Some(worse), positives: 485, ..today.clone() };
+        assert_eq!(
+            ranking_line(Some(&reverted), None),
+            "today's order: the learned order measured worse: -0.30 [-0.60, -0.02] changes per check over 40 checks; today's holds while that evidence stays in the newest 256 sessions · fit on 54 sessions, 485 changes of 44842 shown lessons (10575 rows fit)"
+        );
+        assert!(
+            ranking_line(Some(&Ranking { because: Some(today_because(Today::FitFailed, None)), ..today.clone() }), None)
+                .starts_with("today's order: the fit failed, so today's stays · ")
+        );
+        let learned = Ranking { learned: true, because: None, half_life: Some(8), moved: 2, checks: 40, differs: 10, positives: 485, ..today };
+        assert_eq!(
+            ranking_line(Some(&learned), None),
+            "learned (half-life 8 sessions, 2 of 8 features moved off today's) · fit on 54 sessions, 485 changes of 44842 shown lessons (10575 rows fit) · filled 40 pool checks in all, prefix differed from today's in 10 (25%) · value against today's not measured yet (measured at the next refit after a learned order fills a pool)"
+        );
+        let valued = Ranking { value: Some(Estimate { mean: 0.3, lo: 0.02, hi: 0.6, n: 40, ..Estimate::default() }), checks: 0, half_life: None, ..learned };
+        assert!(
+            ranking_line(Some(&valued), None).ends_with("no pool check filled by it yet · learned orders against today's on their checks of the newest 54 sessions: +0.30 [+0.02, +0.60] changes per check over 40 checks"),
+            "{}",
+            ranking_line(Some(&valued), None)
+        );
+    }
+
+    /// A store's ranking from its model file: none without one; a learned one with the pool log's counts.
+    #[test]
+    fn the_ranking_reads_the_stores_model_and_the_pool_logs_counts() {
+        let home = std::env::temp_dir().join(format!("borg-top-ranking-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(ranking(&home, None).unwrap(), None);
+        let mut m = crate::rank::RankModel { half_life: Some(16), sessions: 9, positives: 4, rows: 30, ..crate::rank::RankModel::prior() };
+        m.coef[crate::rank::VECTOR] = 1.5;
+        m.sd[crate::rank::VECTOR] = 0.4;
+        m.hash = m.content_hash();
+        crate::rank::write(&home, &m).unwrap();
+        let misses = crate::pools::Misses { learned: 7, moved: 3, ..Default::default() };
+        let r = ranking(&home, Some(&misses)).unwrap().unwrap();
+        assert_eq!((r.learned, r.half_life, r.moved, r.features, r.checks, r.differs, r.value), (true, Some(16), 1, 8, 7, 3, None));
+        assert_eq!((r.because, r.reverted), (None, false));
+        assert!(r.converged, "the prior's fit converged");
+        // A model file the hooks refuse is no "no model yet": the status line says why.
+        let text = std::fs::read_to_string(crate::rank::path(&home)).unwrap();
+        std::fs::write(crate::rank::path(&home), text.replacen(r#""v":1"#, r#""v":2"#, 1)).unwrap();
+        let s = selection(&home.join("lessons.jsonl"), select::Policy::Learned);
+        assert_eq!(s.ranking, None);
+        let line = ranking_line(s.ranking.as_ref(), s.ranking_refused.as_deref());
+        assert!(line.contains("refused") && line.contains("version 2 (this binary reads 1)"), "{line}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The pool log's part of the selection line: its checks, size and share, then the low first applies
     /// by cause, the most frequent first, causes that never happened left out.
     #[test]
@@ -1712,6 +1923,7 @@ corp (team): 3 drone(s), 2 active, 1 remote
             low: 5,
             drawn: 2,
             causes: causes(&[("scope", 0), ("no_word_match", 1), ("demoted", 3), ("other", 1)]),
+            ..Default::default()
         };
         assert_eq!(
             misses_line(&m, 0.15),
@@ -1833,7 +2045,7 @@ corp (team): 3 drone(s), 2 active, 1 remote
         let v = serde_json::to_value(learned()).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        let want = "allowance at boundary budget checks declaration default delivery deviations effects evaluation fallbacks fit gate half_life judge labels latency ledger measurement misses policy pool sessions source spend test";
+        let want = "allowance at boundary budget checks declaration default delivery deviations effects evaluation fallbacks fit gate half_life judge labels latency ledger measurement misses policy pool ranking sessions source spend test";
         assert_eq!(keys, want.split(' ').collect::<Vec<_>>());
         assert_eq!((&v["budget"], &v["spend"][0]["source"], &v["deviations"][0]["whole"]), (&Value::Null, &json!("stop"), &json!(400)));
         let mut keys: Vec<&str> = v["evaluation"].as_object().unwrap().keys().map(String::as_str).collect();

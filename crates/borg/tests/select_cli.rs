@@ -376,6 +376,13 @@ fn an_early_delivery_names_its_own_check_on_its_marker_and_record() {
     assert!(edits.contains(&format!("#borg-work \n{marker}\n")), "the work so far (none yet) before it: {edits}");
     // Its score as a share of the best on-topic match, for a learned early rule: it is the best.
     assert_eq!(asked["rel"], json!([1.0]), "{asked}");
+    // Its ranking features beside its propensity (rank.rs `NAMES`), for the next slice's early order:
+    // the best match (relative 1), no vector hit, no Q yet, its line's tokens.
+    let x = asked["features"][0].as_array().unwrap_or_else(|| panic!("{asked}"));
+    assert_eq!(x.len(), borg::rank::K, "{asked}");
+    let at = |name: &str| x[borg::rank::NAMES.iter().position(|n| *n == name).unwrap()].as_f64().unwrap();
+    assert_eq!((at("relative"), at("vector"), at("q")), (1.0, 0.0, 0.0), "{asked}");
+    assert!(at("ln_bm25") > 0.0 && at("ln_tokens") > 0.0, "{asked}");
     assert!(shown_ver(asked, &["Mdrain"]), "the wording it showed: {asked}");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -817,5 +824,22 @@ fn the_evidence_rules_hand_overs_of_lessons_the_fixed_rule_asks_are_never_cut_by
     assert!(cut.is_empty(), "{cut:?}");
     let handed: Vec<_> = routes(&root).into_iter().filter(|r| r.0 == check && r.1 == "free").flat_map(|r| r.3).collect();
     assert_eq!(handed, free, "{:?}", routes(&root));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The session's end refits the store's ranking (rank.rs `refresh`, beside the selection's fit): a store
+/// with a pool log gets its model, at today's order without any pool check, and a `rank_fit` event; one
+/// without a pool log gets none.
+#[test]
+fn the_session_end_refits_the_ranking() {
+    let root = setup("rank-learn");
+    learn(&root, "k0");
+    assert!(!store(&root).join("rank-model.json").exists(), "no pool log, nothing to fit");
+    std::fs::write(store(&root).join("pools.jsonl"), "").unwrap();
+    learn(&root, "k1");
+    let m = borg::rank::read(&store(&root).join("rank-model.json")).unwrap();
+    assert!(m.is_prior(), "{m:?}");
+    let events = std::fs::read_to_string(store(&root).join("stats/events.jsonl")).unwrap_or_default();
+    assert!(events.lines().any(|l| l.contains(r#""kind":"rank_fit""#) && l.contains(r#""why":"today""#)), "{events}");
     let _ = std::fs::remove_dir_all(root);
 }

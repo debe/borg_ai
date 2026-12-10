@@ -55,12 +55,14 @@
 //!   a quarantine that stopped midway leaves; a quarantine writes it and renames it over its log under the
 //!   write fence, so the erase never meets one in flight): rewritten the same way. This module's own
 //!   leftover temporary files, beside any file it rewrites, are deleted.
-//! - Derived: `beliefs*.bin` and `select-summary.json` are deleted when the outcome log changed, since
+//! - Derived: `beliefs*.bin`, `select-summary.json` and `rank-model.json` are deleted when the outcome log changed, since
 //!   their checks miss an edit that keeps a log's length (facts.rs, select/summary.rs `read_at`). A
 //!   summary or beliefs a hook or `borg learn` folded from the old log before the erase and saves after
 //!   it names that log's inode (select/summary.rs `Summary::log`, facts.rs's checkpoint) and is never
-//!   resumed. The vector index is dropped and rebuilt when it holds an erased lesson. `reach-plan.json` is
-//!   deleted when it names one. `mesh/origins.jsonl` loses the records of the synced lines removed.
+//!   resumed. The vector index is dropped and rebuilt when it holds an erased lesson. `reach-plan.json` and
+//!   `rank-model.json` are deleted when they name one: the ranking holds a number per lesson id (rank.rs),
+//!   a cache the next `borg learn` fits again from the pool log and the outcomes, which keep the ids (no
+//!   text) by design, as below. `mesh/origins.jsonl` loses the records of the synced lines removed.
 //! - The synced logs no id rule changes, `outcomes-team.jsonl` (outcome.rs `TEAM_FILE`), `messages.jsonl`
 //!   (msg.rs `FILE`) and `absorbed.jsonl` (absorb.rs `FILE`), and every synced log the rules above pass
 //!   (`lessons.jsonl`, the constraints, the reasoning, the mesh's quarantine), and their copies beside
@@ -2991,7 +2993,7 @@ impl Erase {
         if self.plan.at.is_none() {
             return Ok(());
         }
-        for f in [crate::facts::FILE, crate::facts::REGRETS_FILE, crate::select::summary::CACHE] {
+        for f in [crate::facts::FILE, crate::facts::REGRETS_FILE, crate::select::summary::CACHE, crate::rank::FILE] {
             let p = self.plan.home.join(f);
             if p.exists() {
                 if writes {
@@ -3014,6 +3016,13 @@ impl Erase {
         let held = || phrase.is_some_and(|p| reach_plan_holds(&reach_plan, p).unwrap_or(true));
         if std::fs::read(&reach_plan).is_ok_and(|b| self.sets.named(&b)) || held() {
             self.plan.deleted.push((reach_plan, Deleted::ReachPlan));
+        }
+        // The ranking holds a lesson effect per lesson id (rank.rs): one naming an erased lesson goes too,
+        // as a cache. The next `borg learn` fits it again from the pool log and the outcomes, which keep the
+        // id (never its text), so the effect may come back under it.
+        let ranking = crate::rank::path(home);
+        if std::fs::read(&ranking).is_ok_and(|b| self.sets.named(&b)) && !self.plan.deleted.iter().any(|(p, _)| *p == ranking) {
+            self.plan.deleted.push((ranking, Deleted::Cache));
         }
         self.plan.vectors = crate::vectors::names_any(&home.join("lessons.jsonl"), &|id| self.sets.lessons.contains(id));
         let notes = std::mem::take(&mut self.found.notes);
@@ -3553,7 +3562,9 @@ fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Dura
     };
     e.rewrite(&targets, &record).map_err(stopped)?;
     e.derived();
-    for (p, _) in e.plan.deleted.iter().filter(|(_, why)| *why == Deleted::ReachPlan) {
+    // The reach plan and the derived files `derived` named (a cache the outcome log's rewrite deleted
+    // already is no error to remove again).
+    for (p, _) in e.plan.deleted.iter().filter(|(_, why)| matches!(why, Deleted::ReachPlan | Deleted::Cache)) {
         remove(p).map_err(at_file(p)).map_err(stopped)?;
     }
     e.plan.skipped = skipped(&dirs).saturating_sub(skipped_before);
@@ -4066,7 +4077,24 @@ mod tests {
         );
         std::fs::write(home.join("select-summary.json"), "{}").unwrap();
         std::fs::write(home.join("beliefs.bin"), "x").unwrap();
+        std::fs::write(home.join(crate::rank::FILE), r#"{"lessons":{"Lkeep":0.25}}"#).unwrap();
         home
+    }
+
+    /// The ranking names lessons by id (rank.rs): an erase of a lesson it names deletes it even where no
+    /// outcome changed (the next `borg learn` fits it again); one that names only other lessons stays.
+    #[test]
+    fn an_erase_deletes_a_ranking_that_names_the_lesson() {
+        for (name, effects, gone) in [("rank-named", r#"{"Lsec":0.5,"Lkeep":0.0}"#, true), ("rank-other", r#"{"Lkeep":0.0}"#, false)] {
+            let home = temp(name);
+            put(&home.join("lessons.jsonl"), &[lesson("Lsec", 1, SECRET, &[]), lesson("Lkeep", 1, KEEP, &[])]);
+            std::fs::write(home.join(crate::rank::FILE), format!(r#"{{"lessons":{effects}}}"#)).unwrap();
+            let p = plan(&home, &["Lsec"]);
+            assert_eq!(p.deleted.iter().any(|(f, why)| f.ends_with(crate::rank::FILE) && *why == Deleted::Cache), gone, "{name}: {p:?}");
+            assert!(home.join(crate::rank::FILE).exists(), "the dry run deletes nothing");
+            apply(&home, &["Lsec"], "ann@example.com", 99).unwrap();
+            assert_eq!(home.join(crate::rank::FILE).exists(), !gone, "{name}");
+        }
     }
 
     /// The dry run changes nothing; `--apply` leaves no byte of the erased text anywhere under the store,
@@ -4118,6 +4146,7 @@ mod tests {
         assert_eq!(lines[2], serde_json::json!({"kind": "asked", "session": "s3", "lessons": ["Lkeep"], "ms": 6, "repo": "app"}).to_string());
         assert!(std::fs::read_to_string(home.join("stats").join("events.jsonl")).unwrap().contains(r#""kind":"regretted""#), "an event of counts stays");
         assert!(!home.join("select-summary.json").exists() && !home.join("beliefs.bin").exists(), "derived caches go");
+        assert!(!home.join(crate::rank::FILE).exists(), "the ranking goes with the outcome log's caches");
         assert!(std::fs::read_to_string(home.join("state").join("s9.proposal")).unwrap().contains("Lsec2: unrelated"), "a longer id is no match");
         // The record: ids and keys, no text.
         let all = std::fs::read_to_string(home.join(FILE)).unwrap();

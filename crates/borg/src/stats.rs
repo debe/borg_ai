@@ -113,6 +113,11 @@ pub const QUEEN_STAMP: &str = "queen_stamp";
 pub const QUEEN_MISSED: &str = "queen_missed";
 /// One imported chunk of team documents (`n`: lessons, `usd`).
 pub const ASSIMILATED: &str = "assimilated";
+/// The store's ranking refit (rank.rs `refresh`), once per fit it ran: `n` the training rows, `dur_ms`
+/// the fit, `why` `learned` (the hooks fill in its order, rank.rs `RankModel::in_use`), `reverted` (its
+/// measured value is worse) or `today` (no change label yet, or the fit failed), `text` its half-life,
+/// moved coefficients and positives, and the shown rows left out for want of tokens.
+pub const RANK_FIT: &str = "rank_fit";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Event {

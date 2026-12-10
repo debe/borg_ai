@@ -298,8 +298,9 @@ again, until the monitor trips again.
 every check), one line each: the question, the consequence and, by default, the engineer's correction
 it was learned from (`BORG_LESSON_LINE=a2`; `a1` without it). When the eligible lessons do not all fit,
 the check explores, whatever the policy (0.7.7; `BORG_BOUNDARY=off` turns it off):
-- the fill order (the shortlist, then word match × weight × trust, then newest first) fills the first
-  85% of the budget;
+- the fill order (the shortlist, then word match × weight × trust, then newest first; or the
+  collective's learned order, today's re-sorted by its model and anchored on it,
+  [Ranking the pool](learning.md#ranking-the-pool)) fills the first 85% of the budget;
 - the **tail sample** then draws as many of the lessons that left out as fit in 15% of the budget at
   their mean size, at least two, uniformly, each at the exact chance k / n;
 - the **boundary draw** fills the rest of the budget from the remaining ones, favouring those the fill

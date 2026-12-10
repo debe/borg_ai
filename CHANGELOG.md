@@ -3,7 +3,7 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
-## 0.14.1 (unreleased)
+## 0.15.0 (unreleased)
 
 ### Added
 
@@ -17,6 +17,12 @@ What changed in each release and what you need to do about it. The details live 
 - `borg debug wording`: replays the production ranking on past checks to compare a lesson's stored and
   reworded wording, 0 model calls.
   [Details](https://github.com/debe/borg_ai/blob/main/docs/commands.md)
+- `borg debug wording --ranking`: replays past checks under other lesson rankings and smaller budgets,
+  0 model calls. Ranking by value instead of frequency failed it, so the ranking is unchanged.
+  [Details](https://github.com/debe/borg_ai/blob/main/docs/roadmap.md#lesson-importance-value-over-frequency)
+- Each collective learns its own pool order at the session end, anchored on today's, and goes back to
+  today's while its measured value is worse; `borg status`, `borg web` and `borg debug ope --store`
+  show its value. [Details](https://github.com/debe/borg_ai/blob/main/docs/learning.md#ranking-the-pool)
 
 ## 0.14.0 (2026-12-07)
 

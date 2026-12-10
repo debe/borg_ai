@@ -212,6 +212,7 @@ reads `/api/update` and follows the release check and the mesh's version records
 | `queen_queued`, `queen_delivered`, `queen_answered`, `queen_skipped`, `queen_dismissed` | The queen's questions; an answer carries the time it took |
 | `queen_no`, `queen_stamp`, `queen_missed` | The queen's attention reward, shown on the Queen tab and never optimised: an escalation answered by changing course, one answered "yes, fine", and a veto or a later fix of merged work from a session the queen never escalated |
 | `assimilated` | One imported chunk of team documents and the lessons it gave |
+| `rank_fit` | `borg learn` refit the collective's ranking at a session end ([Ranking the pool](learning.md#ranking-the-pool)): `n` the rows fit, `dur_ms` the fit's time, `why` `learned` (the pools fill in its order), `reverted` (its measured value is worse, so today's order fills them) or `today` (no change label yet, or the fit failed), `text` its half-life, the features it moved, its positives and any shown rows left out for want of tokens |
 
 `<kind>_n` in the counts sums the events' `n`, for example `block_n` is the number of questions asked.
 
@@ -247,7 +248,7 @@ before it (no channel; it is counted as the `veto` event, not as an outcome kind
 and `graded` records also carry `p`, each lesson's probability of being asked under the policy in force,
 for off-policy evaluation (for an early delivery, the share of the session's draws that deliver it; for
 a queued hand-over, the routing check's `pf`). An early delivery's `asked` record also carries `rel`,
-each lesson's score as a share of the best on-topic match, for a learned early rule. Since 0.14.1 every
+each lesson's score as a share of the best on-topic match, for a learned early rule. Since 0.15.0 every
 `asked` record also carries `ver`, the stored wording each lesson was delivered at (`id@vN#hash`, the
 hash over its question, situations and consequence at that version), so a verdict, joined to its
 `asked` record by session, check and lesson, knows which version of the lesson it judged. It stays

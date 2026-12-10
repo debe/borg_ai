@@ -145,9 +145,10 @@ the team like the others. `BORG_TEST_CREDIT=off` turns it off.
 
 ## The pool log
 
-Which lessons the model is shown at a check is decided by one fixed order: the shortlist, then word
-match × weight × trust, then newest first. Whether another order would find more of what the judge
-applies can only be measured on what the model was shown. So every detached check (0.7.7) logs its pool
+Which lessons the model is shown at a check is decided by today's order (the shortlist, then word
+match × weight × trust, then newest first) or, where the collective's ranking learned one, by that order
+anchored on today's ([Ranking](#ranking-the-pool)). Whether another order would find more of what the
+judge applies can only be measured on what the model was shown. So every detached check (0.7.7) logs its pool
 to `pools.jsonl` beside the store's outcomes, one line per check, failed calls included: every eligible
 lesson in fill order with its role (in the prefix, drawn at the boundary, in the tail sample, not
 shown), its exact chance to be shown ([The pool](delivery.md#which-lessons-are-asked)), the grade it
@@ -162,12 +163,46 @@ got, and the scores of the candidate orders a pre-registered switch test compare
 | `q` | The lesson's value from its earlier verdicts: each changed moves it a fifth of the way to +1, each ignored to −0.5, from 0; placebos count for nothing |
 | `cos` | The cosine of the lesson's vector to the work's newest part; empty without vectors |
 | `rrf` | Reciprocal rank fusion of `bm25f`, `cue`, `mv` (`bm25f` without moves) and `q` over the lessons the model was shown |
+| `rel` | The relevance today's score used: the word match after scope, dormant recall and successors (a lesson that hides another takes its match); 0 for a lesson today does not rank |
+| `tokens` | The lesson's line length in tokens as it was shown |
+| `rank`, `moved`, `today` | The order that filled the pool: `today`, or the hash of the collective's learned model; whether that model's prefix held other lessons than today's order would have; and under a model, each lesson's place in today's fill order, so an estimate can replay today's order on the same draws |
 
-None of these reaches the pool, its order or the prompt; a test pins that the prompt is byte for byte
-the same with and without cues and earlier moves. The order changes only once the switch test, fixed before any of this
-data was read, passes. The log is local (never synced or shared), kept whole until that test reads it,
+`rel`, `w`, `trust`, `act`, `q`, `tokens` and the vector flag are the learned ranking's inputs; the
+other scores reach neither the pool, its order nor the prompt, and a test pins that the prompt is byte
+for byte the same with and without cues and earlier moves. The log is local (never synced or shared), kept whole until that test reads it,
 and its size is in `borg status`. Nothing is logged with `BORG_LEARN=off`, nor by a stop's own check
 (`BORG_ASYNC=off`).
+
+### Ranking the pool
+
+At every session end `borg learn` fits each collective's ranking (`rank-model.json`, local, never
+synced) from the shown lessons of its newest 256 sessions in the pool log and their final verdicts: the
+odds that a shown lesson changes the work, from the columns above and an effect per lesson, weighted by
+1/chance and faded by a half-life the newest sessions choose. Time is when a check ran, not when its
+session began: a session that runs for days lends none of its later checks to a session that began
+before them. Its starting point is today's order: each feature's coefficient has a prior centred where
+the order is today's (1 on the word match, weight, trust and length terms, 0 on the rest) with a fixed
+sd of 2.5, and the lesson effects share a spread the fit learns. The prior sd and the lesson effects
+come from the off-policy test's ranking (I3), which gained +0.30 changes per check [+0.02, +0.60]; the
+rest differs (I3 sorted by chance per token, unanchored, with priors centred on 0, no weight term, no
+forgetting), so that number is not this model's. Its own value is what `borg debug ope --store DIR
+--fit-before MS` measures offline and the monitor below measures live. The fit is used as soon as the
+collective has a change and a non-change label and the fit converged; only without them, or when the
+fit fails or does not converge, does the file hold today's order. In a pool the learned order re-sorts today's fill order, shortlist included, anchored on it: at
+the starting point it is today's order exactly, and a lesson the shortlist lifts above better-scoring
+ones is valued as if it scored its place there, so only its other features (its length, a vector match,
+activation, earlier verdicts, its own effect) move it past a neighbour. At the same refit Borg values
+the learned orders that filled the pools against today's on the same random draws (logged − today,
+changes per check, over the checks a learned order filled in the newest 256 sessions and no others,
+with a 95% session bootstrap). Where that interval lies below 0, from at least 4 sessions whose
+difference is not 0 (one session gives an interval of width 0, so a single unlucky draw would decide),
+the model is marked reverted and the hooks fill in today's order. Nothing times the revert out: the
+reverted collective's pools fill in today's order, which the monitor does not read, so the interval
+moves only as the learned-filled sessions age out of the newest 256. The first refit where those left
+no longer revert uses the learned order again; that can come before the last of them has aged out,
+once fewer than 4 remain or their interval reaches 0 (rank.rs module doc). Each refit counts a `rank_fit` event (`why`: `learned`, `reverted`
+or `today`); `borg status` and the Conscience tab show the order in use, why today's when it is, and
+the value. `borg debug ope --store` values a model offline, never on the checks it was fit on.
 
 **Cues.** At the end of `borg learn`, one model call per new or reworded lesson writes ten short cues
 in the words of the work where it matters again (prompts, paths and commands, proposals,

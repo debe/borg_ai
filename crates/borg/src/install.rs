@@ -295,6 +295,7 @@ fn print_status(t: &Targets) {
             println!("  {:<12} {}", if i == 0 { "judge length" } else { "" }, crate::top::judge_length_line(l));
         }
         println!("  selection    {}", crate::top::selection_line(&selection));
+        println!("  ranking      {}", crate::top::ranking_line(selection.ranking.as_ref(), selection.ranking_refused.as_deref()));
         match s.last_asked {
             None => println!("  last asked   never"),
             Some((ms, ids)) => {

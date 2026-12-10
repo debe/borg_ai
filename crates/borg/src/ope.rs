@@ -533,10 +533,15 @@ fn store_view(lessons: &Path) -> Vec<Outcome> {
 }
 
 /// `borg debug ope [--dir DIR | --file OUTCOMES.jsonl] [--json]`: the store of the collective DIR routes to
-/// (the working directory by default), or one outcomes file alone.
+/// (the working directory by default), or one outcomes file alone. With `--store`: rank_ope.rs.
 pub fn main(args: &[&str]) -> i32 {
+    // `--store`: the learned ranking's value instead (rank_ope.rs).
+    if args.contains(&"--store") {
+        return crate::rank_ope::main(args);
+    }
     let usage = || {
         eprintln!("usage: borg debug ope [--dir DIR | --file OUTCOMES.jsonl] [--json]");
+        eprintln!("       borg debug ope --store DIR [--store DIR ...] [--since MS] [--until MS] [--model FILE | --fit-before MS] [--json]");
         2
     };
     let (mut dir, mut file, mut json): (Option<String>, Option<String>, bool) = (None, None, false);

@@ -1,7 +1,7 @@
 # Numeric constants by kind
 
 Every numeric constant's doc comment says its kind and why it has its value. This file lists them by
-kind, as the code labels them in 0.14.0. Paths are relative to `crates/`; the adapters are under
+kind, as the code labels them in 0.15.0. Paths are relative to `crates/`; the adapters are under
 `crates/borg/assets/adapters/`. Rows name a constant or a function, never a line, because lines move.
 When a doc comment and this file disagree, the doc comment is right and this file is stale.
 
@@ -78,6 +78,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/judge_length.rs` | `VERSION`, `CACHE` | 2; `state/judge-length.json` | The judge's effective-length cache: its counts per model and prompt-size step (`[[step, tally], …]`: lessons sent and answered, calls, and the sums of squares their spread is computed from; the label `""` for lines naming no model) and the stamp of the `.cost` files they were read from; another version is rebuilt, never read (1: sent and answered only, check lines included) |
 | `borg/src/check_async.rs` | `JOB_VERSION` | 1 | A detached check's job file (`<state>/<s>.job.<check>`): the turn as its stop saw it |
 | `borg/src/pools.rs` | `VERSION`; `misses.json` | 1 | A line of the pool log (`pools.jsonl`); the miss causes' cache beside it, folded from its offset and rebuilt when the log is shorter |
+| `borg/src/rank.rs` | `VERSION`, `K`; `FILE` | 1, 8 features; `rank-model.json` | The learned ranking's file per store (local, never synced): its layout and the width of its coefficient arrays; a file of another version is not read, and the hook takes today's order. A file without `reverted` reads as not reverted; the held-out gate's `ard` and `preq` are not read |
 | `borg/src/cues.rs` | `key` | 16 hex digits (8 bytes of BLAKE3) | A lesson text's key: `cues.jsonl` and the pool log's `ver` name a wording by it |
 | `borg/src/select/summary.rs` | `STOP`, `LIVE`; `FREE_STOP`, `FREE_LIVE`, `LATER`, `WAIT`, `ASK_LIVE`; `TALLIES` | 0, 1; 0 to 4; 5 | Indices of `Summary::spend` and of a session's delivery tallies, and the tallies' width (checked at compile time): part of the cache's layout |
 | `borg/src/select/summary.rs` | `FELL_BACK` | `lock_busy` 0, `lock_failed` 1, `unrecorded` 2 | Indices of `Summary::fell_back`, by the graded record's `reason` (outcome.rs `DECIDED_BUSY`, `DECIDED_NO_LOCK`, `DECIDED_NO_RECORD`): part of the cache's layout |
@@ -143,7 +144,8 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/select/policy.rs` | `MAX_IPW` | 10 | A route the judge rarely reaches letting a handful of its labels outweigh the rest |
 | `borg/src/select/policy.rs` | `ROUTE_LABELS_MIN` | 5 labelled applies with leverage | One label carrying its whole route in the monitor (weights are normalised per route): below it a route's weighted residual stays out and the outcome model carries the route. Only labels where the policy and the fixed rule differ on the taken route count; a placebo neither rule delivers moves no residual, so it opens no route. Dated 2026-10-31: a team store's only judged placebo weighed 42× the mean (ESS 9 of 127); at 5 one label is at most a fifth of its route |
 | `borg/src/select/policy.rs` | `LATENCY_NEAR` | 0.9 of a budget | A pool growing on a latency slope extrapolated past the calls: a budget above the baseline needs 20 calls (`LATENCY_MIN`) that read at least this share of it. Dated 2026-10-31: a team store's flat fit could have admitted 16,971 tokens on 12,000-token calls alone once its gate opened (an approximate replay); 193 of its 203 calls at 12,000 read 10,800 or more |
-| `borg/src/select/policy.rs` | `MAX_NEWTON`, `MAX_HALVINGS`, `MAX_EB`, `PREQ_SESSIONS` | 50, 30, 50, 16 | A fit that does not converge, a step that cannot improve, EM's crawl toward a spread of 0, one fit per session and half-life |
+| `borg/src/glmm.rs` | `MAX_NEWTON`, `MAX_HALVINGS`, `MAX_EB`, `PREQ_SESSIONS` | 50, 30, 50, 16 | The select and rank fits: a fit that does not converge, a step that cannot improve, EM's crawl toward a spread of 0, one fit per session and half-life |
+| `borg/src/rank.rs` | `NEG_TARGET` | 10,000 negatives | The ranking fit's time: a hash sample of the unchanged rows, each weighted 1/rate (sized by `fit_benchmark` on the biggest store, re-run on the shipped fit 2026-12-10: 1.23 s CPU at 10,000 against 5.9 s with every row) |
 | `borg/src/select/summary.rs` | `MAX_APPLIES`, `LATENCY_KEEP` | 50,000 applies, 2,000 calls | The cache a hook reads |
 | `borg/src/select/summary.rs` | `MAX_SESSIONS` | 4,096 sessions | The session table, which `MAX_APPLIES` does not bound when sessions grade few applies; a compaction keeps at least `policy::FIT_SESSIONS` (checked at compile time) |
 | `borg/src/select/summary.rs` | `MAX_FRESH` | 1,024 sessions | Sessions shown lessons before any graded check (an early delivery at a prompt) that never reach one; past it the oldest quarter go |
@@ -350,13 +352,15 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/fence.rs` | `POLL` | 5 ms | How often a writer or an erase that waits for the write fence tries it again: a few hundred tries per second, each one `flock` call, against a wait of a second or more |
 | `borg/src/pools.rs` | `RRF_K` | 60 | Reciprocal rank fusion's offset (Cormack, Clarke and Büttcher, SIGIR 2009), as the offline scorer |
 | `borg/src/pools.rs` | `Q_STEP`, `Q_CHANGED`, `Q_IGNORED` | 0.2, +1, −0.5 | The online value logged per lesson (`q`): the offline scorer's E2, fixed before the switch test was registered |
-| `borg/src/select/policy.rs` | `PRIOR_SD` | 2.5 | The weakly informative default for logistic coefficients (Gelman et al. 2008); also the ceiling of every learned spread |
-| `borg/src/select/policy.rs` | `ARD_START`, `LEVEL_START`, `SD_FLOOR` | 1.0, 0.5, 0.01 | Starting sd of a term without a dated prior (rank, pool, the interactions), starting spread of the session, lesson and judge effects (EM moves both), and the floor of every spread (0.01 on the log-odds scale is no effect) |
+| `borg/src/glmm.rs` | `PRIOR_SD` | 2.5 | The weakly informative default for logistic coefficients (Gelman et al. 2008), and the ranking's fixed prior sd of every feature (rank.rs `spec`); also the ceiling of every learned spread |
+| `borg/src/glmm.rs` | `ARD_START`, `LEVEL_START`, `SD_FLOOR` | 1.0, 0.5, 0.01 | Starting sd of a term without a dated prior (rank, pool, the interactions), starting spread of the session, lesson and judge effects (EM moves both), and the floor of every spread (0.01 on the log-odds scale is no effect) |
 | `borg/src/select/policy.rs` | `PSI_FLOOR` | 10⁻³ | The least chance a placebo is weighed at (the monitor, the replay's P5 and withholding readout), its chance pw + (1 − p − pf − pw)·ψ: withheld, or left for later and drawn (summary.rs `Apply::placebo_p`). A logged chance of 0 is rounding, so such a label weighs at most a thousand sure ones |
 | `borg/src/select/policy.rs` | `PRUNED_KEEPS` | intercept, the two grades, ask, not now, the two dilution slopes | The terms of P2's pre-registered pruned model (`fit_pruned`); every other is held at N(0, `SD_FLOOR`²), with no session, lesson or judge effects |
 | `borg/src/select/policy.rs` | `PROBIT` | π/8 | The probit approximation's scale, E[σ(η)] ≈ σ(μ / √(1 + π σ² / 8)) (MacKay 1992) |
-| `borg/src/select/policy.rs` | `TOL`, `EB_TOL` | 10⁻⁸, 10⁻⁴ | Newton's and EM's convergence |
-| `borg/src/select/policy.rs` | `HALF_LIVES` | none, 64, 32, 16, 8 sessions | A doubling grid; a tie goes to the longer |
+| `borg/src/glmm.rs` | `TOL`, `EB_TOL` | 10⁻⁸, 10⁻⁴ | Newton's and EM's convergence |
+| `borg/src/glmm.rs` | `HALF_LIVES` | none, 64, 32, 16, 8 sessions | A doubling grid; a tie goes to the longer |
+| `borg/src/rank.rs` | `MEANS` | 1 on the four ln terms, 0 on the rest | The ranking's prior means, at which the order is today's fill exactly (rank.rs `anchored`); each feature's prior sd is `PRIOR_SD`, fixed (I3's prior sd; I3 centred its priors on 0) |
+| `borg/src/rank.rs` | `REVERT_SESSIONS` | 4 sessions | The monitor reverts a store only with this many sessions whose logged − today is not 0: a resample misses all of k such sessions with chance about e^−k, so a session bootstrap resolves its 2.5% upper tail from k = ⌈ln 40⌉ = 4; with fewer its interval is as narrow as the few sessions make it (width 0 for one) |
 | `borg/src/select/policy.rs` | `POOL_STEPS` | −2 to 2 | A √2 grid of pool budgets around the baseline |
 | `borg/src/select/policy.rs` | `LATENCY_MIN` | 20 calls | With 20, the empirical 95% quantile has an observation above it |
 | `borg/src/select/policy.rs` | `PRICE_STEPS` | 60 | Bisection steps of a budget's price: enough halvings for f64 precision |

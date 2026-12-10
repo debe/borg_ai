@@ -230,7 +230,18 @@ pub const DEBUG: &[Command] = &[
         ..cmd("expert", &[("<repo> --at <commit> --q <text>", "at most 3 cited claims from an expert repo")], &[], &["--at", "--version", "--q"])
     },
     cmd("vectors", &[("--query [--store LESSONS]", "the vector shortlist for a context on stdin")], &[], &["--query", "--store"]),
-    cmd("ope", &[("[--dir DIR | --file FILE] [--json]", "off-policy estimates of the belief's hand-set weights")], &[], &["--dir", "--file", "--json"]),
+    cmd(
+        "ope",
+        &[
+            ("[--dir DIR | --file FILE] [--json]", "off-policy estimates of the belief's hand-set weights"),
+            (
+                "--store DIR [--store DIR ...] [--since MS] [--until MS] [--model FILE | --fit-before MS] [--json]",
+                "the learned ranking's value against today's order, off-policy",
+            ),
+        ],
+        &[],
+        &["--dir", "--file", "--json", "--store", "--since", "--until", "--model", "--fit-before"],
+    ),
     cmd(
         "wording",
         &[(

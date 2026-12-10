@@ -182,6 +182,10 @@ pub struct Filled<'a> {
     /// The lessons the budget dropped, in the order the fill met them: the full fill order goes on past
     /// the budget with them, `order.len()` first (a tail lesson's place, `tail`). Empty when all fit.
     pub dropped: Vec<&'a Challenge>,
+    /// Each lesson of `order` then `dropped`, its place in the order the fill met them (`fill_order`):
+    /// a skip-greedy fill drops a lesson and takes later ones, so `order` then `dropped` is not that
+    /// order once it skipped one (pools.rs `fill` logs it; rank.rs `LoggedCheck::fill_order` reads it).
+    pub met: Vec<usize>,
 }
 
 /// The pool of `eligible` within `tokens` (`Filled`). All of `eligible` when it fits in `tokens`,
@@ -205,32 +209,59 @@ pub fn select_filled_with<'a>(
     tokens: usize,
     cost: &dyn Fn(&Challenge) -> usize,
 ) -> Filled<'a> {
-    let allowed: HashSet<&str> = eligible.iter().map(|c| c.id.as_str()).collect();
-    let mut rest: Vec<&Challenge> = eligible.clone();
-    rest.sort_by_key(|l| std::cmp::Reverse(l.origin_ms));
     let fits = eligible.iter().map(|c| cost(c)).sum::<usize>() <= tokens;
     let first = if fits { Vec::new() } else { shortlist() };
-    let order = first.into_iter().chain(ranked.iter().map(|(_, c)| *c)).chain(rest);
-    let (mut picked, mut dropped): (Vec<&Challenge>, Vec<&Challenge>) = (Vec::new(), Vec::new());
-    let mut met: HashSet<&str> = HashSet::new();
-    let mut used = 0;
-    for c in order {
-        if !allowed.contains(c.id.as_str()) || !met.insert(c.id.as_str()) {
-            continue;
-        }
-        let k = cost(c);
-        if fits || used + k <= tokens {
-            used += k;
-            picked.push(c);
-        } else {
-            dropped.push(c);
-        }
-    }
+    let (picked, dropped, met) = take_met(fill_order(&eligible, first, ranked), if fits { usize::MAX } else { tokens }, cost);
     if fits {
-        return Filled { shown: eligible, fell: false, order: picked, dropped };
+        return Filled { shown: eligible, fell: false, order: picked, dropped, met };
     }
     let shown: HashSet<&str> = picked.iter().map(|c| c.id.as_str()).collect();
-    Filled { shown: eligible.into_iter().filter(|c| shown.contains(c.id.as_str())).collect(), fell: true, order: picked, dropped }
+    Filled { shown: eligible.into_iter().filter(|c| shown.contains(c.id.as_str())).collect(), fell: true, order: picked, dropped, met }
+}
+
+/// The order a fill meets `eligible` in (`select_filled`): `first` (a shortlist), then `ranked`, then
+/// the rest newest first, each eligible lesson once, at its first place. O(L log L).
+#[must_use]
+pub fn fill_order<'a>(eligible: &[&'a Challenge], first: Vec<&'a Challenge>, ranked: &[(f64, &'a Challenge)]) -> Vec<&'a Challenge> {
+    let allowed: HashSet<&str> = eligible.iter().map(|c| c.id.as_str()).collect();
+    let mut rest: Vec<&Challenge> = eligible.to_vec();
+    rest.sort_by_key(|l| std::cmp::Reverse(l.origin_ms));
+    let mut met: HashSet<&str> = HashSet::new();
+    first.into_iter().chain(ranked.iter().map(|(_, c)| *c)).chain(rest).filter(|c| allowed.contains(c.id.as_str()) && met.insert(c.id.as_str())).collect()
+}
+
+/// The lessons of `order` a fill takes within `tokens`, each while its `cost` still fits, and the ones
+/// it drops, in order. O(n).
+pub fn take<'a>(order: Vec<&'a Challenge>, tokens: usize, cost: &dyn Fn(&Challenge) -> usize) -> (Vec<&'a Challenge>, Vec<&'a Challenge>) {
+    let (picked, dropped, _) = take_met(order, tokens, cost);
+    (picked, dropped)
+}
+
+/// `take`, and each lesson of the picked then the dropped, its place in `order` (`Filled::met`). O(n).
+fn take_met<'a>(order: Vec<&'a Challenge>, tokens: usize, cost: &dyn Fn(&Challenge) -> usize) -> (Vec<&'a Challenge>, Vec<&'a Challenge>, Vec<usize>) {
+    let (mut picked, mut dropped) = (Vec::new(), Vec::new());
+    let (mut picked_at, mut dropped_at) = (Vec::new(), Vec::new());
+    let mut used = 0usize;
+    for (at, c) in order.into_iter().enumerate() {
+        let k = cost(c);
+        if used.saturating_add(k) <= tokens {
+            used += k;
+            picked.push(c);
+            picked_at.push(at);
+        } else {
+            dropped.push(c);
+            dropped_at.push(at);
+        }
+    }
+    picked_at.append(&mut dropped_at);
+    (picked, dropped, picked_at)
+}
+
+/// The deterministic prefix's budget of a pool the budget `tokens` cuts, at exploration share `s`:
+/// ⌊(1 − s)·B⌋ (`explore`).
+#[must_use]
+pub fn prefix_tokens(tokens: usize, s: f64) -> usize {
+    ((1.0 - s) * tokens as f64).floor() as usize
 }
 
 /// Lessons the budget dropped that a check shows the model anyway, at least (`tail_k`; all of them when
@@ -323,6 +354,9 @@ pub struct Explored<'a> {
     /// The boundary's window W and its draw's seed: what `chances` replays.
     pub window: usize,
     pub seed: u64,
+    /// The remainder's line costs (aligned with `filled.dropped`) as the fill priced them (`explore_with`'s
+    /// `cost`): what `chances` replays the draws over, so they are the chances of the draw that ran.
+    pub costs: Vec<usize>,
 }
 
 impl Explored<'_> {
@@ -339,8 +373,7 @@ impl Explored<'_> {
     /// pool that is logged (pools.rs) pays for the replays.
     #[must_use]
     pub fn chances(&self) -> (Vec<Option<f64>>, Vec<f64>) {
-        let costs: Vec<usize> = self.filled.dropped.iter().map(|c| cost(c)).collect();
-        inclusion(&costs, self.window, self.tau, self.k, self.seed, self.pt)
+        inclusion(&self.costs, self.window, self.tau, self.k, self.seed, self.pt)
     }
 }
 
@@ -374,7 +407,7 @@ pub fn explore_with<'a>(
     cost: &dyn Fn(&Challenge) -> usize,
 ) -> Explored<'a> {
     let fits = eligible.iter().map(|c| cost(c)).sum::<usize>() <= tokens;
-    let prefix = if fits { tokens } else { ((1.0 - s) * tokens as f64).floor() as usize };
+    let prefix = if fits { tokens } else { prefix_tokens(tokens, s) };
     let filled = select_filled_with(eligible, shortlist, ranked, prefix, cost);
     let at = filled.order.len();
     let used: usize = filled.order.iter().map(|c| cost(c)).sum();
@@ -390,7 +423,7 @@ pub fn explore_with<'a>(
     boundary.sort_unstable();
     let boundary = boundary.into_iter().map(|i| (at + i, filled.dropped[i])).collect();
     let n = filled.dropped.len();
-    Explored { filled, tail, pt, boundary, tau, s, k, n, window, seed: b_seed }
+    Explored { filled, tail, pt, boundary, tau, s, k, n, window, seed: b_seed, costs }
 }
 
 /// How many of `costs`, in order, a greedy fill with skips places in `window`.
@@ -604,6 +637,24 @@ mod tests {
         assert_eq!((ids(&f.shown), f.fell, ids(&f.order), ids(&f.dropped)), (vec!["L1".to_string()], true, vec!["L1".to_string()], vec!["L0".to_string()]));
     }
 
+    /// A skip-greedy fill that drops a lesson and takes a later one: picked then dropped is not the
+    /// order the fill met them, `met` is (A 40, B 50, C 30, D 30 within 85: A, C taken; B, D dropped).
+    #[test]
+    fn the_fill_records_each_lessons_place_in_the_order_it_met_them() {
+        let pool: Vec<Challenge> = ["A", "B", "C", "D"].iter().enumerate().map(|(i, id)| lesson(id, "q", i as i64)).collect();
+        let tokens = |c: &Challenge| match c.id.as_str() {
+            "A" => 40,
+            "B" => 50,
+            _ => 30,
+        };
+        let ranked: Vec<(f64, &Challenge)> = pool.iter().enumerate().map(|(i, c)| (4.0 - i as f64, c)).collect();
+        let f = select_filled_with(pool.iter().collect(), Vec::new, &ranked, 85, &tokens);
+        assert_eq!((ids(&f.order), ids(&f.dropped)), (vec!["A".to_string(), "C".into()], vec!["B".to_string(), "D".into()]));
+        assert_eq!(f.met, [0, 2, 1, 3]);
+        let all = select_filled_with(pool.iter().collect(), Vec::new, &ranked, 1000, &tokens);
+        assert_eq!(all.met, [0, 1, 2, 3], "all fit: the order itself");
+    }
+
     /// The tail sample: `TAIL_SAMPLE` of the dropped lessons, uniform, the same for the same seed, each at
     /// chance k / n; all of them when fewer; none of an empty drop.
     #[test]
@@ -681,6 +732,27 @@ mod tests {
         // A pool that fits draws nothing at any share.
         let e = explore(all.clone(), Vec::new, &[], usize::MAX / 2, BOUNDARY_SHARE, 1);
         assert_eq!((e.filled.order.len(), e.drawn(), e.n), (10, 0, 0));
+    }
+
+    /// The chances replay the draw over the costs the fill priced (`explore_with`'s `cost`), not over
+    /// `cost`: with every line priced alike they are those of that pricing, whatever the lines' real
+    /// lengths.
+    #[test]
+    fn chances_replay_the_injected_costs() {
+        let pool = overflowing();
+        let all: Vec<&Challenge> = pool.iter().collect();
+        assert!(pool.iter().any(|c| cost(c) != cost(&pool[0])), "the global costs differ");
+        let (one, budget) = (|_: &Challenge| 10usize, 40);
+        for seed in 0..20 {
+            let e = explore_with(all.clone(), Vec::new, &[], budget, BOUNDARY_SHARE, seed, &one);
+            assert_eq!(e.costs, vec![10; e.n], "the remainder as the fill priced it");
+            assert_eq!(e.chances(), inclusion(&vec![10; e.n], e.window, e.tau, e.k, e.seed, e.pt));
+            let global: Vec<usize> = e.filled.dropped.iter().map(|c| cost(c)).collect();
+            assert_ne!(global, e.costs, "not the global costs");
+        }
+        // `explore` prices by `cost`: its chances are those of the global costs, as before.
+        let e = explore(all.clone(), Vec::new, &[], cost(&pool[0]) * 4, BOUNDARY_SHARE, 3);
+        assert_eq!(e.costs, e.filled.dropped.iter().map(|c| cost(c)).collect::<Vec<_>>());
     }
 
     /// A prefix the share leaves empty (one lesson fills B, none fits ⌊(1 − s)·B⌋): no tail, the boundary

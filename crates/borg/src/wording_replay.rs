@@ -101,6 +101,29 @@
 //! is O(L log L). Early, `standing_pool` and `early_pool_from` segment the check's few topic names
 //! again per probe; nothing else is tokenised per probe. In all O(C · (L + R + context) + Σ M_c · K ·
 //! L log L).
+//!
+//! **Ranking arms** (`score_ranking`, Slice I1 of reports/importance.md, "Slice I1 pre-registration";
+//! `borg debug wording --ranking`): the same labelled deliveries `score` counts, each check ranked under
+//! other weights at a budget scale s. The wording never changes, so each check is placed, derived and
+//! indexed once as `score` does it (`PoolIndex`, `EarlyIndex`); an arm only swaps each lesson's weight and
+//! exploration factor in (`Ranking`): Today (the replay as it is: a pool check's eligible lessons at the
+//! row's logged weight), TodayDerived (the weight derived at the check everywhere, a fidelity check),
+//! Value (memory.rs `Memory::value_weight`: the value posterior without the frequency factor) and
+//! ValueConsequence (Value × a lesson's consequence, 1 when unknown). Trust stays the row's at a pool
+//! check in every arm. At scale s a pool check fills ⌊budget · s⌋ tokens and early takes at most
+//! `EARLY_CAP` above s = 0.5, `EARLY_CAP / 2` at or below it; s = 1 is today's replay exactly. Per check
+//! and (arm, scale): O(L) to swap the weights, one ranking and fill O(L log L); in all O(C · (L + R +
+//! context) + C · A · S · L log L) for A arms and S scales, and O(R + L log L) once for the value drivers.
+//!
+//! **The learned arm** (Slice I2, "Slice I2 pre-registration"; `--model`): Learned keeps Today's
+//! weights, draws and relevance gates (scope, dormant recall, the early `RELATIVE` bar, the eligible
+//! set, the prefilter gate) and orders the lessons its check ranked by the model's key P × E / tokens
+//! in place of their score (`RankKey`, `rekey`): at a pool check the shortlist's head and the fill
+//! follow the key; early, the plain lessons over the bar enter the session's draw (`explored`) at their
+//! key, standing lessons still first. A key equal to the score is Today exactly. The key reads
+//! `features`, the one place a ranked lesson's features are computed; `--features` dumps the same
+//! features for every labelled delivery before the window's end (`score_features`), the fit's rows
+//! those before its start. O(1) per ranked lesson on top of the ranking.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -109,8 +132,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::conscience::{self, Challenge};
+use crate::glmm::sigmoid;
 use crate::jsonl::Text;
+use crate::memory::Memory;
 use crate::outcome::{self, Outcome};
+use crate::rank::{self, CheckAt, RankKey, rekey};
 use crate::select::summary::Label;
 
 /// Method: the bootstrap's resamples, pre-registered (10,000).
@@ -234,6 +260,31 @@ pub struct Scored {
 /// # Errors
 /// As `replay`.
 pub fn score(home: &Path, window: Window, asked: &HashMap<String, Probed>) -> Result<Scored, ReplayError> {
+    let sc = each_check(
+        home,
+        window,
+        |_| Scoring::new(asked),
+        |world, rows, files, ds, sc| match files {
+            Some(f) => score_check(world, rows, f, ds, sc),
+            None => ds.iter().for_each(|d| sc.fid.miss(d, Unreproducible::NoState)),
+        },
+    )?;
+    Ok(sc.finish())
+}
+
+/// Every labelled delivery of the store `home` in `window` (every lesson's), check by check, one
+/// session's files at a time: `init` makes the pass's state from the store's world, `check` replays one
+/// check's deliveries (`files` None: the session's state file is gone). `score` and `score_ranking`
+/// share it. O(R + P + L) to read and index, then `check` per check.
+///
+/// # Errors
+/// As `replay`.
+fn each_check<T>(
+    home: &Path,
+    window: Window,
+    init: impl FnOnce(&World) -> T,
+    mut check: impl FnMut(&World, &HashMap<&str, PoolRow>, Option<&SessionFiles>, &[&Delivery], &mut T),
+) -> Result<T, ReplayError> {
     let lessons = home.join("lessons.jsonl");
     if !lessons.is_file() {
         return Err(ReplayError::NoStore(home.to_path_buf()));
@@ -245,19 +296,16 @@ pub fn score(home: &Path, window: Window, asked: &HashMap<String, Probed>) -> Re
     let none = HashMap::new();
     let store = Store { name: "", home, rewrites: &none, cutoff_ms: window.from_ms };
     let world = World::new(&store, &rows, &local, team)?;
-    let mut sc = Scoring::new(asked);
+    let mut acc = init(&world);
     let state = home.join("state");
     // One session's files at a time.
     for (session, checks) in by_session(&found) {
         let files = SessionFiles::read(&state, session)?;
         for ds in checks.values() {
-            match &files {
-                Some(f) => score_check(&world, &rows, f, ds, &mut sc),
-                None => ds.iter().for_each(|d| sc.fid.miss(d, Unreproducible::NoState)),
-            }
+            check(&world, &rows, files.as_ref(), ds, &mut acc);
         }
     }
-    Ok(sc.finish())
+    Ok(acc)
 }
 
 /// One store to replay: its directory, its rewrites by lesson id, and its cutoff (only deliveries
@@ -280,6 +328,10 @@ pub enum ReplayError {
         #[source]
         source: std::io::Error,
     },
+    #[error("budget scale {0} is not in (0, 1]")]
+    Scale(f64),
+    #[error("ranking passes over other arms or scales cannot be pooled")]
+    ArmsDiffer,
 }
 
 /// How a delivery reached the drone (outcome.rs `channel`).
@@ -608,21 +660,11 @@ struct Delivery<'a> {
     lesson: &'a str,
     channel: Channel,
     class: Class,
+    /// Its final label (`finals`), of which `class` is the fold: the feature dump's (`FeatureRow`).
+    label: Label,
     ms: i64,
     ver: Option<&'a str>,
     rel: Option<f64>,
-}
-
-/// A verdict kind's label (select/summary.rs folds the same kinds into the same labels).
-fn label_of(kind: &str) -> Option<Label> {
-    match kind {
-        outcome::CHANGED => Some(Label::Changed),
-        outcome::IGNORED => Some(Label::Ignored),
-        outcome::UNCLEAR => Some(Label::Unclear),
-        outcome::NOT_ARISEN => Some(Label::NotArisen),
-        outcome::REMAINS => Some(Label::Remains),
-        _ => None,
-    }
 }
 
 fn class_of(label: Label) -> Option<Class> {
@@ -635,18 +677,18 @@ fn class_of(label: Label) -> Option<Class> {
 
 type Key<'a> = (&'a str, &'a str, &'a str);
 
-/// Each (session, check, lesson)'s final label: its verdicts in log order, each replacing the last
-/// when it `yields_to` it. Placebos and records without a check join nothing. O(R).
+/// Each (session, check, lesson)'s final label: its verdicts in log order, folded by select/summary.rs
+/// `fold_final` (placebos and records without a check join nothing). O(R).
 fn finals(local: &[Outcome]) -> HashMap<Key<'_>, Label> {
     let mut out: HashMap<Key, Label> = HashMap::new();
-    for o in local.iter().filter(|o| o.channel != outcome::PLACEBO && !o.check.is_empty()) {
-        let Some(next) = label_of(&o.kind) else { continue };
-        for l in &o.lessons {
-            let e = out.entry((o.session.as_str(), o.check.as_str(), l.as_str())).or_default();
-            if e.yields_to(next) {
-                *e = next;
-            }
-        }
+    for o in local {
+        crate::select::summary::fold_final(
+            &mut out,
+            &o.kind,
+            &o.channel,
+            &o.check,
+            o.lessons.iter().map(|l| (o.session.as_str(), o.check.as_str(), l.as_str())),
+        );
     }
     out
 }
@@ -664,9 +706,10 @@ fn deliveries<'a>(local: &'a [Outcome], wanted: impl Fn(&str) -> bool, window: W
             if !wanted(l) || !seen.insert(key) {
                 continue;
             }
-            let Some(class) = finals.get(&key).copied().and_then(class_of) else { continue };
+            let Some(label) = finals.get(&key).copied() else { continue };
+            let Some(class) = class_of(label) else { continue };
             let ver = o.ver.get(i).map(String::as_str).filter(|v| !v.is_empty());
-            out.push(Delivery { session: key.0, check: key.1, lesson: key.2, channel, class, ms: o.ms, ver, rel: o.rel.get(i).copied() });
+            out.push(Delivery { session: key.0, check: key.1, lesson: key.2, channel, class, label, ms: o.ms, ver, rel: o.rel.get(i).copied() });
         }
     }
     out
@@ -1024,6 +1067,13 @@ impl<'a> World<'a> {
     /// The lessons a session of the store was given at `t` (hook.rs `loaded`, as of then), each it can
     /// place at its line then (`Versions::at`), and the ids of those placed at an undated facets line.
     fn at(&self, session: &str, place: &str, t: i64) -> (Vec<Challenge>, HashSet<String>) {
+        let (all, undated, _) = self.at_memory(session, place, t);
+        (all, undated)
+    }
+
+    /// `at`, and each given lesson's memory as of `t` (memory.rs `derive`, what `weigh` set its weight
+    /// from): the ranking arms re-weigh from it (`Ranking`). O(L + R).
+    fn at_memory(&self, session: &str, place: &str, t: i64) -> (Vec<Challenge>, HashSet<String>, HashMap<String, Memory>) {
         let mut all = conscience::load_store_unweighted(&self.lessons, Some(t));
         let mut undated = HashSet::new();
         for c in &mut all {
@@ -1037,12 +1087,13 @@ impl<'a> World<'a> {
         }
         all.retain(|c| crate::reach::deliverable(c, &repos));
         let _withheld = crate::absorb::withhold_beside(&self.lessons, &mut all, Some(t));
-        self.weigh(&mut all, session, t);
-        (all, undated)
+        let memory = self.weigh(&mut all, session, t);
+        (all, undated, memory)
     }
 
-    /// Each lesson's memory as of `t` for `session` (conscience.rs `load_as`), its trust as now.
-    fn weigh(&self, all: &mut [Challenge], session: &str, t: i64) {
+    /// Each lesson's memory as of `t` for `session` (conscience.rs `load_as`), its trust as now; the
+    /// memory it weighed them from.
+    fn weigh(&self, all: &mut [Challenge], session: &str, t: i64) -> HashMap<String, Memory> {
         let upto = self.view.partition_point(|o| o.ms < t);
         let memory = crate::memory::derive(self.view.get(..upto).unwrap_or_default(), all, Some(session));
         for c in all.iter_mut() {
@@ -1056,6 +1107,7 @@ impl<'a> World<'a> {
             }
             c.trust = self.trust.get(&c.id).copied().unwrap_or(crate::trust::NEUTRAL);
         }
+        memory
     }
 
     /// The direction of lesson `id`'s rewrite (`Rewrite::direction`).
@@ -1221,17 +1273,52 @@ fn early_delivered(cs: &[Challenge], context: &str, topics: &[String], done: &Ha
 
 /// `early_delivered` from the ranking of `cs` over the context's work text (`ranked`, `conscience::rank`).
 fn early_delivered_from(cs: &[Challenge], ranked: &[(f64, &Challenge)], topics: &[String], done: &HashSet<&str>) -> HashSet<String> {
+    early_delivered_capped(cs, ranked, topics, done, conscience::EARLY_CAP)
+}
+
+/// `early_delivered_from` with at most `cap` lessons in place of `EARLY_CAP` (the ranking arms' budget
+/// pressure, `early_cap`).
+fn early_delivered_capped(cs: &[Challenge], ranked: &[(f64, &Challenge)], topics: &[String], done: &HashSet<&str>, cap: usize) -> HashSet<String> {
+    early_delivered_keyed(cs, ranked, topics, done, cap, None)
+}
+
+/// `early_delivered_capped` with each plain lesson that cleared the relevance bar ordered by `key` in
+/// place of its score (`RankKey`, at its line cost, whole.rs `cost`): the bar, the standing lessons
+/// (ahead of every key), the session's draw over the order (`explored`), the cap and the characters are
+/// today's. None is `early_delivered_capped` exactly. O(L log L).
+fn early_delivered_keyed(
+    cs: &[Challenge],
+    ranked: &[(f64, &Challenge)],
+    topics: &[String],
+    done: &HashSet<&str>,
+    cap: usize,
+    key: Option<&dyn RankKey>,
+) -> HashSet<String> {
     let mut pool = conscience::standing_pool(cs, topics, done);
-    pool.extend(conscience::early_pool_from(ranked, topics, done));
-    let selected: Vec<&Challenge> = conscience::explored(pool.iter().copied()).into_iter().take(conscience::EARLY_CAP).collect();
+    let plain = conscience::early_pool_from(ranked, topics, done);
+    match key {
+        None => pool.extend(plain),
+        Some(k) => {
+            let at = CheckAt { early: true, top: early_top(ranked, topics).unwrap_or(0.0), vector: &[], q: None };
+            pool.extend(plain.into_iter().map(|(s, c)| (k.key(at, s, c, crate::whole::cost(c)), c)));
+        }
+    }
+    let selected: Vec<&Challenge> = conscience::explored(pool.iter().copied()).into_iter().take(cap).collect();
     let n = conscience::render_early(&selected, topics).map_or(0, |(_, n)| n);
     selected.iter().take(n).map(|c| c.id.clone()).collect()
 }
 
-/// A delivered lesson's score over the best on-topic match (hook.rs `early_rel`), rounded as logged,
+/// The best on-topic score of an early check (`early_pool_from`'s bar is `RELATIVE` × it), from the
+/// ranking of the lessons over the context's work text (`ranked`, `conscience::rank`); None without an
+/// on-topic match.
+fn early_top(ranked: &[(f64, &Challenge)], topics: &[String]) -> Option<f64> {
+    conscience::early_pool_from(ranked, topics, &HashSet::new()).first().map(|&(top, _)| top)
+}
+
+/// A delivered lesson's score over the best on-topic match (hook.rs `rel_in`), rounded as logged,
 /// from the ranking of the lessons over the context's work text (`ranked`, `conscience::rank`).
 fn early_rel(ranked: &[(f64, &Challenge)], topics: &[String], id: &str) -> Option<f64> {
-    let &(top, _) = conscience::early_pool_from(ranked, topics, &HashSet::new()).first()?;
+    let top = early_top(ranked, topics)?;
     let score = ranked.iter().find(|(_, c)| c.id == id).map_or(0.0, |(s, _)| *s);
     Some(outcome::round_p(score / top))
 }
@@ -1338,10 +1425,24 @@ fn pool_shown(cs: &[Challenge], p: &PoolInput) -> Option<HashSet<String>> {
 
 /// `pool_shown` from the parts `ix` holds for `cs` (`PoolIndex`): the same gate, ranking and fill.
 fn pool_shown_in(cs: &[Challenge], p: &PoolInput, ix: &PoolIndex) -> Option<HashSet<String>> {
+    pool_shown_keyed(cs, p, ix, None)
+}
+
+/// `pool_shown_in` with the ranked lessons ordered by `key` in place of their score (`rekey`): the
+/// gate, scope, dormant recall and the eligible set are today's; the shortlist's head and the fill
+/// follow the key. None is `pool_shown_in` exactly.
+fn pool_shown_keyed(cs: &[Challenge], p: &PoolInput, ix: &PoolIndex, key: Option<&dyn RankKey>) -> Option<HashSet<String>> {
     if crate::prefilter::skip_in(cs, ix.turn.scores(0.0), &ix.turn_names, &ix.successors).is_some() {
         return None;
     }
     let ranked = conscience::rank_raw_in(cs, ix.work.scores(0.0), &ix.scope_names, &ix.successors);
+    let ranked = match key {
+        None => ranked,
+        Some(k) => {
+            let at = pool_at(&ranked, p);
+            rekey(ranked, k, at, |c| ix.cost(cs, c))
+        }
+    };
     let eligible = crate::whole::eligible_in(cs, &ranked, &ix.scope_names, &ix.successors);
     let shortlist = || crate::vectors::shortlist_ranked_in(cs, &ranked, &ix.scope_names, &ix.successors, crate::vectors::SHORTLIST, &p.vector).0;
     Some(explored(p, eligible, shortlist, &ranked, &|c| ix.cost(cs, c)))
@@ -1517,12 +1618,25 @@ fn pool_lessons(
 }
 
 fn pool_input<'r>(world: &World, row: &'r PoolRow, f: &SessionFiles, session: &str, check: &str) -> Result<PoolInput<'r>, Unreproducible> {
+    pool_input_with(world, row, f, session, check, |t| world.at(session, &f.place, t))
+}
+
+/// `pool_input` with the lessons as of the check's moment `t` from `load` (`World::at`, or
+/// `World::at_memory` keeping the memory beside).
+fn pool_input_with<'r>(
+    world: &World,
+    row: &'r PoolRow,
+    f: &SessionFiles,
+    session: &str,
+    check: &str,
+    load: impl FnOnce(i64) -> (Vec<Challenge>, HashSet<String>),
+) -> Result<PoolInput<'r>, Unreproducible> {
     let at = line_at(&f.ctx, &format!("#borg-checking @{check}")).ok_or(Unreproducible::NoMarker)?;
     let state = f.ctx.get(..at).unwrap_or_default();
     let message = crate::hook::proposal_of(&f.edits, check).unwrap_or_default();
     let t = world.stops.get(check).copied().unwrap_or(row.ms);
     let at: HashMap<&str, usize> = row.ids.iter().enumerate().map(|(i, id)| (&**id, i)).collect();
-    let (cs, undated) = pool_lessons(world, row, &at, world.at(session, &f.place, t), state, t);
+    let (cs, undated) = pool_lessons(world, row, &at, load(t), state, t);
     let scopes: Vec<String> = cs.iter().filter(|c| at.contains_key(c.id.as_str())).flat_map(|c| c.scope.iter().cloned()).collect();
     let vector = row.ids.iter().zip(&row.flags).filter(|(_, f)| *f & crate::pools::VECTOR != 0).map(|(id, _)| id.to_string()).collect();
     let seed = crate::hook::tail_seed(session, check, &crate::select::summary::Summary::default());
@@ -1914,6 +2028,860 @@ fn pool_score(world: &World, row: &PoolRow, f: &SessionFiles, ds: &[&Delivery], 
     Ok(())
 }
 
+// ---- Slice I1: ranking arms under budget pressure (reports/importance.md) ----
+
+/// Pre-registered (Slice I1): the ranking replay's window, the days before a store copy's cutoff.
+pub const RANKING_DAYS: i64 = 28;
+
+/// One ranking arm of Slice I1 (reports/importance.md, "Slice I1 pre-registration"): the weight and
+/// exploration factor each lesson ranks with at a replayed check. Relevance (BM25 and the logged vector
+/// hits), trust, seeds, budgets, dormancy and the window are the same in every arm.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ranking {
+    /// Arm A: the replay as it is. A pool check ranks the eligible lessons at the weight and trust its
+    /// pool row logged; an early check at the weight derived at the check (memory.rs `Memory::weight`).
+    Today,
+    /// Arm A′ (fidelity): the weight derived at the check even at a pool check; trust still the row's.
+    TodayDerived,
+    /// Arm B1: frequency removed, `Memory::value_weight` without a session as the weight, the session's
+    /// value draw over it as the exploration factor (the shape `World::weigh` gives arm A); trust the
+    /// row's at a pool check.
+    Value,
+    /// Arm B2: B1's weight times the lesson's consequence `c` (memory.rs `read_consequence`, a map fit
+    /// only on the checks before the window; 1 for a lesson the map does not hold).
+    ValueConsequence(HashMap<String, f64>),
+    /// Arm L (Slice I2): today's weights, draws and relevance gates, the ranked lessons ordered by the
+    /// model's key P × E / tokens in place of their score (`LearnedModel`, `read_model`; `RankKey`).
+    Learned(Box<LearnedModel>),
+}
+
+impl Ranking {
+    /// The arm's name in the JSON (`RankingScore::arms`, `ArmTotals::arm`).
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Ranking::Today => "today",
+            Ranking::TodayDerived => "today_derived",
+            Ranking::Value => "value",
+            Ranking::ValueConsequence(_) => "value_consequence",
+            Ranking::Learned(_) => LEARNED,
+        }
+    }
+
+    /// The key the arm orders the ranked lessons by in place of their score: Learned's model; None for
+    /// every other arm (the score). O(1).
+    fn key(&self) -> Option<&dyn RankKey> {
+        match self {
+            Ranking::Learned(m) => Some(m.as_ref()),
+            Ranking::Today | Ranking::TodayDerived | Ranking::Value | Ranking::ValueConsequence(_) => None,
+        }
+    }
+
+    /// The (weight, explore) lesson `c` ranks with under this arm: `today` what arm A ranks it with at
+    /// the check, `m` its memory as of the check (without one, arm A's). O(1).
+    fn weights(&self, c: &Challenge, today: (f64, f64), m: Option<&Memory>, session: &str) -> (f64, f64) {
+        let Some(m) = m else { return today };
+        let value = || {
+            let w = m.value_weight(&c.id, None);
+            (w, if w > 0.0 { m.value_weight(&c.id, Some(session)) / w } else { 1.0 })
+        };
+        match self {
+            Ranking::Today | Ranking::Learned(_) => today,
+            Ranking::TodayDerived => (m.weight(&c.id, None), today.1),
+            Ranking::Value => value(),
+            Ranking::ValueConsequence(map) => {
+                let (w, e) = value();
+                (w * map.get(&c.id).copied().unwrap_or(1.0), e)
+            }
+        }
+    }
+}
+
+// ---- Slice I2: the learned key ----
+
+/// Arm L's name (`Ranking::name`).
+pub const LEARNED: &str = "learned";
+
+/// A pool check's `CheckAt`, from its ranking `ranked` (`conscience::rank_raw_in`, best first): the best
+/// ranked score and the vector hits its pool row flagged. O(1).
+fn pool_at<'v>(ranked: &[(f64, &Challenge)], p: &'v PoolInput) -> CheckAt<'v> {
+    CheckAt { early: false, top: ranked.first().map_or(0.0, |&(s, _)| s), vector: &p.vector, q: None }
+}
+
+/// Slice I2's features of a ranked lesson at a check (reports/importance.md, "Slice I2
+/// pre-registration"), in the order and under the names the model file's `coef` gives them
+/// (`read_model`). The learned key (`LearnedModel`) and the feature dump (`FeatureRow`) both read
+/// them from `features`, so the fit sees what the arm computes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Features {
+    /// ln of the lesson's relevance: its BM25 match after scope, dormant recall and successors, before
+    /// weight and trust (the score × `trust::NEUTRAL` / (weight × trust)).
+    pub ln_bm25: f64,
+    /// Its score over the check's best (`CheckAt::top`), in (0, 1].
+    pub relative: f64,
+    /// 1 when the pool row flagged it a vector hit, else 0 (always 0 early).
+    pub vector: f64,
+    /// Its activation (memory.rs `Memory::activation`) derived at the check.
+    pub activation: f64,
+    /// Its usefulness belief's mean at the check (memory.rs `Memory::mean`, `Challenge::belief`).
+    pub belief: f64,
+    /// 1 at an early check, 0 at a pool check: a pool check ranks before its model grades, so whether a
+    /// lesson goes live or queued is not known when it is ranked.
+    pub early: f64,
+    /// ln of its line's tokens (whole.rs `cost`, the budget's unit).
+    pub ln_tokens: f64,
+    /// Its trust at the check (a pool check's logged trust; trust.rs, `NEUTRAL` without evidence).
+    pub trust: f64,
+}
+
+impl Features {
+    /// Σ wₖ·xₖ over the features. O(1).
+    fn dot(&self, w: &Features) -> f64 {
+        self.ln_bm25 * w.ln_bm25
+            + self.relative * w.relative
+            + self.vector * w.vector
+            + self.activation * w.activation
+            + self.belief * w.belief
+            + self.early * w.early
+            + self.ln_tokens * w.ln_tokens
+            + self.trust * w.trust
+    }
+
+    /// Every feature, in field order (the model file's check). O(1).
+    fn values(&self) -> [f64; 8] {
+        [self.ln_bm25, self.relative, self.vector, self.activation, self.belief, self.early, self.ln_tokens, self.trust]
+    }
+}
+
+/// The features of lesson `c`, ranked at `score` (relevance × weight × trust / `trust::NEUTRAL`,
+/// `conscience::rank_raw_in`; above 0) at the check `at`, its line costing `tokens`: the shared ones
+/// from rank.rs `raw_features`, the one place they are computed (`Features`), with I2's own belief,
+/// early flag and linear trust beside them. Read at the weights the check ranked with (arm A's: a pool
+/// check's logged weight and trust). O(1) plus the vector hits.
+fn features(at: CheckAt, score: f64, c: &Challenge, tokens: usize) -> Features {
+    let x = rank::raw_features(&rank::Member::of(&at, score, c, tokens), at.top);
+    let (a, b) = c.belief;
+    Features {
+        ln_bm25: x[rank::LN_BM25],
+        relative: x[rank::RELATIVE],
+        vector: x[rank::VECTOR],
+        activation: x[rank::ACT],
+        belief: a / (a + b),
+        early: f64::from(u8::from(at.early)),
+        ln_tokens: x[rank::LN_TOKENS],
+        trust: c.trust,
+    }
+}
+
+/// Slice I2's learned model of one store (`read_model`): P = σ(intercept + coef · features + the
+/// lesson's effect), the chance a delivery changes the work; E, the lesson's expected impact when it
+/// does (its `impact`, else `store_mean`). Its key is P × E / tokens: filling a budget by value per
+/// token (the knapsack's greedy rule).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LearnedModel {
+    intercept: f64,
+    coef: Features,
+    lesson_effect: HashMap<String, f64>,
+    impact: HashMap<String, f64>,
+    store_mean: f64,
+}
+
+impl LearnedModel {
+    /// P(changed | delivered) of lesson `id` with features `f`; a lesson without an effect at 0. O(1).
+    #[must_use]
+    pub fn p(&self, id: &str, f: &Features) -> f64 {
+        sigmoid(self.intercept + self.coef.dot(f) + self.lesson_effect.get(id).copied().unwrap_or(0.0))
+    }
+
+    /// E[impact | changed] of lesson `id`: its impact, else the store's mean. O(1).
+    #[must_use]
+    pub fn e(&self, id: &str) -> f64 {
+        self.impact.get(id).copied().unwrap_or(self.store_mean)
+    }
+}
+
+impl RankKey for LearnedModel {
+    fn key(&self, at: CheckAt, score: f64, c: &Challenge, tokens: usize) -> f64 {
+        self.p(&c.id, &features(at, score, c, tokens)) * self.e(&c.id) / tokens.max(1) as f64
+    }
+}
+
+/// Why a learned model file (`read_model`) cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    /// The file cannot be read.
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file is no model object (a missing or unknown feature in `coef` included).
+    #[error("{}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A number the key reads is not finite, or an impact or the store mean is not above 0.
+    #[error("{}: {what} is not a finite number{}", path.display(), if *positive { " above 0" } else { "" })]
+    Invalid { path: PathBuf, what: String, positive: bool },
+    /// The model was fit before another instant than the replay window's start: fit later, it read the
+    /// outcomes of deliveries inside the window L is judged on; fit earlier, it belongs to another window.
+    #[error(
+        "{}: fit on the deliveries before {fit_before_ms}, but the replay window starts at {from_ms}: pass the --before the model was fit for, or refit it",
+        path.display()
+    )]
+    Window { path: PathBuf, fit_before_ms: i64, from_ms: i64 },
+}
+
+/// The learned model file (`read_model`). Other top-level fields (the fit's report) are skipped
+/// unread. Keys are owned: the maps outlive the file's text (they ride in the ranking arm).
+#[derive(Deserialize)]
+struct ModelFile {
+    fit_before_ms: i64,
+    intercept: f64,
+    coef: Features,
+    lesson_effect: HashMap<String, f64>,
+    impact: HashMap<String, f64>,
+    store_mean: f64,
+}
+
+/// Reads Slice I2's learned model (arm L) for the replay window starting at `from_ms`: a JSON object
+/// `{"fit_before_ms": ms, "intercept": b0, "coef": {feature: b}, "lesson_effect": {lesson_id: u},
+/// "impact": {lesson_id: E}, "store_mean": E0, ...}` written by eval/importance/importance.py
+/// `rank-fit`, `coef` naming every feature of `Features` and no other. The fit must stop exactly at the
+/// window's start, as `memory::read_consequence`'s, so L never reads the outcomes of the deliveries it
+/// is judged on. O(n) in the file's size.
+///
+/// # Errors
+///
+/// `Io` when the file cannot be read, `Parse` when it is no such object, `Window` when `fit_before_ms`
+/// is not `from_ms`, `Invalid` for a number that is not finite (an impact or the store mean also when
+/// not above 0).
+pub fn read_model(path: &Path, from_ms: i64) -> Result<LearnedModel, ModelError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ModelError::Io { path: path.to_path_buf(), source })?;
+    let file: ModelFile = serde_json::from_str(&text).map_err(|source| ModelError::Parse { path: path.to_path_buf(), source })?;
+    if file.fit_before_ms != from_ms {
+        return Err(ModelError::Window { path: path.to_path_buf(), fit_before_ms: file.fit_before_ms, from_ms });
+    }
+    let invalid = |what: String, positive: bool| ModelError::Invalid { path: path.to_path_buf(), what, positive };
+    if !file.intercept.is_finite() {
+        return Err(invalid("intercept".into(), false));
+    }
+    if !file.coef.values().iter().all(|w| w.is_finite()) {
+        return Err(invalid("a coefficient".into(), false));
+    }
+    if let Some(id) = file.lesson_effect.iter().find(|(_, u)| !u.is_finite()).map(|(id, _)| id) {
+        return Err(invalid(format!("the effect of lesson {id}"), false));
+    }
+    if let Some(id) = file.impact.iter().find(|(_, e)| !(e.is_finite() && **e > 0.0)).map(|(id, _)| id) {
+        return Err(invalid(format!("the impact of lesson {id}"), true));
+    }
+    if !(file.store_mean.is_finite() && file.store_mean > 0.0) {
+        return Err(invalid("store_mean".into(), true));
+    }
+    Ok(LearnedModel { intercept: file.intercept, coef: file.coef, lesson_effect: file.lesson_effect, impact: file.impact, store_mean: file.store_mean })
+}
+
+/// The pool budget at scale `s`: ⌊budget · s⌋ tokens (s = 1 keeps it).
+fn scaled(budget: usize, s: f64) -> usize {
+    (budget as f64 * s).floor() as usize
+}
+
+/// The early cap at scale `s`: `EARLY_CAP` (as logged) above one half, `EARLY_CAP / 2` at or below it.
+fn early_cap(s: f64) -> usize {
+    if s > 0.5 { conscience::EARLY_CAP } else { conscience::EARLY_CAP / 2 }
+}
+
+/// One labelled delivery under every (arm, scale) of a `score_ranking` pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RankingRow {
+    pub store: String,
+    pub session: String,
+    pub check: String,
+    pub lesson: String,
+    pub channel: Channel,
+    pub class: Class,
+    /// A value driver (the pre-registration): ≥ 1 changed result before the window start, and its value
+    /// posterior's mean then ≥ the store's median over the lessons with a judged result before it.
+    pub value_driver: bool,
+    /// The replay could run the delivery's check; an unreproducible one reaches nothing in any arm.
+    pub ok: bool,
+    /// Per (arm, scale), at `arm_idx * scales.len() + scale_idx`: whether that ranking shows the lesson.
+    pub reached: Vec<bool>,
+}
+
+/// One labelled delivery of Slice I2's feature dump (`score_features`, `--features`): its keys, its
+/// channel and final label (`finals`: the fit's label), its asked record's moment, the window start the
+/// dump was made for (the rows before it are the fit's), whether the replay ran its check, and where
+/// its check ranked its lesson, the score (arm A's order), the line's tokens and the features (None
+/// where it did not rank it: the learned key never orders such a lesson either).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FeatureRow {
+    pub store: String,
+    pub session: String,
+    pub check: String,
+    pub lesson: String,
+    pub channel: Channel,
+    pub label: Label,
+    pub ms: i64,
+    pub window_from_ms: i64,
+    pub ok: bool,
+    pub score: Option<f64>,
+    pub tokens: Option<usize>,
+    pub features: Option<Features>,
+}
+
+impl FeatureRow {
+    /// Delivery `d` of store `store`, with its check's ranking of it (`ranked_features`). The window
+    /// start is set by `score_features`.
+    fn of(store: &str, d: &Delivery, ok: bool, at: Option<(f64, usize, Features)>) -> FeatureRow {
+        FeatureRow {
+            store: store.to_string(),
+            session: d.session.to_string(),
+            check: d.check.to_string(),
+            lesson: d.lesson.to_string(),
+            channel: d.channel,
+            label: d.label,
+            ms: d.ms,
+            window_from_ms: 0,
+            ok,
+            score: at.map(|a| a.0),
+            tokens: at.map(|a| a.1),
+            features: at.map(|a| a.2),
+        }
+    }
+}
+
+/// One (arm, scale)'s cost over the replayed checks, against arm `today` at the same scale: the tokens
+/// (whole.rs `cost`) of the lessons it shows, those it shows that Today does not (added) and the reverse
+/// (dropped), and at pool checks the prefilter gate's openings and those it opens or closes against
+/// Today.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ArmTotals {
+    pub arm: String,
+    pub scale: f64,
+    pub checks: usize,
+    pub tokens_shown: usize,
+    pub tokens_added: usize,
+    pub tokens_dropped: usize,
+    pub gate_opens: usize,
+    pub gate_opens_added: usize,
+    pub gate_opens_lost: usize,
+}
+
+/// A `score_ranking` pass (or several stores' pooled, `pooled`): the arms and scales in their order,
+/// each channel's fidelity of arm Today at scale 1 (the identity, as `score` counts it) and the channels
+/// it judges, the deliveries it could not replay, each (arm, scale)'s totals and every delivery's row.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RankingScore {
+    pub arms: Vec<String>,
+    pub scales: Vec<f64>,
+    pub channels: Vec<ChannelRow>,
+    pub judged: Vec<Channel>,
+    /// Reached by the identity over every labelled delivery; None without one.
+    pub fidelity: Option<f64>,
+    pub unreproducible: BTreeMap<Unreproducible, usize>,
+    /// Per (arm, scale), indexed as `RankingRow::reached`.
+    pub totals: Vec<ArmTotals>,
+    pub rows: Vec<RankingRow>,
+}
+
+impl RankingScore {
+    /// `self` and `other` (another store's pass over the same arms and scales) pooled: the rows one
+    /// after the other, the counts summed, the fidelity and judged channels over both. O(rows).
+    ///
+    /// # Errors
+    /// `ArmsDiffer` when the two passes ran other arms or scales.
+    pub fn pooled(mut self, other: RankingScore) -> Result<RankingScore, ReplayError> {
+        if self.arms != other.arms || self.scales.len() != other.scales.len() || self.scales.iter().zip(&other.scales).any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(ReplayError::ArmsDiffer);
+        }
+        let mut by: BTreeMap<Channel, (usize, usize, usize)> = BTreeMap::new();
+        for c in self.channels.iter().chain(&other.channels) {
+            let e = by.entry(c.channel).or_default();
+            (e.0, e.1, e.2) = (e.0 + c.labelled, e.1 + c.reproducible, e.2 + c.reached_a);
+        }
+        self.channels = by
+            .into_iter()
+            .map(|(channel, (labelled, reproducible, reached_a))| ChannelRow {
+                channel,
+                labelled,
+                reproducible,
+                reached_a,
+                fidelity: share(reached_a, labelled),
+            })
+            .collect();
+        self.judged = judged_of(&self.channels);
+        let (reached, labelled) = self.channels.iter().fold((0, 0), |(r, l), c| (r + c.reached_a, l + c.labelled));
+        self.fidelity = (labelled > 0).then(|| share(reached, labelled));
+        for (why, n) in other.unreproducible {
+            *self.unreproducible.entry(why).or_default() += n;
+        }
+        for (t, o) in self.totals.iter_mut().zip(other.totals) {
+            t.checks += o.checks;
+            (t.tokens_shown, t.tokens_added, t.tokens_dropped) =
+                (t.tokens_shown + o.tokens_shown, t.tokens_added + o.tokens_added, t.tokens_dropped + o.tokens_dropped);
+            (t.gate_opens, t.gate_opens_added, t.gate_opens_lost) =
+                (t.gate_opens + o.gate_opens, t.gate_opens_added + o.gate_opens_added, t.gate_opens_lost + o.gate_opens_lost);
+        }
+        self.rows.extend(other.rows);
+        Ok(self)
+    }
+
+    /// Slice I1's pre-registered readout of arm `b` against arm `a` (arm names, `Ranking::name`): at
+    /// every scale, B − A on the "came up" and the "never" deliveries and on the value drivers' "came
+    /// up" ones; then the three clauses and the verdict (`RankingReadout`). The units are `diff`'s: a
+    /// delivery counts when the replay ran it (`RankingRow::ok`) and its channel is `judged`; an
+    /// unreproducible one is in no denominator. Each store is one stratum of the session bootstrap
+    /// (`bootstrap`: `RESAMPLES`, `SEED`). NOT RUN without labelled deliveries, without a judged
+    /// channel, when the pass lacks either arm or the scale a clause reads, or when a clause has no
+    /// delivery to count.
+    ///
+    /// Cost: O(S · (rows + RESAMPLES · sessions)) over the S scales, each scale's three differences one
+    /// pass over the rows to build the units and one bootstrap.
+    #[must_use]
+    pub fn decide(&self, b: &str, a: &str) -> RankingReadout {
+        let (bi, ai) = (self.arms.iter().position(|x| x == b), self.arms.iter().position(|x| x == a));
+        let levels: Vec<RankingLevel> = match (bi, ai) {
+            (Some(bi), Some(ai)) => (0..self.scales.len()).map(|k| self.level(bi, ai, k)).collect(),
+            _ => Vec::new(),
+        };
+        let at = |s: f64| levels.iter().find(|l| l.scale.to_bits() == s.to_bits());
+        let (pressure, logged) = (at(PRESSURE), at(1.0));
+        let primary = pressure.and_then(|l| l.drivers_up.clone());
+        let non_inferior = pressure.and_then(|l| l.up.clone());
+        let harm = logged.and_then(|l| l.up.clone());
+        let missing = match (bi, ai, pressure, logged) {
+            _ if self.fidelity.is_none() => Some("no labelled deliveries".to_string()),
+            _ if self.judged.is_empty() => Some(format!("no channel's fidelity reaches {FIDELITY:.2}: the replay does not reproduce the decisions")),
+            (None, ..) => Some(format!("arm {b} not in the pass")),
+            (_, None, ..) => Some(format!("arm {a} not in the pass")),
+            (_, _, None, _) => Some(format!("scale {PRESSURE} not replayed")),
+            (_, _, _, None) => Some("scale 1 not replayed".to_string()),
+            _ => None,
+        };
+        let (verdict, why) = match (missing, &primary, &non_inferior, &harm) {
+            (Some(why), ..) => (Verdict::NotRun, why),
+            (None, Some(p), Some(n), Some(h)) => {
+                let met = |ok: bool| if ok { "met" } else { "not met" };
+                let (p_ok, n_ok, h_ok) = (p.lo > 0.0, n.lo >= NON_INFERIOR, h.lo >= HARM);
+                let why = format!(
+                    "primary (value drivers' came up at s={PRESSURE}: lo {:+.3} > 0) {}, non-inferiority (came up at s={PRESSURE}: lo {:+.3} >= {NON_INFERIOR:+.2}) {}, harm (came up at s=1: lo {:+.3} >= {HARM:+.2}) {}",
+                    p.lo,
+                    met(p_ok),
+                    n.lo,
+                    met(n_ok),
+                    h.lo,
+                    met(h_ok)
+                );
+                (if p_ok && n_ok && h_ok { Verdict::Pass } else { Verdict::Fail }, why)
+            }
+            (None, None, ..) => (Verdict::NotRun, format!("no reproducible came-up delivery of a value driver at s={PRESSURE} on a judged channel")),
+            (None, ..) => (Verdict::NotRun, "no reproducible came-up delivery on a judged channel".to_string()),
+        };
+        RankingReadout { b: b.to_string(), a: a.to_string(), verdict, why, primary, non_inferior, harm, levels }
+    }
+
+    /// B − A at scale index `k`, arm `b` against arm `a` (indexes into `arms`). O(rows + RESAMPLES ·
+    /// sessions).
+    fn level(&self, b: usize, a: usize, k: usize) -> RankingLevel {
+        let all = self.strata(b, a, k, |_| true);
+        let drivers = self.strata(b, a, k, |r| r.value_driver);
+        let (all, drivers): (Vec<&[Unit]>, Vec<&[Unit]>) = (all.iter().map(Vec::as_slice).collect(), drivers.iter().map(Vec::as_slice).collect());
+        RankingLevel {
+            scale: self.scales.get(k).copied().unwrap_or(f64::NAN),
+            up: diff(&all, Class::Up, &self.judged),
+            never: diff(&all, Class::Never, &self.judged),
+            drivers_up: diff(&drivers, Class::Up, &self.judged),
+        }
+    }
+
+    /// The rows `keep` takes as `diff`'s units at scale index `k` (A's reach arm `a`'s, B's arm `b`'s),
+    /// one stratum per store in store order, sessions numbered within their store. No ranking row is
+    /// stale (no wording changes) and none has a lesson index or direction (`diff` reads neither). O(rows).
+    fn strata(&self, b: usize, a: usize, k: usize, keep: impl Fn(&RankingRow) -> bool) -> Vec<Vec<Unit>> {
+        let n = self.scales.len();
+        let mut by: BTreeMap<&str, (HashMap<&str, usize>, Vec<Unit>)> = BTreeMap::new();
+        for r in self.rows.iter().filter(|r| keep(r)) {
+            let (sessions, units) = by.entry(r.store.as_str()).or_default();
+            let next = sessions.len();
+            let session = *sessions.entry(r.session.as_str()).or_insert(next);
+            let reached = |arm: usize| r.reached.get(arm * n + k).copied().unwrap_or(false);
+            units.push(Unit { session, lesson: 0, channel: r.channel, class: r.class, ok: r.ok, stale: false, a: reached(a), b: reached(b), direction: None });
+        }
+        by.into_values().map(|(_, units)| units).collect()
+    }
+}
+
+/// Pre-registered (Slice I1): the budget scale the primary and non-inferiority clauses read.
+pub const PRESSURE: f64 = 0.5;
+/// Pre-registered (Slice I1): the lowest lower bound of all "came up" B − A at `PRESSURE` that passes.
+pub const NON_INFERIOR: f64 = -0.02;
+
+/// B − A at one budget scale (`RankingScore::decide`): every judged "came up" and "never" delivery,
+/// and the value drivers' "came up" ones; None without any.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RankingLevel {
+    pub scale: f64,
+    pub up: Option<Diff>,
+    pub never: Option<Diff>,
+    pub drivers_up: Option<Diff>,
+}
+
+/// Slice I1's pre-registered decision of arm `b` against arm `a` (`RankingScore::decide`). PASS needs
+/// all three: the primary (the value drivers' "came up" at s = `PRESSURE`, lower bound > 0), the
+/// non-inferiority (all "came up" at s = `PRESSURE`, lower bound ≥ `NON_INFERIOR`) and the harm bar
+/// (all "came up" at s = 1, lower bound ≥ `HARM`). `levels` reports every scale, "never" included.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RankingReadout {
+    pub b: String,
+    pub a: String,
+    pub verdict: Verdict,
+    pub why: String,
+    pub primary: Option<Diff>,
+    pub non_inferior: Option<Diff>,
+    pub harm: Option<Diff>,
+    pub levels: Vec<RankingLevel>,
+}
+
+impl RankingReadout {
+    /// Each scale's differences, without the verdict: for a pair the bars do not decide (A′ against A,
+    /// whose B1 bars would read perfect fidelity as FAIL). O(scales).
+    fn write_levels(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{} - {} (reported, no verdict)", self.b, self.a)?;
+        self.levels_only(f)
+    }
+
+    fn levels_only(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for l in &self.levels {
+            write_diff(f, &format!("s={} came up", l.scale), l.up.as_ref())?;
+            write_diff(f, &format!("s={} never (reported)", l.scale), l.never.as_ref())?;
+            write_diff(f, &format!("s={} value drivers' came up", l.scale), l.drivers_up.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for RankingReadout {
+    /// The verdict and its clauses, then each scale's differences (reported).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{} - {}: {} ({})", self.b, self.a, verdict_name(self.verdict), self.why)?;
+        self.levels_only(f)
+    }
+}
+
+/// Slice I1's ranking replay of the store `home` (named by its path in the rows): every labelled
+/// delivery in `window` that `score` counts (the same channels, labels, versions and unreproducible
+/// reasons), each check ranked once per (arm, scale) of `arms` × `scales`, and whether each delivery's
+/// lesson is shown. The fidelity and judged channels are the identity's (arm Today at scale 1, as
+/// `score` counts it). At scale `s` a pool check's budget is ⌊logged · s⌋ and the early cap
+/// `EARLY_CAP` above s = 0.5, `EARLY_CAP / 2` at or below it; s = 1 replays today's checks exactly. 0
+/// model calls.
+///
+/// Cost: as `score` without candidates, O(C · (L + R + context)) to load, place, derive and index each
+/// check once (the BM25 index and line costs are built once per check: no arm changes a wording), then
+/// per check and (arm, scale) the weights swapped in O(L) and one ranking and fill, O(L log L): in all
+/// O(C · (L + R + context) + C · A · S · L log L), plus O(R + L) once for the value drivers.
+///
+/// # Errors
+/// `Scale` for a scale outside (0, 1]; else as `replay`.
+pub fn score_ranking(home: &Path, window: Window, arms: &[Ranking], scales: &[f64]) -> Result<RankingScore, ReplayError> {
+    if let Some(&s) = scales.iter().find(|s| !(**s > 0.0 && **s <= 1.0)) {
+        return Err(ReplayError::Scale(s));
+    }
+    let name = home.to_string_lossy();
+    Ok(ranking_pass(home, window, arms, scales, &name, false)?.finish())
+}
+
+/// Slice I2's feature dump of the store `home` for the ranking window `window`: every labelled delivery
+/// before the window's end (all the store's history, not only the window) replayed as arm Today at
+/// scale 1, the features (`features`) of its lesson as its check ranked it (`FeatureRow`). The rows
+/// before `window.from_ms` are the fit's (eval/importance/importance.py `rank-fit`, `fit_before_ms`);
+/// the window's own read the model's calibration. 0 model calls.
+///
+/// Cost: as `score_ranking` over the longer span with one arm and one scale, plus O(L log L) per check
+/// to rank it once more for the features.
+///
+/// # Errors
+/// As `replay`.
+pub fn score_features(home: &Path, window: Window) -> Result<Vec<FeatureRow>, ReplayError> {
+    let name = home.to_string_lossy();
+    let all = Window { from_ms: i64::MIN, to_ms: window.to_ms };
+    let ranked = ranking_pass(home, all, std::slice::from_ref(&TODAY), &[1.0], &name, true)?;
+    Ok(ranked.dump.unwrap_or_default().into_iter().map(|r| FeatureRow { window_from_ms: window.from_ms, ..r }).collect())
+}
+
+/// One ranking pass of the store `home` (named `name` in the rows) over `window`: each check of its
+/// labelled deliveries ranked once per (arm, scale), and with `dump` the features of each delivery
+/// (`Ranked::dump`). Scales are checked by the caller.
+fn ranking_pass<'s>(home: &Path, window: Window, arms: &'s [Ranking], scales: &'s [f64], name: &'s str, dump: bool) -> Result<Ranked<'s>, ReplayError> {
+    each_check(
+        home,
+        window,
+        |world| {
+            let mut r = Ranked::new(name, arms, scales, value_drivers(world, window.from_ms));
+            r.dump = dump.then(Vec::new);
+            r
+        },
+        |world, rows, files, ds, acc| {
+            let Some(first) = ds.first() else { return };
+            let result = files.ok_or(Unreproducible::NoState).and_then(|f| {
+                route(rows, first).and_then(|row| match row {
+                    None => early_rank(world, f, ds, acc),
+                    Some(row) => pool_rank(world, row, f, ds, acc),
+                })
+            });
+            if let Err(why) = result {
+                ds.iter().for_each(|d| acc.miss(d, why));
+            }
+        },
+    )
+}
+
+/// The value drivers of the store (`RankingRow::value_driver`): its lessons' memory derived over the
+/// outcomes before `from_ms`, without a session. O(R + L log L).
+fn value_drivers(world: &World, from_ms: i64) -> HashSet<String> {
+    let lessons = conscience::load_store_unweighted(&world.lessons, None);
+    let upto = world.view.partition_point(|o| o.ms < from_ms);
+    drivers_of(&crate::memory::derive(world.view.get(..upto).unwrap_or_default(), &lessons, None))
+}
+
+/// The lessons of `memory` with ≥ 1 changed result whose value mean is ≥ the median value mean over the
+/// lessons with ≥ 1 judged result (changed, ignored, corrected or vetoed; the mean of the middle two for
+/// an even count). O(L log L).
+fn drivers_of(memory: &HashMap<String, Memory>) -> HashSet<String> {
+    let mut means: Vec<f64> = memory.values().filter(|m| m.changed + m.ignored + m.corrected + m.vetoed > 0).map(Memory::value_mean).collect();
+    means.sort_by(f64::total_cmp);
+    let n = means.len();
+    let median = match (means.get(n.saturating_sub(1) / 2), means.get(n / 2)) {
+        (Some(a), Some(b)) => (a + b) / 2.0,
+        _ => return HashSet::new(),
+    };
+    memory.iter().filter(|(_, m)| m.changed > 0 && m.value_mean() >= median).map(|(id, _)| id.clone()).collect()
+}
+
+/// Arm Today, for a pass whose arms lack it (`Ranked::new`).
+static TODAY: Ranking = Ranking::Today;
+
+/// One `score_ranking` pass: its arms (Today appended when the caller's lack it, for the totals'
+/// comparison) and scales, the value drivers, the identity's fidelity units, the rows and the totals.
+struct Ranked<'s> {
+    store: &'s str,
+    /// The caller's arms, then Today when they lack it: rows and totals read the first `shown` only.
+    arms: Vec<&'s Ranking>,
+    shown: usize,
+    today: usize,
+    scales: &'s [f64],
+    drivers: HashSet<String>,
+    fid: Tally,
+    rows: Vec<RankingRow>,
+    totals: Vec<ArmTotals>,
+    /// The feature dump's rows (`score_features`); None when the pass keeps none.
+    dump: Option<Vec<FeatureRow>>,
+}
+
+impl<'s> Ranked<'s> {
+    fn new(store: &'s str, arms: &'s [Ranking], scales: &'s [f64], drivers: HashSet<String>) -> Ranked<'s> {
+        let mut all: Vec<&Ranking> = arms.iter().collect();
+        let today = arms.iter().position(|a| *a == Ranking::Today).unwrap_or_else(|| {
+            all.push(&TODAY);
+            arms.len()
+        });
+        let totals = arms.iter().flat_map(|a| scales.iter().map(|&scale| ArmTotals { arm: a.name().into(), scale, ..ArmTotals::default() })).collect();
+        Ranked { store, arms: all, shown: arms.len(), today, scales, drivers, fid: Tally::default(), rows: Vec::new(), totals, dump: None }
+    }
+
+    /// Keeps the feature rows of a check's deliveries `ds` when the pass dumps them: a delivery the
+    /// replay placed (`known`) with what `ranked_at` gives for its lesson (its score, line tokens and
+    /// features where its check ranked it, None where it did not), the others not ok. O(D · known).
+    fn dump(&mut self, ds: &[&Delivery], known: &[&Delivery], ranked_at: impl Fn(&str) -> Option<(f64, usize, Features)>) {
+        let Some(out) = self.dump.as_mut() else { return };
+        for d in ds {
+            let ok = known.iter().any(|k| k.lesson == d.lesson);
+            let at = if ok { ranked_at(d.lesson) } else { None };
+            out.push(FeatureRow::of(self.store, d, ok, at));
+        }
+    }
+
+    fn row(&mut self, d: &Delivery, ok: bool, reached: Vec<bool>) {
+        self.rows.push(RankingRow {
+            store: self.store.to_string(),
+            session: d.session.to_string(),
+            check: d.check.to_string(),
+            lesson: d.lesson.to_string(),
+            channel: d.channel,
+            class: d.class,
+            value_driver: self.drivers.contains(d.lesson),
+            ok,
+            reached,
+        });
+    }
+
+    /// A delivery the replay could not run, as `score` counts it.
+    fn miss(&mut self, d: &Delivery, why: Unreproducible) {
+        self.fid.miss(d, why);
+        self.row(d, false, vec![false; self.shown * self.scales.len()]);
+        if let Some(out) = self.dump.as_mut() {
+            out.push(FeatureRow::of(self.store, d, false, None));
+        }
+    }
+
+    /// What a check shows per (arm, scale), at `arm * scales + scale` over every arm (Today's included):
+    /// each arm's weights swapped into `cs` (from Today's there, `memory` and `session`), then `show` at
+    /// each scale with the arm's key (`Ranking::key`; None: the score) (None: the gate skips). `cs` is
+    /// left at Today's weights. O(A · (L + S · show)).
+    fn shows(
+        &self,
+        cs: &mut [Challenge],
+        memory: &HashMap<String, Memory>,
+        session: &str,
+        mut show: impl FnMut(&[Challenge], f64, Option<&dyn RankKey>) -> Option<HashSet<String>>,
+    ) -> Vec<Option<HashSet<String>>> {
+        let today: Vec<(f64, f64)> = cs.iter().map(|c| (c.weight, c.explore)).collect();
+        let mut out = Vec::with_capacity(self.arms.len() * self.scales.len());
+        for arm in &self.arms {
+            for (c, &t) in cs.iter_mut().zip(&today) {
+                (c.weight, c.explore) = arm.weights(c, t, memory.get(&c.id), session);
+            }
+            out.extend(self.scales.iter().map(|&s| show(cs, s, arm.key())));
+        }
+        for (c, &(w, e)) in cs.iter_mut().zip(&today) {
+            (c.weight, c.explore) = (w, e);
+        }
+        out
+    }
+
+    /// Records one replayed check: each delivery of `ds` the replay placed (`known`) reached by the
+    /// identity (`identity`) or not, and under each (arm, scale) (`shows`); the others missed already.
+    /// The totals against Today at the same scale, a lesson's tokens `cost` of its id; `gated` for a
+    /// pool check (early has no gate). O(D · A · S + Σ shown).
+    fn record(
+        &mut self,
+        ds: &[&Delivery],
+        known: &[&Delivery],
+        identity: &HashSet<String>,
+        shows: &[Option<HashSet<String>>],
+        cost: impl Fn(&str) -> usize,
+        gated: bool,
+    ) {
+        let n = self.scales.len();
+        for d in ds {
+            if known.iter().any(|k| k.lesson == d.lesson) {
+                let a = identity.contains(d.lesson);
+                self.fid.reached(d, false, a, a, None);
+                let reached = shows.iter().take(self.shown * n).map(|s| s.as_ref().is_some_and(|s| s.contains(d.lesson))).collect();
+                self.row(d, true, reached);
+            } else {
+                self.row(d, false, vec![false; self.shown * n]);
+            }
+        }
+        let empty = HashSet::new();
+        let tokens = |of: &HashSet<String>, not: &HashSet<String>| of.iter().filter(|id| !not.contains(*id)).map(|id| cost(id)).sum::<usize>();
+        for (k, t) in self.totals.iter_mut().enumerate() {
+            let (Some(arm), Some(today)) = (shows.get(k), shows.get(self.today * n + k % n)) else { continue };
+            let (a, b) = (arm.as_ref().unwrap_or(&empty), today.as_ref().unwrap_or(&empty));
+            t.checks += 1;
+            t.tokens_shown += tokens(a, &empty);
+            t.tokens_added += tokens(a, b);
+            t.tokens_dropped += tokens(b, a);
+            if gated {
+                t.gate_opens += usize::from(arm.is_some());
+                t.gate_opens_added += usize::from(arm.is_some() && today.is_none());
+                t.gate_opens_lost += usize::from(arm.is_none() && today.is_some());
+            }
+        }
+    }
+
+    fn finish(self) -> RankingScore {
+        let channels = channel_rows(self.fid.units.iter());
+        let judged = judged_of(&channels);
+        let labelled = self.fid.units.len();
+        let reached = self.fid.units.iter().filter(|u| u.ok && u.a).count();
+        RankingScore {
+            arms: self.arms.iter().take(self.shown).map(|a| a.name().to_string()).collect(),
+            scales: self.scales.to_vec(),
+            channels,
+            judged,
+            fidelity: (labelled > 0).then(|| share(reached, labelled)),
+            unreproducible: self.fid.missing,
+            totals: self.totals,
+            rows: self.rows,
+        }
+    }
+}
+
+/// The index of each lesson of `cs` by id. O(L).
+fn ids_of(cs: &[Challenge]) -> HashMap<&str, usize> {
+    cs.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect()
+}
+
+/// An early check under every (arm, scale): placed as `early_score` places it, its BM25 index built
+/// once, each arm's ranking from it at each scale's cap.
+fn early_rank(world: &World, f: &SessionFiles, ds: &[&Delivery], acc: &mut Ranked) -> Result<(), Unreproducible> {
+    let Some(first) = ds.first() else { return Ok(()) };
+    let (context, topics) = early_inputs(&f.ctx, first.check)?;
+    let (mut cs, mut undated, memory) = world.at_memory(first.session, &f.place, first.ms);
+    let live = early_versions(world, &mut cs, &mut undated, first.ms, ds, &mut acc.fid);
+    acc.fid.diagnostics.facets_undated += usize::from(any_undated(&cs, &undated));
+    let done = crate::hook::had_in(context);
+    let known: Vec<&Delivery> = live.iter().map(|(d, _)| *d).collect();
+    let ix = EarlyIndex::new(&cs, &conscience::work_text(context));
+    let ranked = ix.ranked(&cs);
+    let identity = early_delivered_from(&cs, &ranked, &topics, &done);
+    if acc.dump.is_some() {
+        let at = CheckAt { early: true, top: early_top(&ranked, &topics).unwrap_or(0.0), vector: &[], q: None };
+        acc.dump(ds, &known, |id| ranked_features(&ranked, at, id, crate::whole::cost));
+    }
+    let shows = acc.shows(&mut cs, &memory, first.session, |cs, s, key| Some(early_delivered_keyed(cs, &ix.ranked(cs), &topics, &done, early_cap(s), key)));
+    let at = ids_of(&cs);
+    let cost = |id: &str| at.get(id).and_then(|&i| cs.get(i)).map_or(0, crate::whole::cost);
+    acc.record(ds, &known, &identity, &shows, cost, false);
+    Ok(())
+}
+
+/// The score, line tokens and features (`features`) of lesson `id` where `ranked` (a check's ranking at
+/// `at`, best first) holds it; None where the check did not rank it (no match, out of scope, a
+/// dormant lesson not recalled, a standing lesson early). O(L).
+fn ranked_features(ranked: &[(f64, &Challenge)], at: CheckAt, id: &str, cost: impl Fn(&Challenge) -> usize) -> Option<(f64, usize, Features)> {
+    let &(score, c) = ranked.iter().find(|(_, c)| c.id == id)?;
+    let tokens = cost(c);
+    Some((score, tokens, features(at, score, c, tokens)))
+}
+
+/// A pool check under every (arm, scale): its input as `pool_score` reads it, its index built once,
+/// each arm's gate, ranking and fill from it at each scale's budget.
+fn pool_rank(world: &World, row: &PoolRow, f: &SessionFiles, ds: &[&Delivery], acc: &mut Ranked) -> Result<(), Unreproducible> {
+    let Some(first) = ds.first() else { return Ok(()) };
+    let mut memory = HashMap::new();
+    let mut p = pool_input_with(world, row, f, first.session, first.check, |t| {
+        let (cs, undated, m) = world.at_memory(first.session, &f.place, t);
+        memory = m;
+        (cs, undated)
+    })?;
+    acc.fid.diagnostics.facets_undated += usize::from(p.undated);
+    let mut cs = std::mem::take(&mut p.cs);
+    let known: Vec<&Delivery> = pool_versions(world, row, &p.at, ds, &mut acc.fid).into_iter().map(|(d, _)| d).collect();
+    let ix = PoolIndex::new(&cs, &p);
+    let identity = pool_shown_in(&cs, &p, &ix).unwrap_or_default();
+    if acc.dump.is_some() {
+        let ranked = conscience::rank_raw_in(&cs, ix.work.scores(0.0), &ix.scope_names, &ix.successors);
+        let at = pool_at(&ranked, &p);
+        acc.dump(ds, &known, |id| ranked_features(&ranked, at, id, |c| ix.cost(&cs, c)));
+    }
+    let shows = acc.shows(&mut cs, &memory, first.session, |cs, s, key| {
+        p.budget = scaled(row.budget, s);
+        pool_shown_keyed(cs, &p, &ix, key)
+    });
+    let at = ids_of(&cs);
+    let cost = |id: &str| at.get(id).and_then(|&i| ix.costs.get(i)).copied().unwrap_or(0);
+    acc.record(ds, &known, &identity, &shows, cost, true);
+    Ok(())
+}
+
 // ---- Readout ----
 
 /// The readout over `strata` (one store's units, or each store's when pooled), its clauses over the
@@ -2048,9 +3016,15 @@ fn per_session(units: &[&Unit], b: impl Fn(&Unit) -> bool) -> Vec<(f64, f64)> {
 /// sessions drawn within it (as select/replay.rs `stratified`, at the pre-registered resamples),
 /// memory.rs `Rng` from `SEED`: deterministic.
 fn bootstrap(strata: &[Vec<(f64, f64)>]) -> (f64, f64) {
+    bootstrap_with(strata, RESAMPLES)
+}
+
+/// `bootstrap` at `resamples` resamples (rank_ope.rs's cheap mode draws fewer). O(resamples ×
+/// sessions).
+pub(crate) fn bootstrap_with(strata: &[Vec<(f64, f64)>], resamples: usize) -> (f64, f64) {
     let mut rng = crate::memory::Rng::new(SEED);
-    let mut values: Vec<f64> = Vec::with_capacity(RESAMPLES);
-    for _ in 0..RESAMPLES {
+    let mut values: Vec<f64> = Vec::with_capacity(resamples);
+    for _ in 0..resamples {
         let (mut sum, mut n) = (0.0, 0.0);
         for g in strata.iter().filter(|g| !g.is_empty()) {
             for _ in 0..g.len() {
@@ -2199,7 +3173,11 @@ fn write_departures(f: &mut fmt::Formatter<'_>, s: &StoreReport) -> fmt::Result 
 }
 
 /// `borg debug wording` usage: one `--store` per store, each followed by its own options.
-pub const USAGE: &str = "usage: borg debug wording --store DIR [--before MS] [--copied-from DIR] [--store DIR ...] [--json]";
+pub const USAGE: &str = "usage: borg debug wording --store DIR [--before MS] [--copied-from DIR] [--store DIR ...] [--json]
+       borg debug wording --ranking --store DIR [--before MS] [--store DIR ...] [--budget-scale 1,0.75,0.5] [--consequence DIR=FILE ...] [--model DIR=FILE ...] [--features FILE] [--out FILE]";
+
+/// `--ranking`'s budget scales without `--budget-scale` (the pre-registration's s levels).
+pub const SCALES: [f64; 3] = [1.0, 0.75, 0.5];
 
 /// One `--store` of the command line with the options that follow it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2222,25 +3200,98 @@ enum ArgsError {
     Unknown(String),
     #[error("no --store")]
     NoStore,
+    #[error("{0} needs --ranking")]
+    NeedsRanking(String),
+    #[error("{0} does not apply to --ranking")]
+    NotRanking(String),
+    #[error("--budget-scale {0}: each scale a number in (0, 1], comma-separated")]
+    Scale(String),
+    #[error("--consequence {0}: not DIR=FILE")]
+    Consequence(String),
+    #[error("--consequence names {0}, which is no --store")]
+    ConsequenceStore(String),
+    #[error("--consequence is given for some stores and not for {0}: the arms must be the same for every store")]
+    ConsequenceMissing(String),
+    #[error("--model {0}: not DIR=FILE")]
+    Model(String),
+    #[error("--model names {0}, which is no --store")]
+    ModelStore(String),
+    #[error("--model is given for some stores and not for {0}: the arms must be the same for every store")]
+    ModelMissing(String),
 }
 
-/// The stores and `--json` of `args`. Options before the first `--store` are an error, so no option
-/// silently applies to the wrong store. O(args).
-fn parse_args<'a>(args: &[&'a str]) -> Result<(Vec<StoreArg<'a>>, bool), ArgsError> {
-    let (mut stores, mut json) = (Vec::<StoreArg>::new(), false);
+/// The command line: the stores, `--json`, and `--ranking` with its options.
+#[derive(Debug, Default, PartialEq)]
+struct Args<'a> {
+    stores: Vec<StoreArg<'a>>,
+    json: bool,
+    ranking: bool,
+    /// `--budget-scale`, None without it (`SCALES`).
+    scales: Option<Vec<f64>>,
+    /// `--consequence DIR=FILE`, in the order given.
+    consequence: Vec<(&'a str, &'a str)>,
+    /// `--model DIR=FILE` (Slice I2's learned arm), in the order given.
+    model: Vec<(&'a str, &'a str)>,
+    /// `--features FILE`: Slice I2's feature dump (`score_features`).
+    features: Option<&'a str>,
+    out: Option<&'a str>,
+}
+
+/// The command line `args`. Options before the first `--store` are an error, so no option silently
+/// applies to the wrong store; `--ranking`'s own options apply to the whole run and need it. O(args).
+fn parse_args<'a>(args: &[&'a str]) -> Result<Args<'a>, ArgsError> {
+    let mut a = Args::default();
     let mut it = args.iter().copied();
     while let Some(flag) = it.next() {
-        if flag == "--json" {
-            json = true;
-            continue;
+        match flag {
+            "--json" => a.json = true,
+            "--ranking" => a.ranking = true,
+            _ => {
+                let value = it.next().ok_or_else(|| ArgsError::Missing(flag.into()))?;
+                match flag {
+                    "--budget-scale" => a.scales = Some(parse_scales(value)?),
+                    "--consequence" => a.consequence.push(dir_file(value).ok_or_else(|| ArgsError::Consequence(value.into()))?),
+                    "--model" => a.model.push(dir_file(value).ok_or_else(|| ArgsError::Model(value.into()))?),
+                    "--features" => a.features = Some(value),
+                    "--out" => a.out = Some(value),
+                    _ => set_option(&mut a.stores, flag, value)?,
+                }
+            }
         }
-        let value = it.next().ok_or_else(|| ArgsError::Missing(flag.into()))?;
-        set_option(&mut stores, flag, value)?;
     }
-    if stores.is_empty() {
+    if a.stores.is_empty() {
         return Err(ArgsError::NoStore);
     }
-    Ok((stores, json))
+    check_mode(&a)?;
+    Ok(a)
+}
+
+/// `DIR=FILE`, both parts non-empty (`--consequence`, `--model`). O(value).
+fn dir_file(value: &str) -> Option<(&str, &str)> {
+    value.split_once('=').filter(|(d, f)| !d.is_empty() && !f.is_empty())
+}
+
+/// Whether every option given belongs to the mode: `--budget-scale`, `--consequence`, `--model`,
+/// `--features` and `--out` need `--ranking`; `--json` and `--copied-from` are tier 1's only. O(stores).
+fn check_mode(a: &Args) -> Result<(), ArgsError> {
+    let first = |given: &[(&str, bool)]| given.iter().find(|(_, g)| *g).map(|(flag, _)| (*flag).to_string());
+    if a.ranking {
+        first(&[("--json", a.json), ("--copied-from", a.stores.iter().any(|s| s.copied_from.is_some()))]).map_or(Ok(()), |f| Err(ArgsError::NotRanking(f)))
+    } else {
+        first(&[
+            ("--budget-scale", a.scales.is_some()),
+            ("--consequence", !a.consequence.is_empty()),
+            ("--model", !a.model.is_empty()),
+            ("--features", a.features.is_some()),
+            ("--out", a.out.is_some()),
+        ])
+        .map_or(Ok(()), |f| Err(ArgsError::NeedsRanking(f)))
+    }
+}
+
+/// `--budget-scale`'s comma-separated scales, each in (0, 1]. O(value).
+fn parse_scales(value: &str) -> Result<Vec<f64>, ArgsError> {
+    value.split(',').map(|v| v.trim().parse::<f64>().ok().filter(|s| *s > 0.0 && *s <= 1.0).ok_or_else(|| ArgsError::Scale(value.into()))).collect()
 }
 
 /// Applies the option `flag value`: `--store` begins a store, the others set the last one's.
@@ -2335,13 +3386,17 @@ fn rewrites_of(a: &StoreArg) -> Result<(PathBuf, HashMap<String, Rewrite>, i64),
 /// pooled over the stores. 0 model calls. Exit code: 0 for a
 /// readout (PASS, FAIL or NOT RUN alike), 1 when a store cannot be read, 2 for a usage error.
 pub fn main(args: &[&str]) -> i32 {
-    let (args, json) = match parse_args(args) {
+    let parsed = match parse_args(args) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("borg debug wording: {e}\n{USAGE}");
             return 2;
         }
     };
+    if parsed.ranking {
+        return ranking_main(&parsed);
+    }
+    let (args, json) = (parsed.stores, parsed.json);
     let mut loaded = Vec::with_capacity(args.len());
     for a in &args {
         match rewrites_of(a) {
@@ -2372,6 +3427,211 @@ pub fn main(args: &[&str]) -> i32 {
             eprintln!("borg debug wording: {e}");
             1
         }
+    }
+}
+
+/// A store's `--ranking` window (`RANKING_DAYS` before its end): the end `--before` gives, else just
+/// after its latest outcome record (the copy's cutoff). None for a store without outcomes and no
+/// `--before`. O(R).
+fn ranking_window(home: &Path, before: Option<i64>) -> Option<Window> {
+    let to_ms = match before {
+        Some(ms) => ms,
+        None => outcome::read(&home.join("outcomes.jsonl")).iter().map(|o| o.ms).max()?.saturating_add(1),
+    };
+    Some(Window { from_ms: to_ms.saturating_sub(RANKING_DAYS * 24 * 3600 * 1000), to_ms })
+}
+
+/// Why a store's `--ranking` arms cannot be made (`ranking_arms`).
+#[derive(Debug, thiserror::Error)]
+enum ArmsError {
+    #[error(transparent)]
+    Consequence(#[from] crate::memory::ConsequenceError),
+    #[error(transparent)]
+    Model(#[from] ModelError),
+}
+
+/// The `--ranking` arms of the store `dir` replayed over `window`: Today, TodayDerived and Value, then
+/// ValueConsequence with the map its `--consequence` file gives (`memory::read_consequence`), when one
+/// names it, then Learned with the model its `--model` file gives (`read_model`), when one names it.
+/// Each must be fit up to `window.from_ms` exactly, so neither arm reads the window it is judged on.
+/// O(n) in the files' size.
+///
+/// # Errors
+/// As `read_consequence` and `read_model`: `Window` for a map or model fit for another window.
+fn ranking_arms(dir: &str, consequence: &[(&str, &str)], model: &[(&str, &str)], window: Window) -> Result<Vec<Ranking>, ArmsError> {
+    let mut arms = vec![Ranking::Today, Ranking::TodayDerived, Ranking::Value];
+    if let Some((_, file)) = consequence.iter().find(|(d, _)| *d == dir) {
+        arms.push(Ranking::ValueConsequence(crate::memory::read_consequence(Path::new(file), window.from_ms)?));
+    }
+    if let Some((_, file)) = model.iter().find(|(d, _)| *d == dir) {
+        arms.push(Ranking::Learned(Box::new(read_model(Path::new(file), window.from_ms)?)));
+    }
+    Ok(arms)
+}
+
+/// Whether every `--consequence` and every `--model` names a `--store`, and either every store has one
+/// or none does (per flag).
+fn check_consequence(a: &Args) -> Result<(), ArgsError> {
+    per_store(a, &a.consequence, ArgsError::ConsequenceStore, ArgsError::ConsequenceMissing)?;
+    per_store(a, &a.model, ArgsError::ModelStore, ArgsError::ModelMissing)
+}
+
+/// Whether every `DIR=FILE` of `given` names a `--store` of `a` (else `unknown`), and either every
+/// store has one or none does (else `missing`). O(stores · given).
+fn per_store(a: &Args, given: &[(&str, &str)], unknown: fn(String) -> ArgsError, missing: fn(String) -> ArgsError) -> Result<(), ArgsError> {
+    if let Some((dir, _)) = given.iter().find(|(d, _)| !a.stores.iter().any(|s| s.dir == *d)) {
+        return Err(unknown((*dir).into()));
+    }
+    match a.stores.iter().find(|s| !given.iter().any(|(d, _)| *d == s.dir)) {
+        Some(s) if !given.is_empty() => Err(missing(s.dir.into())),
+        _ => Ok(()),
+    }
+}
+
+/// `borg debug wording --ranking`: Slice I1's ranking replay (`score_ranking`) of each store over its
+/// window (`ranking_window`), arms Today, TodayDerived, Value, with `--consequence` for every store
+/// ValueConsequence and with `--model` for every store Learned (Slice I2), at each `--budget-scale`
+/// (`SCALES` without it), pooled (`RankingScore::pooled`) with its pre-registered readouts
+/// (`RankingRun`) into one JSON object on stdout or in `--out`, the readouts' text (PASS, FAIL or NOT
+/// RUN) on stderr, or on stdout with `--out`. With `--features`, each store's feature dump
+/// (`score_features`) too, one JSON line per labelled delivery before its window's end. Exit code: 0
+/// written (whatever the verdict), 1 when a store or file cannot be read or written or a consequence map
+/// or model was fit for another window than its store's (`ranking_arms`), 2 for a usage error.
+fn ranking_main(a: &Args) -> i32 {
+    if let Err(e) = check_consequence(a) {
+        eprintln!("borg debug wording: {e}\n{USAGE}");
+        return 2;
+    }
+    let scales = a.scales.clone().unwrap_or_else(|| SCALES.to_vec());
+    let mut pooled: Option<RankingScore> = None;
+    let mut dumped = String::new();
+    for s in &a.stores {
+        let home = Path::new(s.dir);
+        let Some(window) = ranking_window(home, s.before) else {
+            eprintln!("borg debug wording: {}: no outcomes and no --before: no window to replay", s.dir);
+            return 1;
+        };
+        let arms = match ranking_arms(s.dir, &a.consequence, &a.model, window) {
+            Ok(arms) => arms,
+            Err(e) => {
+                eprintln!("borg debug wording: {e}");
+                return 1;
+            }
+        };
+        let scored = score_ranking(home, window, &arms, &scales).and_then(|r| match pooled.take() {
+            Some(p) => p.pooled(r),
+            None => Ok(r),
+        });
+        match scored {
+            Ok(r) => pooled = Some(r),
+            Err(e) => {
+                eprintln!("borg debug wording: {e}");
+                return 1;
+            }
+        }
+        if a.features.is_some() {
+            match score_features(home, window).map_err(|e| e.to_string()).and_then(|rows| jsonl_of(&rows).map_err(|e| e.to_string())) {
+                Ok(text) => dumped.push_str(&text),
+                Err(e) => {
+                    eprintln!("borg debug wording: {e}");
+                    return 1;
+                }
+            }
+        }
+    }
+    if let Some(file) = a.features
+        && let Err(e) = std::fs::write(file, dumped)
+    {
+        eprintln!("borg debug wording: cannot write {file}: {e}");
+        return 1;
+    }
+    let score = pooled.unwrap_or_default();
+    let run = RankingRun::of(&score);
+    let json = match serde_json::to_string_pretty(&run) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("borg debug wording: {e}");
+            return 1;
+        }
+    };
+    match a.out {
+        Some(out) => match std::fs::write(out, json + "\n") {
+            Ok(()) => {
+                print!("{run}");
+                0
+            }
+            Err(e) => {
+                eprintln!("borg debug wording: cannot write {out}: {e}");
+                1
+            }
+        },
+        None => {
+            println!("{json}");
+            eprint!("{run}");
+            0
+        }
+    }
+}
+
+/// `rows` as JSON lines, each ended by a newline. O(rows).
+fn jsonl_of<T: Serialize>(rows: &[T]) -> Result<String, serde_json::Error> {
+    let mut out = String::new();
+    for r in rows {
+        out.push_str(&serde_json::to_string(r)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// `--ranking`'s output: the pre-registered readouts (`RankingScore::decide`) beside the pooled pass
+/// whose rows they read. The two reported readouts that need data outside the replay, B − A per
+/// severity tier and over I0's rare-but-decisive lessons, are eval/importance/importance.py
+/// `ranking-report` over these rows.
+#[derive(Debug, Serialize)]
+struct RankingRun<'a> {
+    /// B1 against A: the decision.
+    decision: RankingReadout,
+    /// B2 against B1 (it replaces B1 only when this passes too); None without `--consequence`.
+    consequence: Option<RankingReadout>,
+    /// A′ against A (fidelity, reported).
+    derived: RankingReadout,
+    /// L against A (Slice I2), printed without a verdict: its bars are not Slice I1's, so its decision
+    /// is eval/importance/importance.py `i2` over the rows; None without `--model`.
+    #[serde(skip)]
+    learned: Option<RankingReadout>,
+    #[serde(flatten)]
+    score: &'a RankingScore,
+}
+
+impl<'a> RankingRun<'a> {
+    /// The readouts of `score`. O(arms · S · (rows + RESAMPLES · sessions)).
+    fn of(score: &'a RankingScore) -> RankingRun<'a> {
+        let (today, value, consequence) = (Ranking::Today.name(), Ranking::Value.name(), Ranking::ValueConsequence(HashMap::new()).name());
+        RankingRun {
+            decision: score.decide(value, today),
+            consequence: score.arms.iter().any(|a| a == consequence).then(|| score.decide(consequence, value)),
+            derived: score.decide(Ranking::TodayDerived.name(), today),
+            learned: score.arms.iter().any(|a| a == LEARNED).then(|| score.decide(LEARNED, today)),
+            score,
+        }
+    }
+}
+
+impl fmt::Display for RankingRun<'_> {
+    /// The decision, then B2 against B1 and A′ against A (reported).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "ranking replay, Slice I1 (0 tokens), judged channels: {}", self.score.judged.iter().map(|c| c.name()).collect::<Vec<_>>().join(", "))?;
+        write!(f, "decision: {}", self.decision)?;
+        if let Some(c) = &self.consequence {
+            write!(f, "consequence (decides only after a PASS above): {c}")?;
+        }
+        write!(f, "fidelity (reported): ")?;
+        self.derived.write_levels(f)?;
+        if let Some(l) = &self.learned {
+            write!(f, "learned (reported; Slice I2's verdict is importance.py i2): ")?;
+            l.write_levels(f)?;
+        }
+        Ok(())
     }
 }
 
@@ -2594,7 +3854,7 @@ mod tests {
             .collect();
         let mut ms: Vec<i64> = outcome::read(&home.join("outcomes.jsonl"))
             .into_iter()
-            .filter(|o| label_of(&o.kind).is_some() && o.channel != outcome::PLACEBO)
+            .filter(|o| Label::of_kind(&o.kind).is_some() && o.channel != outcome::PLACEBO)
             .map(|o| o.ms)
             .collect();
         ms.sort_unstable();
@@ -2610,7 +3870,7 @@ mod tests {
 
     #[test]
     fn options_follow_their_store() {
-        let (stores, json) = parse_args(&["--store", "a", "--before", "5", "--store", "b", "--copied-from", "a", "--json"]).unwrap();
+        let Args { stores, json, .. } = parse_args(&["--store", "a", "--before", "5", "--store", "b", "--copied-from", "a", "--json"]).unwrap();
         assert!(json);
         assert_eq!(stores, vec![StoreArg { dir: "a", before: Some(5), copied_from: None }, StoreArg { dir: "b", before: None, copied_from: Some("a") }]);
         assert_eq!(parse_args(&["--before", "5", "--store", "a"]), Err(ArgsError::Orphan("--before".into())), "an option before any store");
@@ -3092,7 +4352,7 @@ mod tests {
     fn an_unlabelled_reach_counts_only_where_every_channel_of_its_check_is_judged() {
         let asked: HashMap<String, Probed> = [("U".to_string(), Probed { base: String::new(), candidates: vec![Candidate::default()] })].into();
         let mut sc = Scoring::new(&asked);
-        let d = |channel| Delivery { session: S, check: "C", lesson: "F", channel, class: Class::Never, ms: 0, ver: None, rel: None };
+        let d = |channel| Delivery { session: S, check: "C", lesson: "F", channel, class: Class::Never, label: Label::NotArisen, ms: 0, ver: None, rel: None };
         sc.fid.reached(&d(Channel::Live), false, true, true, None);
         sc.fid.reached(&d(Channel::Queued), false, false, false, None);
         let lost = |channels: Vec<Channel>| Probe { lesson: 0, channels, class: None, stale: false, a: true, b: vec![false], no_early: true };
@@ -3437,5 +4697,782 @@ mod tests {
             std::fs::write(out, serde_json::to_string_pretty(&s).unwrap()).unwrap();
         }
         assert!(moved.is_empty(), "{moved:?}");
+    }
+
+    /// Slice I1 on a real store copy (`BORG_WORDING_STORE`): arms Today, TodayDerived and Value at
+    /// `SCALES` over `[T − BORG_WORDING_HOURS, T)` (T: `BORG_WORDING_NOW` or now; 28 days without it),
+    /// the small-window tracer before the full `--ranking` run. Prints the readouts; the JSON goes to
+    /// `BORG_WORDING_OUT`.
+    #[test]
+    #[ignore = "reads a real store copy named by BORG_WORDING_STORE"]
+    fn real_store_ranking() {
+        let Some(home) = std::env::var_os("BORG_WORDING_STORE").map(PathBuf::from) else { return };
+        let now = std::env::var("BORG_WORDING_NOW").ok().and_then(|v| v.parse().ok()).unwrap_or_else(crate::learn::now_ms);
+        let hours: i64 = std::env::var("BORG_WORDING_HOURS").ok().and_then(|v| v.parse().ok()).unwrap_or(RANKING_DAYS * 24);
+        let window = Window { from_ms: now - hours * 3600 * 1000, to_ms: now };
+        let r = score_ranking(&home, window, &[Ranking::Today, Ranking::TodayDerived, Ranking::Value], &SCALES).unwrap();
+        let run = RankingRun::of(&r);
+        print!("{run}");
+        if let Some(out) = std::env::var_os("BORG_WORDING_OUT") {
+            std::fs::write(out, serde_json::to_string_pretty(&run).unwrap()).unwrap();
+        }
+    }
+
+    // ---- Slice I1: ranking arms ----
+
+    /// `rec` in session `session`.
+    fn rec_in(session: &str, kind: &str, check: &str, lesson: &str, ms: i64) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(&rec(kind, "live", check, lesson, ms)).unwrap();
+        v["session"] = session.into();
+        v.to_string()
+    }
+
+    /// The weights P1's pool row logs: LX 1.5, LY 0.6, each filler 1.0.
+    fn p1_weights() -> Vec<f64> {
+        [1.5, 0.6].into_iter().chain(std::iter::repeat_n(1.0, 18)).collect()
+    }
+
+    /// P1's pool row: LX, LY and the 18 fillers eligible at their current wording, at weights `w`, a
+    /// budget of 2¼ of LX's lines (LX and LY fit, one of them at half of it), no exploration share.
+    fn write_p1(d: &Path, w: &[f64]) {
+        let cs = conscience::load_unweighted(&d.join("lessons.jsonl"), None);
+        let ids: Vec<&str> = cs.iter().map(|c| c.id.as_str()).collect();
+        let k = crate::whole::cost(&cs[0]);
+        let row = serde_json::json!({
+            "v": 1, "check": "P1", "session": S, "ms": 50_000, "failed": false, "budget": 2 * k + k / 4, "s": 0.0,
+            "ids": ids, "ver": cs.iter().map(Challenge::ver).collect::<Vec<_>>(), "role": vec![1; cs.len()],
+            "w": w, "trust": vec![0.5; cs.len()], "flags": vec![0; cs.len()],
+        });
+        std::fs::write(d.join("pools.jsonl"), format!("{row}\n")).unwrap();
+    }
+
+    /// A store of one live check, P1 (stop at 49 900), delivering LX and LY (both `up`): both are the
+    /// work's twenty words (the same match), with 18 fillers that match nothing in its pool. Before it,
+    /// each in its own session, LX was changed once and ignored five times (value mean 2/8), LY changed
+    /// twice (3/4): the row's weights (`p1_weights`) put the frequent low-value LX first.
+    fn pressure(name: &str) -> PathBuf {
+        let d = tmp(name);
+        let mut lessons = vec![lesson("LX", &format!("{WORDS}?"), &[]), lesson("LY", &format!("{WORDS}?"), &[])];
+        lessons.extend((0..18).map(|i| lesson(&format!("F{i:02}"), &format!("filler kitchen sink number{i}?"), &[])));
+        std::fs::write(d.join("lessons.jsonl"), lessons.join("\n") + "\n").unwrap();
+        let mut log = vec![
+            rec_in("h0", outcome::CHANGED, "H0", "LX", 2000),
+            rec_in("h0", outcome::CHANGED, "H0", "LY", 2000),
+            rec_in("h1", outcome::CHANGED, "H1", "LY", 2100),
+        ];
+        log.extend((1..=5).map(|i| rec_in(&format!("h{i}"), outcome::IGNORED, &format!("H{i}"), "LX", 2000 + 100 * i)));
+        log.push(rec(outcome::GRADED, "live", "P1", "LX", 50_000));
+        for id in ["LX", "LY"] {
+            log.push(rec(outcome::ASKED, "live", "P1", id, 50_200));
+            log.push(rec(outcome::CHANGED, "live", "P1", id, 50_300));
+        }
+        std::fs::write(d.join("outcomes.jsonl"), log.join("\n") + "\n").unwrap();
+        write_p1(&d, &p1_weights());
+        let state = d.join("state");
+        std::fs::write(crate::hook::state_file_in(&state, S), format!("work: {WORDS}\n#borg-checking @P1\n")).unwrap();
+        std::fs::write(crate::hook::state_file_in(&state, S).with_extension("edits"), "#borg-proposal P1 done with the work\n").unwrap();
+        d
+    }
+
+    /// The window of the pressure store's check, after its history.
+    const P1_WINDOW: Window = Window { from_ms: 40_000, to_ms: i64::MAX };
+
+    /// Each lesson's memory at P1, as the replay derives it there (`World::at_memory`).
+    fn memory_at_p1(d: &Path) -> HashMap<String, Memory> {
+        memory_at(d, 49_900)
+    }
+
+    /// Each lesson's memory in session `S` at `t`, as the replay derives it there (`World::at_memory`).
+    fn memory_at(d: &Path, t: i64) -> HashMap<String, Memory> {
+        let pools_text = read_or_empty(&crate::pools::path(d)).unwrap();
+        let rows = rows(&pools_text);
+        let (local, team) = outcome::team_parts(&d.join("lessons.jsonl"), outcome::on());
+        let none = HashMap::new();
+        let store = Store { name: "", home: d, rewrites: &none, cutoff_ms: 0 };
+        let world = World::new(&store, &rows, &local, team).unwrap();
+        world.at_memory(S, "", t).2
+    }
+
+    /// Lesson `id`'s reach per (arm, scale) in `r` (its one row).
+    fn reach_of(r: &RankingScore, id: &str) -> Vec<bool> {
+        let rows: Vec<&RankingRow> = r.rows.iter().filter(|row| row.lesson == id).collect();
+        assert_eq!(rows.len(), 1, "{id}: {:?}", r.rows);
+        rows[0].reached.clone()
+    }
+
+    /// The oracle: arm Today at scale 1 reaches exactly the deliveries `score`'s stored wording reaches,
+    /// channel by channel, with the same unreproducible ones, on every fixture; its rows sum to them.
+    #[test]
+    fn today_at_scale_one_reaches_what_score_reaches() {
+        let blind = store("rank-oracle-blind");
+        std::fs::write(blind.join("pools.jsonl"), "").unwrap();
+        for (d, window) in [(store("rank-oracle"), ALL), (blind, ALL), (pressure("rank-oracle-pressure"), P1_WINDOW)] {
+            let s = score(&d, window, &HashMap::new()).unwrap();
+            let r = score_ranking(&d, window, &[Ranking::Value, Ranking::Today], &[0.5, 1.0]).unwrap();
+            assert_eq!((&r.channels, &r.judged, &r.unreproducible), (&s.channels, &s.judged, &s.unreproducible), "{}", d.display());
+            assert!(r.channels.iter().map(|c| c.labelled).sum::<usize>() > 0);
+            let today_at_one = 2 + 1;
+            for c in &r.channels {
+                let reached = r.rows.iter().filter(|row| row.channel == c.channel && row.ok && row.reached[today_at_one]).count();
+                assert_eq!(reached, c.reached_a, "{:?} {}", c.channel, d.display());
+            }
+            assert_eq!(r.rows.len(), r.channels.iter().map(|c| c.labelled).sum::<usize>());
+            assert!(r.rows.iter().filter(|row| !row.ok).all(|row| row.reached.iter().all(|b| !b)), "an unreproducible delivery reaches nothing");
+            assert_eq!((r.arms.as_slice(), r.totals.len()), (&["value".to_string(), "today".to_string()][..], 4));
+            let today = &r.totals[today_at_one];
+            assert_eq!((today.tokens_added, today.tokens_dropped, today.gate_opens_added, today.gate_opens_lost), (0, 0, 0, 0), "Today against itself");
+        }
+    }
+
+    /// An arm whose weights equal Today's (B2 with c = Today's weight over B1's) reaches what Today
+    /// reaches at every scale, though B1 itself does not at half the budget.
+    #[test]
+    fn an_arm_at_todays_weights_reaches_as_today() {
+        let d = pressure("rank-same-weights");
+        let memory = memory_at_p1(&d);
+        let ids: Vec<String> = conscience::load_unweighted(&d.join("lessons.jsonl"), None).into_iter().map(|c| c.id).collect();
+        let c: HashMap<String, f64> = ids.iter().zip(p1_weights()).map(|(id, w)| (id.clone(), w / memory[id].value_weight(id, None))).collect();
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::ValueConsequence(c), Ranking::Value], &SCALES).unwrap();
+        for id in ["LX", "LY"] {
+            let reach = reach_of(&r, id);
+            assert_eq!(reach[0..3], reach[3..6], "{id}: {reach:?}");
+        }
+        assert_ne!(reach_of(&r, "LX")[2], reach_of(&r, "LX")[8], "B1 moves the reach at half the budget");
+        assert_eq!((r.totals[5].tokens_added, r.totals[5].tokens_dropped), (0, 0));
+    }
+
+    /// Under Today, half the budget never reaches more than the whole where it binds; and there the
+    /// frequent low-value LX (logged first) displaces the rare high-value LY, which B1 keeps instead.
+    #[test]
+    fn under_pressure_today_keeps_the_frequent_lesson_and_value_the_valuable_one() {
+        let d = pressure("rank-pressure");
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::Value], &[1.0, 0.5]).unwrap();
+        let (x, y) = (reach_of(&r, "LX"), reach_of(&r, "LY"));
+        assert_eq!((x[0], y[0], x[2], y[2]), (true, true, true, true), "the logged budget shows both in both arms");
+        let at = |k: usize| usize::from(x[k]) + usize::from(y[k]);
+        assert!(at(1) <= at(0) && at(1) < 2, "half the budget binds and reaches no more: {x:?} {y:?}");
+        assert_eq!((x[1], y[1]), (true, false), "Today at half: LX displaces LY");
+        assert_eq!((x[3], y[3]), (false, true), "Value at half: LY keeps its slot");
+        let (today, value) = (&r.totals[1], &r.totals[3]);
+        assert_eq!(today.tokens_shown, value.tokens_shown, "the same line cost, another lesson");
+        assert!(value.tokens_added > 0 && value.tokens_added == value.tokens_dropped, "{value:?}");
+        assert_eq!((value.gate_opens, value.gate_opens_added, value.gate_opens_lost, value.checks), (1, 0, 0, 1));
+        // At s = 0.75 the pool budget ⌊2¼ · 0.75⌋ = 1 11/16 lines still binds: one lesson, as at half.
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::Value], &SCALES).unwrap();
+        let (x, y) = (reach_of(&r, "LX"), reach_of(&r, "LY"));
+        assert_eq!((x[1], y[1]), (true, false), "Today at 0.75: LX displaces LY");
+        assert_eq!((x[4], y[4]), (false, true), "Value at 0.75: LY keeps its slot");
+        assert_eq!((x[0], y[0], x[3], y[3]), (true, true, true, true), "s = 1 shows both: {x:?} {y:?}");
+    }
+
+    /// A value driver: changed before the window and a value mean at or above the store's median over
+    /// the lessons judged before it. LY (3/4) is one; LX (2/8, below the median 1/2) is not; the
+    /// fillers have no result. Results inside the window do not count.
+    #[test]
+    fn value_drivers_are_fixed_from_the_results_before_the_window() {
+        let d = pressure("rank-drivers");
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today], &[1.0]).unwrap();
+        let driver = |id: &str| r.rows.iter().find(|row| row.lesson == id).map(|row| row.value_driver);
+        assert_eq!((driver("LX"), driver("LY")), (Some(false), Some(true)));
+        let m = |changed: u32, ignored: u32| Memory { changed, ignored, ..memory_at_p1(&d)["F00"].clone() };
+        let even: HashMap<String, Memory> =
+            [("a", m(1, 0)), ("b", m(1, 3)), ("c", m(0, 1)), ("d", m(1, 1)), ("e", m(0, 0))].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        // Judged: a 2/3, b 2/6, c 1/3, d 2/4: median (1/3 + 1/2) / 2; e has none and is no driver.
+        let mut drivers: Vec<String> = drivers_of(&even).into_iter().collect();
+        drivers.sort_unstable();
+        assert_eq!(drivers, ["a", "d"]);
+        assert!(drivers_of(&HashMap::new()).is_empty());
+        // Its window's own results never make a driver: before the history, none is.
+        let early = score_ranking(&d, Window { from_ms: 1000, to_ms: i64::MAX }, &[Ranking::Today], &[1.0]).unwrap();
+        assert!(early.rows.iter().all(|row| !row.value_driver), "{:?}", early.rows);
+    }
+
+    /// A′ (the weight derived at the check) reaches as A when the row logged the derived weights, and
+    /// moves where it logged others.
+    #[test]
+    fn today_derived_equals_today_at_derived_row_weights() {
+        let d = pressure("rank-derived");
+        let logged = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::TodayDerived], &[1.0, 0.5]).unwrap();
+        assert_ne!(reach_of(&logged, "LX")[1], reach_of(&logged, "LX")[3], "the row's weights are not the derived ones");
+        let memory = memory_at_p1(&d);
+        let ids: Vec<String> = conscience::load_unweighted(&d.join("lessons.jsonl"), None).into_iter().map(|c| c.id).collect();
+        let derived: Vec<f64> = ids.iter().map(|id| memory[id].weight(id, None)).collect();
+        write_p1(&d, &derived);
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::TodayDerived], &[1.0, 0.5]).unwrap();
+        for row in &r.rows {
+            assert_eq!(row.reached[0..2], row.reached[2..4], "{row:?}");
+        }
+        assert_eq!((r.totals[3].tokens_added, r.totals[3].tokens_dropped), (0, 0));
+        let early = score_ranking(&store("rank-derived-early"), ALL, &[Ranking::Today, Ranking::TodayDerived], &[1.0]).unwrap();
+        let e = early.rows.iter().find(|row| row.channel == Channel::Early).unwrap();
+        assert_eq!(e.reached[0], e.reached[1], "early ranks at the derived weight in both");
+    }
+
+    /// A scale outside (0, 1] is refused; two stores' passes pool by summing, other arms do not pool.
+    #[test]
+    fn scales_are_checked_and_passes_pool() {
+        let d = store("rank-pool");
+        for bad in [0.0, 1.5, -0.5, f64::NAN] {
+            assert!(matches!(score_ranking(&d, ALL, &[Ranking::Today], &[bad]), Err(ReplayError::Scale(_))), "{bad}");
+        }
+        assert!(matches!(score_ranking(&d.join("nowhere"), ALL, &[Ranking::Today], &[1.0]), Err(ReplayError::NoStore(_))));
+        let one = score_ranking(&d, ALL, &[Ranking::Today, Ranking::Value], &SCALES).unwrap();
+        let two = one.clone().pooled(one.clone()).unwrap();
+        assert_eq!((two.rows.len(), two.fidelity, two.judged.clone()), (2 * one.rows.len(), one.fidelity, one.judged.clone()));
+        assert!(two.channels.iter().zip(&one.channels).all(|(t, o)| t.labelled == 2 * o.labelled && t.reached_a == 2 * o.reached_a));
+        assert_eq!(two.totals[0].checks, 2 * one.totals[0].checks);
+        let other = score_ranking(&d, ALL, &[Ranking::Today], &SCALES).unwrap();
+        assert!(matches!(one.pooled(other), Err(ReplayError::ArmsDiffer)));
+        // The early cap halves at s ≤ 0.5 only; the budget floors.
+        assert_eq!((early_cap(1.0), early_cap(0.51), early_cap(0.5)), (conscience::EARLY_CAP, conscience::EARLY_CAP, conscience::EARLY_CAP / 2));
+        assert_eq!((scaled(12_000, 1.0), scaled(12_000, 0.75), scaled(5, 0.5)), (12_000, 9000, 2));
+    }
+
+    /// `--ranking`'s options: scales in (0, 1], DIR=FILE consequences naming a store each and given
+    /// for every store or none, and none of them without `--ranking`.
+    #[test]
+    fn ranking_options_parse_and_need_ranking() {
+        let a = parse_args(&["--ranking", "--store", "a", "--before", "9", "--budget-scale", "1,0.5", "--consequence", "a=c.json", "--out", "o.json"]).unwrap();
+        assert!(a.ranking);
+        assert_eq!((a.scales.clone(), a.consequence.clone(), a.out), (Some(vec![1.0, 0.5]), vec![("a", "c.json")], Some("o.json")));
+        assert_eq!(a.stores, [StoreArg { dir: "a", before: Some(9), copied_from: None }]);
+        assert_eq!(check_consequence(&a), Ok(()));
+        assert_eq!(parse_args(&["--store", "a", "--out", "o"]), Err(ArgsError::NeedsRanking("--out".into())));
+        assert_eq!(parse_args(&["--ranking", "--store", "a", "--budget-scale", "1,0"]), Err(ArgsError::Scale("1,0".into())));
+        assert_eq!(parse_args(&["--ranking", "--store", "a", "--consequence", "a"]), Err(ArgsError::Consequence("a".into())));
+        assert_eq!(parse_args(&["--ranking", "--store", "a", "--json"]), Err(ArgsError::NotRanking("--json".into())));
+        assert_eq!(parse_args(&["--ranking", "--store", "a", "--copied-from", "b"]), Err(ArgsError::NotRanking("--copied-from".into())));
+        let two = parse_args(&["--ranking", "--store", "a", "--store", "b", "--consequence", "a=c"]).unwrap();
+        assert_eq!(check_consequence(&two), Err(ArgsError::ConsequenceMissing("b".into())));
+        let stray = parse_args(&["--ranking", "--store", "a", "--consequence", "z=c"]).unwrap();
+        assert_eq!(check_consequence(&stray), Err(ArgsError::ConsequenceStore("z".into())));
+        let d = pressure("rank-window");
+        assert_eq!(ranking_window(&d, None), Some(Window { from_ms: 50_301 - RANKING_DAYS * 86_400_000, to_ms: 50_301 }));
+        assert_eq!(ranking_window(&d, Some(7)).map(|w| w.to_ms), Some(7));
+        assert_eq!(ranking_window(&tmp("rank-window-empty"), None), None);
+    }
+
+    /// A store of one early check, E1 at 50 000 in session `S` on topic Orion, delivering the six
+    /// on-topic lessons O0..O5 (the same words: the same match; all `up`). Before it: O0 changed in three
+    /// sessions (value Beta(4, 1)); O1..O5 ignored once (value Beta(1, 2)) and each tested green in two
+    /// sessions, which moves the belief (arm A's draw) and never the value posterior (arm B1's draw).
+    fn early_pressure(name: &str) -> PathBuf {
+        let d = tmp(name);
+        let ids: Vec<String> = (0..6).map(|i| format!("O{i}")).collect();
+        let lessons: Vec<String> = ids.iter().map(|id| lesson(id, "orion widget cache invalidation timing checked?", &["Orion"])).collect();
+        std::fs::write(d.join("lessons.jsonl"), lessons.join("\n") + "\n").unwrap();
+        let mut log: Vec<String> = (0..3).map(|i| rec_in(&format!("h{i}"), outcome::CHANGED, &format!("H{i}"), "O0", 2000 + 100 * i)).collect();
+        for id in ids.iter().skip(1) {
+            log.push(rec_in("h3", outcome::IGNORED, "H3", id, 2400));
+            log.extend((0..2).map(|i| rec_in(&format!("t{i}"), outcome::TESTED, &format!("T{i}"), id, 2500 + 100 * i)));
+        }
+        for id in &ids {
+            log.push(rec(outcome::ASKED, "early", "E1", id, 50_000));
+            log.push(rec(outcome::CHANGED, "early", "E1", id, 50_300));
+        }
+        std::fs::write(d.join("outcomes.jsonl"), log.join("\n") + "\n").unwrap();
+        let ctx = "prompt about the orion widget cache invalidation timing\n#borg-topic Orion\n#borg-early O0 @E1\n";
+        std::fs::write(crate::hook::state_file_in(&d.join("state"), S), ctx).unwrap();
+        d
+    }
+
+    /// The lessons of `memory` that rank first and second under `key` (all match the same, trust alike).
+    fn top_two(memory: &HashMap<String, Memory>, key: impl Fn(&str, &Memory) -> f64) -> HashSet<String> {
+        let mut v: Vec<(f64, &String)> = memory.iter().map(|(id, m)| (key(id, m), id)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.into_iter().take(2).map(|(_, id)| id.clone()).collect()
+    }
+
+    /// Early delivery under budget pressure: the cap halves at s = 0.5 in every arm (Today shows five of
+    /// the six at s = 1 and two at s = 0.5), and B1 orders early lessons by the value draw: at s = 0.5 it
+    /// keeps the high-value O0 and the lesson with the next value draw, not the one the belief draw (A's
+    /// exploration factor) would put second.
+    #[test]
+    fn early_pressure_halves_the_cap_and_value_ranks_by_the_value_draw() {
+        let d = early_pressure("rank-early");
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::Value], &[1.0, 0.5]).unwrap();
+        assert_eq!(r.rows.len(), 6);
+        assert!(r.rows.iter().all(|row| row.ok && row.channel == Channel::Early), "{:?}", r.rows);
+        let shown = |k: usize| -> HashSet<String> { r.rows.iter().filter(|row| row.reached[k]).map(|row| row.lesson.clone()).collect() };
+        let (today_1, today_half, value_1, value_half) = (shown(0), shown(1), shown(2), shown(3));
+        assert_eq!((today_1.len(), today_half.len(), value_1.len(), value_half.len()), (conscience::EARLY_CAP, 2, conscience::EARLY_CAP, 2));
+        let memory = memory_at(&d, 50_000);
+        let value_draw = top_two(&memory, |id, m| crate::memory::draw(m.value_alpha(), m.value_beta(), crate::memory::seed(S, id)));
+        let belief_ratio =
+            top_two(&memory, |id, m| (0.5 + m.value_mean()) * (0.5 + crate::memory::draw(m.alpha(), m.beta(), crate::memory::seed(S, id))) / (0.5 + m.mean()));
+        assert_ne!(value_draw, belief_ratio, "the fixture orders the two draws apart");
+        assert_eq!(value_half, value_draw);
+        assert!(value_half.contains("O0"), "{value_half:?}");
+    }
+
+    /// B2 at an early check: a lesson B1 leaves out at s = 0.5 takes a slot when its consequence `c`
+    /// lifts it just above B1's best; a lesson missing from the map counts as 1, so with every other `c` at 1 the rest of the
+    /// ranking is B1's.
+    #[test]
+    fn early_value_consequence_multiplies_the_value_weight() {
+        let d = early_pressure("rank-early-b2");
+        let memory = memory_at(&d, 50_000);
+        let value_draw = top_two(&memory, |id, m| crate::memory::draw(m.value_alpha(), m.value_beta(), crate::memory::seed(S, id)));
+        let mut out: Vec<&String> = memory.keys().filter(|id| !value_draw.contains(*id)).collect();
+        out.sort_unstable();
+        let boosted = out[0].clone();
+        // Just above the best B1 weight: a large `c` would push the rest below the relative bar.
+        let session = |id: &str| memory[id].value_weight(id, Some(S));
+        let best = value_draw.iter().map(|id| session(id)).fold(0.0, f64::max);
+        let c = HashMap::from([(boosted.clone(), 1.01 * best / session(&boosted))]);
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Value, Ranking::ValueConsequence(c)], &[1.0, 0.5]).unwrap();
+        let shown = |k: usize| -> HashSet<String> { r.rows.iter().filter(|row| row.reached[k]).map(|row| row.lesson.clone()).collect() };
+        assert_eq!(shown(1), value_draw, "B1 at half: the two best value draws");
+        let b2 = shown(3);
+        assert!(b2.contains(&boosted) && b2.len() == 2, "B2 at half: {boosted} takes a slot, got {b2:?}");
+        assert!(b2.iter().filter(|id| **id != boosted).all(|id| value_draw.contains(id)), "the other slot is one of B1's: {b2:?}");
+        assert_eq!(shown(2).len(), conscience::EARLY_CAP, "B2 at s = 1 fills the cap");
+    }
+
+    /// A lesson whose value mean equals the median exactly is a driver (`>=`).
+    #[test]
+    fn a_value_mean_at_the_median_makes_a_driver() {
+        let base = Memory { activation: 0.0, changed: 0, ignored: 0, corrected: 0, vetoed: 0, regretted: 0.0, tested: 0, consolidated: false, dormant: false };
+        let m = |changed: u32, ignored: u32| Memory { changed, ignored, ..base.clone() };
+        // a 2/3, d 2/4 = 1/2, b 2/6: the median is d's 1/2 itself.
+        let odd: HashMap<String, Memory> = [("a", m(1, 0)), ("d", m(1, 1)), ("b", m(1, 3))].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(odd["d"].value_mean(), 0.5);
+        let mut drivers: Vec<String> = drivers_of(&odd).into_iter().collect();
+        drivers.sort_unstable();
+        assert_eq!(drivers, ["a", "d"]);
+    }
+
+    /// The driver median is over the lessons with a judged result only (changed, ignored, corrected or
+    /// vetoed): unjudged lessons sit at value mean 1/2 and, counted, would pull the median down across a
+    /// driver. `tested` and `regretted` are no judged results. Corrected and vetoed ones are.
+    #[test]
+    fn the_driver_median_counts_judged_lessons_only() {
+        let base = Memory { activation: 0.0, changed: 0, ignored: 0, corrected: 0, vetoed: 0, regretted: 0.0, tested: 0, consolidated: false, dormant: false };
+        let m = |changed: u32, ignored: u32| Memory { changed, ignored, ..base.clone() };
+        let of = |map: &[(&str, Memory)]| {
+            let memory: HashMap<String, Memory> = map.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
+            let mut d: Vec<String> = drivers_of(&memory).into_iter().collect();
+            d.sort_unstable();
+            d
+        };
+        // Judged p 4/5, q 3/4, r 3/5: median q's 3/4. With the three unjudged at 1/2 counted, the median
+        // would be (1/2 + 3/5) / 2 and r a driver.
+        let judged = [("p", m(3, 0)), ("q", m(2, 0)), ("r", m(2, 1))];
+        let unjudged = [("u0", base.clone()), ("u1", Memory { tested: 3, ..base.clone() }), ("u2", Memory { regretted: 1.0, ..base.clone() })];
+        assert_eq!(judged.iter().map(|(_, m)| m.value_mean()).collect::<Vec<_>>(), [0.8, 0.75, 0.6]);
+        assert!(unjudged.iter().all(|(_, m)| m.value_mean() == 0.5));
+        let mut shifted: Vec<(&str, Memory)> = judged.to_vec();
+        shifted.extend(unjudged.iter().cloned());
+        assert_eq!(of(&shifted), ["p", "q"], "the unjudged lessons do not move the median");
+        // A corrected-only (1/4) and a vetoed-only (1/5) lesson are judged: the median drops to r's 3/5.
+        shifted.extend([("k", Memory { corrected: 1, ..base.clone() }), ("v", Memory { vetoed: 1, ..base.clone() })]);
+        assert_eq!(of(&shifted), ["p", "q", "r"], "corrected and vetoed results count as judged");
+    }
+
+    /// The pre-registered readout on the pressure store: B1 against A passes (the value driver LY keeps
+    /// its slot at s = 0.5, LX's loss is LY's gain, nothing moves at s = 1); A against B1 fails the
+    /// primary clause; B1 against itself fails the primary (lower bound 0, not above).
+    #[test]
+    fn the_readout_passes_value_over_today_on_the_pressure_store_and_flips_the_other_way() {
+        let d = pressure("rank-readout");
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::TodayDerived, Ranking::Value], &SCALES).unwrap();
+        assert_eq!(r.judged, [Channel::Live]);
+        let b1 = r.decide(Ranking::Value.name(), Ranking::Today.name());
+        assert_eq!(b1.verdict, Verdict::Pass, "{}", b1.why);
+        let p = b1.primary.as_ref().unwrap();
+        assert_eq!((p.n, p.reach_a, p.reach_b, p.lo, p.hi), (1, 0.0, 1.0, 1.0, 1.0));
+        let n = b1.non_inferior.as_ref().unwrap();
+        assert_eq!((n.n, n.mean, n.lo), (2, 0.0, 0.0));
+        assert_eq!(b1.harm.as_ref().map(|h| (h.n, h.mean)), Some((2, 0.0)));
+        assert_eq!(b1.levels.iter().map(|l| l.scale).collect::<Vec<_>>(), SCALES);
+        assert!(b1.levels.iter().all(|l| l.never.is_none()), "the pressure store has no never delivery");
+        let a = r.decide(Ranking::Today.name(), Ranking::Value.name());
+        assert_eq!((a.verdict, a.primary.as_ref().map(|p| p.lo)), (Verdict::Fail, Some(-1.0)), "{}", a.why);
+        assert_eq!(r.decide(Ranking::Value.name(), Ranking::Value.name()).verdict, Verdict::Fail);
+        assert!(b1.to_string().starts_with("value - today: PASS"), "{b1}");
+    }
+
+    /// The readout's units are `diff`'s: an unreproducible delivery and one on a channel below the anchor
+    /// count nowhere; each store is its own stratum (the same session name in two stores is two
+    /// sessions); and it is NOT RUN without either arm, the scale a clause reads, a judged channel or
+    /// labelled deliveries.
+    #[test]
+    fn the_readout_counts_diffs_units_per_store() {
+        let row = |store: &str, session: &str, channel: Channel, class: Class, value_driver: bool, ok: bool, reached: [bool; 4]| RankingRow {
+            store: store.into(),
+            session: session.into(),
+            check: "C".into(),
+            lesson: "L".into(),
+            channel,
+            class,
+            value_driver,
+            ok,
+            reached: reached.to_vec(),
+        };
+        // Reached per (value at 1, value at 0.5, today at 1, today at 0.5).
+        let score = RankingScore {
+            arms: vec!["value".into(), "today".into()],
+            scales: vec![1.0, 0.5],
+            judged: vec![Channel::Live],
+            fidelity: Some(1.0),
+            rows: vec![
+                row("s1", "x", Channel::Live, Class::Up, true, true, [true, true, true, false]),
+                row("s2", "x", Channel::Live, Class::Up, false, true, [true, false, true, true]),
+                row("s1", "y", Channel::Live, Class::Up, true, false, [false; 4]),
+                row("s1", "x", Channel::Early, Class::Up, true, true, [true, true, false, false]),
+                row("s2", "x", Channel::Live, Class::Never, false, true, [false, false, true, true]),
+            ],
+            ..RankingScore::default()
+        };
+        let r = score.decide("value", "today");
+        assert_eq!(r.verdict, Verdict::Pass, "{}", r.why);
+        let p = r.primary.as_ref().unwrap();
+        assert_eq!((p.n, p.sessions, p.mean, p.lo), (1, 1, 1.0, 1.0));
+        let n = r.non_inferior.as_ref().unwrap();
+        assert_eq!((n.n, n.sessions, n.mean, n.lo, n.hi), (2, 2, 0.0, 0.0, 0.0), "one session per store: every resample sums +1 and -1");
+        let never = r.levels[1].never.as_ref().unwrap();
+        assert_eq!((never.n, never.mean), (1, -1.0));
+        let not_run = |s: &RankingScore, b: &str, a: &str| s.decide(b, a).verdict;
+        assert_eq!(not_run(&score, "value", "nope"), Verdict::NotRun);
+        assert_eq!(not_run(&score, "nope", "today"), Verdict::NotRun);
+        let only_one = RankingScore { scales: vec![1.0, 0.75], ..score.clone() };
+        assert_eq!(not_run(&only_one, "value", "today"), Verdict::NotRun);
+        assert_eq!(not_run(&RankingScore { judged: Vec::new(), ..score.clone() }, "value", "today"), Verdict::NotRun);
+        assert_eq!(not_run(&RankingScore { fidelity: None, ..score.clone() }, "value", "today"), Verdict::NotRun);
+        let no_driver = RankingScore { rows: score.rows.iter().map(|r| RankingRow { value_driver: false, ..r.clone() }).collect(), ..score.clone() };
+        let nd = no_driver.decide("value", "today");
+        assert_eq!((nd.verdict, nd.primary.is_none(), nd.non_inferior.is_some()), (Verdict::NotRun, true, true), "{}", nd.why);
+    }
+
+    // ---- Slice I2: the learned arm ----
+
+    /// `f` over the store `d`'s world, as each check of a pass reads it.
+    fn with_world(d: &Path, f: impl FnOnce(&World, &HashMap<&str, PoolRow>)) {
+        let pools_text = read_or_empty(&crate::pools::path(d)).unwrap();
+        let rows = rows(&pools_text);
+        let (local, team) = outcome::team_parts(&d.join("lessons.jsonl"), outcome::on());
+        let none = HashMap::new();
+        let store = Store { name: "", home: d, rewrites: &none, cutoff_ms: 0 };
+        let world = World::new(&store, &rows, &local, team).unwrap();
+        f(&world, &rows);
+    }
+
+    /// A key that is the score times `sign`, recording the features `features` gives each lesson it keys.
+    struct ScoreKey {
+        sign: f64,
+        seen: std::cell::RefCell<Vec<(String, Features)>>,
+    }
+
+    impl ScoreKey {
+        fn new(sign: f64) -> ScoreKey {
+            ScoreKey { sign, seen: std::cell::RefCell::new(Vec::new()) }
+        }
+    }
+
+    impl RankKey for ScoreKey {
+        fn key(&self, at: CheckAt, score: f64, c: &Challenge, tokens: usize) -> f64 {
+            self.seen.borrow_mut().push((c.id.clone(), features(at, score, c, tokens)));
+            self.sign * score
+        }
+    }
+
+    /// The override path: a key equal to the score shows what the score shows, at a pool check at every
+    /// budget and at an early check at every cap; a key that reverses it moves the pool's fill.
+    #[test]
+    fn a_key_equal_to_the_score_shows_what_the_score_shows() {
+        let d = pressure("rank-key-pool");
+        with_world(&d, |world, rows| {
+            let f = SessionFiles::read(&d.join("state"), S).unwrap().unwrap();
+            let mut p = pool_input(world, &rows["P1"], &f, S, "P1").unwrap();
+            let ix = PoolIndex::new(&p.cs, &p);
+            let (same, reversed) = (ScoreKey::new(1.0), ScoreKey::new(-1.0));
+            let mut moved = false;
+            for budget in 0..=3 * rows["P1"].budget {
+                p.budget = budget;
+                let today = pool_shown_keyed(&p.cs, &p, &ix, None);
+                assert_eq!(pool_shown_in(&p.cs, &p, &ix), today, "None is pool_shown_in");
+                assert_eq!(pool_shown_keyed(&p.cs, &p, &ix, Some(&same)), today, "budget {budget}");
+                moved |= pool_shown_keyed(&p.cs, &p, &ix, Some(&reversed)) != today;
+            }
+            assert!(moved, "a reversed key moves the fill where the budget binds");
+            assert!(!same.seen.borrow().is_empty());
+        });
+        let d = early_pressure("rank-key-early");
+        with_world(&d, |world, _| {
+            let f = SessionFiles::read(&d.join("state"), S).unwrap().unwrap();
+            let (context, topics) = early_inputs(&f.ctx, "E1").unwrap();
+            let (cs, _, _) = world.at_memory(S, &f.place, 50_000);
+            let done = crate::hook::had_in(context);
+            let ix = EarlyIndex::new(&cs, &conscience::work_text(context));
+            let ranked = ix.ranked(&cs);
+            let same = ScoreKey::new(1.0);
+            for cap in 0..=conscience::EARLY_CAP + 1 {
+                let today = early_delivered_capped(&cs, &ranked, &topics, &done, cap);
+                assert_eq!(early_delivered_keyed(&cs, &ranked, &topics, &done, cap, Some(&same)), today, "cap {cap}");
+            }
+            assert!(same.seen.borrow().iter().all(|(_, f)| f.early == 1.0 && f.relative > 0.0 && f.relative <= 1.0));
+        });
+    }
+
+    /// A test model: `intercept`, the coefficients of `coef` (feature name, weight; every other 0), the
+    /// lesson effects, the impacts and the store mean.
+    struct Spec<'a> {
+        intercept: f64,
+        coef: &'a [(&'a str, f64)],
+        effect: &'a [(&'a str, f64)],
+        impact: &'a [(&'a str, f64)],
+        mean: f64,
+    }
+
+    /// P = σ(0) for every lesson, E its `impact`, else 1.
+    fn impact_only<'a>(impact: &'a [(&'a str, f64)]) -> Spec<'a> {
+        Spec { intercept: 0.0, coef: &[], effect: &[], impact, mean: 1.0 }
+    }
+
+    /// The model file of `m` fit before `fit`, as `rank-fit` writes one (report fields beside).
+    fn model_file(d: &Path, name: &str, fit: i64, m: &Spec) -> PathBuf {
+        let mut c: serde_json::Map<String, serde_json::Value> =
+            ["ln_bm25", "relative", "vector", "activation", "belief", "early", "ln_tokens", "trust"].iter().map(|k| ((*k).to_string(), 0.0.into())).collect();
+        for (k, w) in m.coef {
+            c.insert((*k).to_string(), (*w).into());
+        }
+        let map = |kv: &[(&str, f64)]| kv.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::from(*v))).collect::<serde_json::Map<_, _>>();
+        let v = serde_json::json!({
+            "fit_before_ms": fit, "intercept": m.intercept, "coef": c, "lesson_effect": map(m.effect), "impact": map(m.impact),
+            "store_mean": m.mean, "lesson_spread": 0.3, "note": "fit report fields are skipped"
+        });
+        let p = d.join(name);
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    }
+
+    /// The model whose key is today's score times e^−60: P ≈ e^z far below 0, z = −60 + ln relevance +
+    /// ln tokens + ln(weight × trust / NEUTRAL) (the lesson's effect: the weight and trust its check
+    /// ranks with), so P / tokens ∝ relevance × weight × trust.
+    fn todays_form(d: &Path, fit: i64, weight_trust: &[(&str, f64)]) -> LearnedModel {
+        let effect: Vec<(&str, f64)> = weight_trust.iter().map(|(id, wt)| (*id, (wt / crate::trust::NEUTRAL).ln())).collect();
+        let spec = Spec { intercept: -60.0, coef: &[("ln_bm25", 1.0), ("ln_tokens", 1.0)], effect: &effect, impact: &[], mean: 1.0 };
+        read_model(&model_file(d, "todays-form.json", fit, &spec), fit).unwrap()
+    }
+
+    /// Arm L with a model that reduces to today's form reaches exactly what Today reaches, delivery by
+    /// delivery at every scale, at a pool check (the row's logged weights) and at an early check (the
+    /// derived weights and the session's draw).
+    #[test]
+    fn a_model_of_todays_form_reaches_as_today() {
+        let d = pressure("rank-learned-today-pool");
+        let ids: Vec<String> = conscience::load_unweighted(&d.join("lessons.jsonl"), None).into_iter().map(|c| c.id).collect();
+        let wt: Vec<(&str, f64)> = ids.iter().map(String::as_str).zip(p1_weights().into_iter().map(|w| w * 0.5)).collect();
+        let m = todays_form(&d, P1_WINDOW.from_ms, &wt);
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::Learned(Box::new(m))], &SCALES).unwrap();
+        assert_eq!(r.arms, ["today", LEARNED]);
+        for row in &r.rows {
+            assert_eq!(row.reached[0..3], row.reached[3..6], "{row:?}");
+        }
+        assert_ne!(reach_of(&r, "LX")[2], reach_of(&r, "LY")[2], "the budget binds at half");
+        assert_eq!((r.totals[5].tokens_added, r.totals[5].tokens_dropped), (0, 0));
+        let d = early_pressure("rank-learned-today-early");
+        let memory = memory_at(&d, 50_000);
+        let wt: Vec<(&str, f64)> = memory.iter().map(|(id, m)| (id.as_str(), m.weight(id, None) * crate::trust::NEUTRAL)).collect();
+        let m = todays_form(&d, P1_WINDOW.from_ms, &wt);
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::Learned(Box::new(m))], &[1.0, 0.5]).unwrap();
+        assert_eq!(r.rows.len(), 6);
+        for row in &r.rows {
+            assert_eq!(row.reached[0..2], row.reached[2..4], "{row:?}");
+        }
+    }
+
+    /// A lesson of high expected impact is reached first under pressure: at a pool check LY (E 4) takes
+    /// the one slot half the budget has, where Today keeps the frequent LX; at an early check the lesson
+    /// with E 100 takes one of the two slots Today gives others. At the logged budget nothing moves.
+    #[test]
+    fn a_high_impact_lesson_is_reached_first_at_half_the_budget() {
+        let d = pressure("rank-learned-impact");
+        let m = read_model(&model_file(&d, "m.json", P1_WINDOW.from_ms, &impact_only(&[("LY", 4.0)])), P1_WINDOW.from_ms).unwrap();
+        assert_eq!((m.e("LY"), m.e("LX")), (4.0, 1.0), "an unscored lesson gets the store mean");
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::Learned(Box::new(m))], &[1.0, 0.5]).unwrap();
+        let (x, y) = (reach_of(&r, "LX"), reach_of(&r, "LY"));
+        assert_eq!((x[1], y[1]), (true, false), "Today at half: LX");
+        assert_eq!((x[3], y[3]), (false, true), "learned at half: LY");
+        assert_eq!((x[0], y[0], x[2], y[2]), (true, true, true, true), "s = 1 shows both");
+        let d = early_pressure("rank-learned-impact-early");
+        let today = score_ranking(&d, P1_WINDOW, &[Ranking::Today], &[0.5]).unwrap();
+        let mut out: Vec<&str> = today.rows.iter().filter(|row| !row.reached[0]).map(|row| row.lesson.as_str()).collect();
+        out.sort_unstable();
+        let high = out[0];
+        let m = read_model(&model_file(&d, "m.json", P1_WINDOW.from_ms, &impact_only(&[(high, 100.0)])), P1_WINDOW.from_ms).unwrap();
+        let r = score_ranking(&d, P1_WINDOW, &[Ranking::Today, Ranking::Learned(Box::new(m))], &[0.5]).unwrap();
+        let shown: HashSet<&str> = r.rows.iter().filter(|row| row.reached[1]).map(|row| row.lesson.as_str()).collect();
+        assert!(shown.contains(high) && shown.len() == 2, "{high} takes a slot: {shown:?}");
+    }
+
+    /// The key is P × E per token: with P flat (no coefficient on `ln_tokens`) one lesson's key at a
+    /// line of 400 tokens is a quarter of its key at 100, and a lesson of E 3 keys three times an
+    /// unscored one at the same cost. A key that drops the division or the impact fails here.
+    #[test]
+    fn the_key_is_expected_impact_per_token() {
+        let d = tmp("rank-key-per-token");
+        let m = read_model(&model_file(&d, "m.json", 1, &impact_only(&[("A", 3.0)])), 1).unwrap();
+        let mut cs = conscience::load_unweighted(&pressure("rank-key-per-token-store").join("lessons.jsonl"), None);
+        let (mut a, b) = (cs.remove(0), cs.remove(0));
+        a.id = "A".into();
+        let at = CheckAt { early: false, top: 2.0, vector: &[], q: None };
+        let k = |c: &Challenge, tokens: usize| m.key(at, 1.0, c, tokens);
+        assert!(k(&a, 100) > 0.0);
+        assert!((k(&a, 100) / k(&a, 400) - 4.0).abs() < 1e-12, "per token");
+        assert!((k(&a, 100) / k(&b, 100) - 3.0).abs() < 1e-12, "times E");
+    }
+
+    /// The model file: fit for another window, a missing or unknown feature, a number that is not
+    /// finite or an impact not above 0 is refused; extra report fields are skipped.
+    #[test]
+    fn a_model_fit_for_another_window_or_malformed_is_refused() {
+        let d = tmp("rank-model-file");
+        let p = model_file(&d, "m.json", 40_000, &Spec { intercept: 0.5, coef: &[("trust", 2.0)], effect: &[("A", 0.25)], impact: &[("A", 2.0)], mean: 0.8 });
+        let m = read_model(&p, 40_000).unwrap();
+        assert_eq!((m.intercept, m.coef.trust, m.lesson_effect["A"], m.e("A"), m.e("B")), (0.5, 2.0, 0.25, 2.0, 0.8));
+        assert!(matches!(read_model(&p, 39_999), Err(ModelError::Window { fit_before_ms: 40_000, from_ms: 39_999, .. })));
+        assert!(matches!(read_model(&d.join("none.json"), 40_000), Err(ModelError::Io { .. })));
+        let bad = |name: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+            edit(&mut v);
+            let q = d.join(name);
+            std::fs::write(&q, v.to_string()).unwrap();
+            read_model(&q, 40_000)
+        };
+        assert!(matches!(bad("unknown.json", &|v| v["coef"]["frequency"] = 1.0.into()), Err(ModelError::Parse { .. })));
+        assert!(matches!(bad("missing.json", &|v| drop(v["coef"].as_object_mut().unwrap().remove("belief"))), Err(ModelError::Parse { .. })));
+        assert!(matches!(bad("no-mean.json", &|v| drop(v.as_object_mut().unwrap().remove("store_mean"))), Err(ModelError::Parse { .. })));
+        assert!(matches!(bad("zero.json", &|v| v["impact"]["A"] = 0.0.into()), Err(ModelError::Invalid { positive: true, .. })));
+        assert!(matches!(bad("mean.json", &|v| v["store_mean"] = (-1.0).into()), Err(ModelError::Invalid { positive: true, .. })));
+        assert!(matches!(bad("null.json", &|v| v["intercept"] = serde_json::Value::Null), Err(ModelError::Parse { .. })));
+        // The key: P × E / tokens, P = σ(intercept + coef · features + the lesson's effect).
+        let f = Features { ln_bm25: 0.0, relative: 1.0, vector: 0.0, activation: 0.0, belief: 0.5, early: 0.0, ln_tokens: 0.0, trust: 0.5 };
+        assert!((m.p("A", &f) - sigmoid(0.5 + 1.0 + 0.25)).abs() < 1e-15);
+        assert!((m.p("B", &f) - sigmoid(1.5)).abs() < 1e-15);
+        assert!((sigmoid(-800.0) - 0.0).abs() < 1e-300 && sigmoid(800.0) == 1.0 && sigmoid(0.0) == 0.5);
+    }
+
+    /// `--model DIR=FILE` and `--features FILE` parse as `--ranking`'s options: a model names a store and
+    /// is given for every store or none; neither runs without `--ranking`.
+    #[test]
+    fn model_and_features_options_parse_and_need_ranking() {
+        let a = parse_args(&["--ranking", "--store", "a", "--model", "a=m.json", "--features", "f.jsonl"]).unwrap();
+        assert_eq!((a.model.clone(), a.features), (vec![("a", "m.json")], Some("f.jsonl")));
+        assert_eq!(check_consequence(&a), Ok(()));
+        assert_eq!(parse_args(&["--ranking", "--store", "a", "--model", "a"]), Err(ArgsError::Model("a".into())));
+        assert_eq!(parse_args(&["--ranking", "--store", "a", "--model", "=m"]), Err(ArgsError::Model("=m".into())));
+        assert_eq!(parse_args(&["--store", "a", "--model", "a=m"]), Err(ArgsError::NeedsRanking("--model".into())));
+        assert_eq!(parse_args(&["--store", "a", "--features", "f"]), Err(ArgsError::NeedsRanking("--features".into())));
+        assert_eq!(parse_args(&["--ranking", "--store", "a", "--features"]), Err(ArgsError::Missing("--features".into())));
+        let two = parse_args(&["--ranking", "--store", "a", "--store", "b", "--model", "a=m"]).unwrap();
+        assert_eq!(check_consequence(&two), Err(ArgsError::ModelMissing("b".into())));
+        let stray = parse_args(&["--ranking", "--store", "a", "--model", "z=m"]).unwrap();
+        assert_eq!(check_consequence(&stray), Err(ArgsError::ModelStore("z".into())));
+        let both = parse_args(&["--ranking", "--store", "a", "--store", "b", "--model", "a=m", "--model", "b=n", "--consequence", "a=c"]).unwrap();
+        assert_eq!(check_consequence(&both), Err(ArgsError::ConsequenceMissing("b".into())));
+    }
+
+    /// The feature dump: one row per labelled delivery before the window's end, the window's start on
+    /// each, its label, and where its check ranked it the features the learned key reads there.
+    #[test]
+    fn the_feature_dump_gives_the_features_the_key_reads() {
+        let d = pressure("rank-features");
+        let rows = score_features(&d, P1_WINDOW).unwrap();
+        assert_eq!(rows.len(), 2);
+        let key = ScoreKey::new(1.0);
+        with_world(&d, |world, pools| {
+            let f = SessionFiles::read(&d.join("state"), S).unwrap().unwrap();
+            let p = pool_input(world, &pools["P1"], &f, S, "P1").unwrap();
+            let ix = PoolIndex::new(&p.cs, &p);
+            pool_shown_keyed(&p.cs, &p, &ix, Some(&key));
+        });
+        for r in &rows {
+            assert_eq!((r.label, r.channel, r.ok, r.window_from_ms, r.ms), (Label::Changed, Channel::Live, true, P1_WINDOW.from_ms, 50_200), "{r:?}");
+            let seen = key.seen.borrow().iter().find(|(id, _)| *id == r.lesson).map(|(_, f)| *f);
+            assert_eq!(r.features, seen, "{}: the dump's features are the key's", r.lesson);
+        }
+        let x = rows.iter().find(|r| r.lesson == "LX").and_then(|r| r.features).unwrap();
+        let y = rows.iter().find(|r| r.lesson == "LY").and_then(|r| r.features).unwrap();
+        assert_eq!((x.relative, x.early, x.vector, x.trust), (1.0, 0.0, 0.0, 0.5));
+        assert!((y.relative - 0.6 / 1.5).abs() < 1e-12, "LY's score over LX's: the same match at weight 0.6 against 1.5");
+        assert!((x.ln_bm25 - y.ln_bm25).abs() < 1e-12, "the same match: weight and trust are divided out");
+        let memory = memory_at_p1(&d);
+        assert_eq!((x.activation, x.belief), (memory["LX"].activation, memory["LX"].mean()));
+        // Early: the check's rows, all before a window that starts after it (the fit's).
+        let d = early_pressure("rank-features-early");
+        let later = Window { from_ms: 60_000, to_ms: 70_000 };
+        let rows = score_features(&d, later).unwrap();
+        assert_eq!(rows.len(), 6);
+        assert!(rows.iter().all(|r| r.ms < r.window_from_ms && r.window_from_ms == 60_000 && r.channel == Channel::Early));
+        assert!(rows.iter().filter_map(|r| r.features).all(|f| f.early == 1.0 && f.relative > 0.0 && f.relative <= 1.0));
+        assert!(rows.iter().all(|r| r.features.is_some()), "every delivered lesson ranked on topic");
+        assert!(score_features(&d, Window { from_ms: 0, to_ms: 50_000 }).unwrap().is_empty(), "nothing before the window's end");
+    }
+
+    /// `--ranking --model --features` end to end: the learned arm joins the arms of every store, its
+    /// levels are printed without a verdict, the dump has one JSON line per labelled delivery; a model
+    /// fit for another window or a dump it cannot write exits 1.
+    #[test]
+    fn ranking_main_runs_the_learned_arm_and_dumps_features() {
+        let d = pressure("rank-main-learned");
+        let (out, feats) = (d.join("ranking.json"), d.join("features.jsonl"));
+        let before = (40_000 + RANKING_DAYS * 86_400_000).to_string();
+        let (dir, path, fpath) = (d.to_string_lossy().into_owned(), out.to_string_lossy().into_owned(), feats.to_string_lossy().into_owned());
+        let model = |name: &str, fit: i64| format!("{dir}={}", model_file(&d, name, fit, &impact_only(&[("LY", 4.0)])).to_string_lossy());
+        let good = model("m.json", 40_000);
+        assert_eq!(main(&["--ranking", "--store", &dir, "--before", &before, "--model", &good, "--features", &fpath, "--out", &path]), 0);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(v["arms"], serde_json::json!(["today", "today_derived", "value", "learned"]));
+        assert!(v.get("learned").is_none(), "no verdict under Slice I1's bars for L");
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&feats).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines.iter().all(|l| l["label"] == "changed" && l["window_from_ms"] == 40_000 && l["features"].as_object().is_some_and(|f| f.len() == 8)),
+            "{lines:?}"
+        );
+        assert_eq!(main(&["--ranking", "--store", &dir, "--before", &before, "--model", &model("late.json", 40_001), "--out", &path]), 1);
+        let unwritable = d.join("missing-dir").join("f.jsonl");
+        assert_eq!(main(&["--ranking", "--store", &dir, "--before", &before, "--features", &unwritable.to_string_lossy(), "--out", &path]), 1);
+    }
+
+    /// `borg debug wording --ranking` end to end: the JSON written to `--out` holds the readouts beside
+    /// the rows, B2's with a consequence map fit for the window; exit 2 for a usage error, 1 for a store
+    /// without outcomes, a map fit for another window or an `--out` it cannot write.
+    #[test]
+    fn ranking_main_writes_the_readouts_and_exits_by_kind() {
+        let d = pressure("rank-main");
+        let out = d.join("ranking.json");
+        // The window's start 40 000: the history before it, P1 inside.
+        let before = (40_000 + RANKING_DAYS * 86_400_000).to_string();
+        let (dir, path) = (d.to_string_lossy().into_owned(), out.to_string_lossy().into_owned());
+        assert_eq!(main(&["--ranking", "--store", &dir, "--before", &before, "--budget-scale", "1,0.5", "--out", &path]), 0);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(v["decision"]["verdict"], "PASS", "{v}");
+        assert_eq!((v["decision"]["b"].as_str(), v["decision"]["a"].as_str()), (Some("value"), Some("today")));
+        assert_eq!(v["derived"]["b"], "today_derived");
+        assert!(v["consequence"].is_null());
+        assert_eq!(v["arms"], serde_json::json!(["today", "today_derived", "value"]));
+        assert_eq!(v["rows"].as_array().map(Vec::len), Some(2));
+        assert_eq!(main(&["--ranking"]), 2);
+        assert_eq!(main(&["--ranking", "--store", &dir, "--consequence", "elsewhere=c.json"]), 2);
+        let empty = tmp("rank-main-empty");
+        assert_eq!(main(&["--ranking", "--store", &empty.to_string_lossy()]), 1);
+        // A consequence map fit up to the window's start runs B2; one fit up to another instant (here the
+        // window's end, so it read the window's checks), or a run whose window another --before moves, is
+        // refused.
+        let map = |name: &str, fit: i64| {
+            let p = d.join(name);
+            std::fs::write(&p, format!(r#"{{"fit_before_ms": {fit}, "c": {{"LY": 2}}}}"#)).unwrap();
+            format!("{dir}={}", p.to_string_lossy())
+        };
+        let (fit, late) = (map("c.json", 40_000), map("late.json", 40_000 + RANKING_DAYS * 86_400_000));
+        assert_eq!(main(&["--ranking", "--store", &dir, "--before", &before, "--consequence", &fit, "--out", &path]), 0);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!((v["consequence"]["b"].as_str(), v["consequence"]["a"].as_str()), (Some("value_consequence"), Some("value")), "{v}");
+        assert_eq!(main(&["--ranking", "--store", &dir, "--before", &before, "--consequence", &late, "--out", &path]), 1);
+        assert_eq!(main(&["--ranking", "--store", &dir, "--consequence", &fit, "--out", &path]), 1, "without --before the window ends after the last outcome");
+        let unwritable = d.join("missing-dir").join("ranking.json");
+        assert_eq!(main(&["--ranking", "--store", &dir, "--before", &before, "--out", &unwritable.to_string_lossy()]), 1);
     }
 }

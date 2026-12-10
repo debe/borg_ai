@@ -932,6 +932,36 @@ pub struct Selection {
     /// `Misses`); None before a detached check logged its pool.
     pub boundary: f64,
     pub misses: Option<Misses>,
+    /// The store's ranking (borg rank.rs, top.rs `Ranking`); None while the store has no model or on an
+    /// older server.
+    pub ranking: Option<Ranking>,
+}
+
+/// A store's ranking (borg top.rs `Ranking`): the order its pools fill in, what it was fit on, how far it
+/// moved the pools from today's order, and its value against today's once measured.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ranking {
+    /// Whether the pools fill in the learned order (borg rank.rs `RankModel::in_use`); else why today's
+    /// does (borg top.rs `today_because`: no change label yet, a failed fit, or measured worse), and
+    /// whether that is a revert.
+    pub learned: bool,
+    pub because: Option<String>,
+    pub reverted: bool,
+    pub half_life: Option<f64>,
+    pub moved: f64,
+    pub features: f64,
+    pub sessions: f64,
+    /// The shown lessons the fit read, the rows it fit (every positive and the sampled negatives), the
+    /// changes among them, and whether the fit converged.
+    pub shown: f64,
+    pub rows: f64,
+    pub positives: f64,
+    pub converged: bool,
+    pub checks: f64,
+    pub differs: f64,
+    /// The orders that filled the pools against today's since a learned one first did: logged − today
+    /// in changes per check (`n` the checks), measured at the refit.
+    pub value: Option<Estimate>,
 }
 
 /// The pool log's miss causes (borg pools.rs `Misses`): of the first applies at grade ≥ 2, those the fill
@@ -1096,6 +1126,25 @@ pub fn parse_select(v: &Value) -> Selection {
                 low: f(&m["low"]),
                 drawn: f(&m["drawn"]),
                 causes: list(&m["causes"], |c| (s(&c[0]), f(&c[1]))),
+            }
+        }),
+        ranking: x["ranking"].as_object().map(|_| {
+            let r = &x["ranking"];
+            Ranking {
+                learned: r["learned"].as_bool().unwrap_or(false),
+                because: r["because"].as_str().map(str::to_string),
+                reverted: r["reverted"].as_bool().unwrap_or(false),
+                half_life: r["half_life"].as_f64(),
+                moved: f(&r["moved"]),
+                features: f(&r["features"]),
+                sessions: f(&r["sessions"]),
+                shown: f(&r["shown"]),
+                rows: f(&r["rows"]),
+                positives: f(&r["positives"]),
+                converged: r["converged"].as_bool().unwrap_or(true),
+                checks: f(&r["checks"]),
+                differs: f(&r["differs"]),
+                value: r["value"].as_object().map(|_| estimate(&r["value"])),
             }
         }),
     }
@@ -1277,4 +1326,27 @@ pub fn provide() -> Data {
         });
     });
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ranking as borg top.rs serialises it (`Ranking`: `because` a reason or null, `value` an
+    /// estimate or null), and none from a server without one.
+    #[test]
+    fn the_selection_reads_the_ranking() {
+        let v = serde_json::json!({"selection": {"ranking": {"learned": true, "because": null, "reverted": false, "half_life": 8, "moved": 2, "features": 8,
+            "sessions": 54, "shown": 44842, "rows": 10575, "positives": 485, "converged": true, "at_ms": 1, "checks": 40, "differs": 10,
+            "value": {"name": "logged − today", "unit": "changes per check", "mean": 0.3, "lo": 0.02, "hi": 0.6, "n": 40}}}});
+        let r = parse_select(&v).ranking.unwrap_or_default();
+        assert_eq!((r.learned, r.because.clone(), r.half_life, r.moved, r.checks, r.differs), (true, None, Some(8.0), 2.0, 40.0, 10.0));
+        assert_eq!((r.shown, r.rows, r.converged), (44842.0, 10575.0, true));
+        assert_eq!(r.value.map(|e| (e.mean, e.lo, e.hi)), Some((0.3, 0.02, 0.6)));
+        let why = "the learned order measured worse: -0.30 [-0.60, -0.02] changes per check over 40 checks; today's holds while that evidence stays in the newest 256 sessions";
+        let today = serde_json::json!({"selection": {"ranking": {"learned": false, "because": why, "reverted": true, "half_life": null, "value": null}}});
+        let r = parse_select(&today).ranking.unwrap_or_default();
+        assert_eq!((r.learned, r.because.as_deref(), r.reverted, r.half_life, r.value), (false, Some(why), true, None, None));
+        assert_eq!(parse_select(&serde_json::json!({"selection": {}})).ranking, None);
+    }
 }
