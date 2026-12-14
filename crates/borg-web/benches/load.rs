@@ -40,7 +40,8 @@ const ONLY: &str = "BORG_BENCH_VIEWS";
 /// Requests at once per view: the 8 parallel requests the live service was seen to hold 788 MB for.
 const CONCURRENT: usize = 8;
 /// Every view the page fetches.
-const VIEWS: [&str; 13] = ["collectives", "stats", "lessons", "memory", "drones", "feed", "queen", "messages", "learning", "select", "update", "mesh", REFETCH];
+const VIEWS: [&str; 14] =
+    ["collectives", "stats", "lessons", "memory", "drones", "feed", "queen", "messages", "learning", "select", "ranking", "update", "mesh", REFETCH];
 /// The Cube's refetch after its first fetch: `/api/mesh` with `since` now.
 const REFETCH: &str = "mesh-since";
 
@@ -68,7 +69,7 @@ fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(CONCURRENT).enable_all().build().expect("a tokio runtime");
     let (_stopping, stop) = tokio::sync::watch::channel(false);
     let mind = Mind { name: "bench".into(), home: home.clone(), share: Share::Team };
-    let app = Arc::new(App { minds: vec![mind], first: "bench".into(), cwd: String::new(), stop });
+    let app = Arc::new(App { minds: vec![mind], first: "bench".into(), cwd: String::new(), stop, ranking: Default::default() });
     rt.block_on(async {
         for &view in &views {
             let body = get(app.clone(), view).await;

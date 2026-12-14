@@ -744,6 +744,9 @@ pub struct LoggedCheck {
     /// Under a learned order, each member's place in today's fill order (pools.rs `today`); empty when
     /// the fill order is today's (`today_order`).
     pub today: Vec<u32>,
+    /// Its prefix held other lessons than today's order would have put there (pools.rs `moved`): what the
+    /// web's ranking view (rank_view.rs) marks; false under today's order and on a line without it.
+    pub moved: bool,
 }
 
 impl LoggedCheck {
@@ -839,6 +842,9 @@ pub struct Logged {
     pub member: Member,
     /// Its final verdict at (session, check, lesson) is a change.
     pub changed: bool,
+    /// The grade the model gave it where it applied (pools.rs `grade`), 0 for the rest and on a line
+    /// without the column: what the web's ranking view (rank_view.rs) shows beside its verdict.
+    pub grade: u8,
 }
 
 /// The pool log of a store as the ranking reads it: the sessions (oldest first, by their first check)
@@ -939,16 +945,21 @@ struct PoolLine<'a> {
     /// pools.rs `s`: the exploration share, so the prefix's budget (whole.rs `prefix_tokens`); 0 before it.
     #[serde(default)]
     s: f64,
+    /// pools.rs `grade` and `moved` (`Logged::grade`, `LoggedCheck::moved`).
+    #[serde(default)]
+    grade: Vec<u8>,
+    #[serde(default)]
+    moved: bool,
 }
 
 impl PoolLine<'_> {
-    /// Every column as long as `ids` (`ver`, `tokens`, `rel`, `today` and `fill` may be empty).
+    /// Every column as long as `ids` (`ver`, `tokens`, `rel`, `today`, `fill` and `grade` may be empty).
     fn aligned(&self) -> bool {
         let n = self.ids.len();
         [self.role.len(), self.pi.len(), self.bm25q.len(), self.w.len(), self.trust.len(), self.act.len(), self.q.len(), self.flags.len()]
             .iter()
             .all(|l| *l == n)
-            && [self.ver.len(), self.tokens.len(), self.rel.len(), self.today.len(), self.fill.len()].iter().all(|l| *l == 0 || *l == n)
+            && [self.ver.len(), self.tokens.len(), self.rel.len(), self.today.len(), self.fill.len(), self.grade.len()].iter().all(|l| *l == 0 || *l == n)
     }
 }
 
@@ -1096,7 +1107,8 @@ pub fn logged(home: &Path, sessions: Option<usize>, before: Option<i64>) -> Resu
                 };
                 let member =
                     Member { score: scores[j], w: p.w[j], trust: p.trust[j], act: p.act[j], q: p.q[j], vector: p.flags[j] & crate::pools::VECTOR != 0, tokens };
-                Logged { lesson, role: p.role[j], pi: p.pi[j], member, changed: here.is_some_and(|ls| ls.contains(id)) }
+                let grade = p.grade.get(j).copied().unwrap_or(0);
+                Logged { lesson, role: p.role[j], pi: p.pi[j], member, changed: here.is_some_and(|ls| ls.contains(id)), grade }
             })
             .collect();
         // The order that filled the pool: logged, else rebuilt for a line today's order filled (a learned
@@ -1122,6 +1134,7 @@ pub fn logged(home: &Path, sessions: Option<usize>, before: Option<i64>) -> Resu
             members,
             fill,
             today: p.today,
+            moved: p.moved,
         });
     }
     let mut names = vec![String::new(); lesson_at.len()];
@@ -1355,7 +1368,7 @@ fn fit_log(log: &Log, started: std::time::Instant) -> RankModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // Not production code: tests may unwrap, expect and panic (docs/design/errors.md).
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -1483,7 +1496,7 @@ mod tests {
                         // ln(score·tokens) around its typical value (≈ 7.7 here).
                         let eta = -3.5 + (member.score * member.tokens as f64).ln() - 7.7 + bv * f64::from(u8::from(member.vector)) + ba * member.act;
                         let changed = rng.unit() < glmm::sigmoid(eta);
-                        Logged { lesson: (rng.next_u64() % 200) as u32, role: 1, pi: 1.0, member, changed }
+                        Logged { lesson: (rng.next_u64() % 200) as u32, role: 1, pi: 1.0, member, changed, grade: 0 }
                     })
                     .collect();
                 let top = members.iter().map(|m| m.member.score).fold(0.0, f64::max);
@@ -1498,6 +1511,7 @@ mod tests {
                     members,
                     fill: Vec::new(),
                     today: Vec::new(),
+                    moved: false,
                 });
             }
         }
@@ -1924,7 +1938,7 @@ mod tests {
     fn a_long_session_lends_no_later_check_to_a_session_begun_before_it() {
         let check = |session: u32, ms: i64| {
             let member = Member { score: 2.0, w: 1.0, trust: NEUTRAL, act: 0.0, q: 0.0, vector: false, tokens: 30 };
-            let m = Logged { lesson: 0, role: 1, pi: 1.0, member, changed: ms % 100 == 0 };
+            let m = Logged { lesson: 0, role: 1, pi: 1.0, member, changed: ms % 100 == 0, grade: 0 };
             LoggedCheck {
                 session,
                 check: format!("c{ms}"),
@@ -1936,6 +1950,7 @@ mod tests {
                 members: vec![m],
                 fill: Vec::new(),
                 today: Vec::new(),
+                moved: false,
             }
         };
         let log = Log {
@@ -2006,7 +2021,7 @@ mod tests {
 
     /// This process's CPU time, user and system (getrusage(2)): what `fit_benchmark` reports, the CPU
     /// per fixed work, never the wall time (which counts waiting under load).
-    fn cpu() -> std::time::Duration {
+    pub(crate) fn cpu() -> std::time::Duration {
         // SAFETY: `rusage` holds only integers (`timeval`s and `c_long`s), so all-zero bytes are a valid
         // value.
         let mut u: libc::rusage = unsafe { std::mem::zeroed() };

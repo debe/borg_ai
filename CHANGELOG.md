@@ -3,6 +3,14 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.15.1 (unreleased)
+
+### Added
+
+- `borg web`: the Conscience tab draws how the list is ordered: the learned order's value and extra
+  changes against today's, changes per check by week, one check's two lists side by side, what each
+  factor counts for, and every lesson's place. [Details](https://github.com/debe/borg_ai/blob/main/docs/learning.md#ranking-the-pool)
+
 ## 0.15.0 (2026-12-11)
 
 ### Added

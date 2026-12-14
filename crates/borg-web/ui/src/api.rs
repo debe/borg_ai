@@ -11,11 +11,27 @@ use wasm_bindgen::closure::Closure;
 use crate::util::day_num;
 
 pub async fn get(url: String) -> Option<Value> {
-    let r = gloo_net::http::Request::get(&url).send().await.ok()?;
-    if !r.ok() {
-        return None;
+    fetch(url).await.ok()
+}
+
+/// Why a GET gave no JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// 404: the server has no such view (older than the page) or no such collective.
+    Gone,
+    /// Anything else: a network error (the server restarting), a server error, a body that is not JSON.
+    Failed,
+}
+
+/// The JSON body of a GET, or why there is none: a page tells an older server apart from a read that
+/// failed this time.
+pub async fn fetch(url: String) -> Result<Value, Miss> {
+    let r = gloo_net::http::Request::get(&url).send().await.map_err(|_| Miss::Failed)?;
+    match r.status() {
+        404 => Err(Miss::Gone),
+        _ if !r.ok() => Err(Miss::Failed),
+        _ => r.json::<Value>().await.map_err(|_| Miss::Failed),
     }
-    r.json::<Value>().await.ok()
 }
 
 /// The body of a GET as text, for a view that parses it borrowed (model.rs).
@@ -932,9 +948,6 @@ pub struct Selection {
     /// `Misses`); None before a detached check logged its pool.
     pub boundary: f64,
     pub misses: Option<Misses>,
-    /// The store's ranking (borg rank.rs, top.rs `Ranking`); None while the store has no model or on an
-    /// older server.
-    pub ranking: Option<Ranking>,
 }
 
 /// A store's ranking (borg top.rs `Ranking`): the order its pools fill in, what it was fit on, how far it
@@ -957,6 +970,8 @@ pub struct Ranking {
     pub rows: f64,
     pub positives: f64,
     pub converged: bool,
+    /// When it was fit (epoch ms; 0: the server names no time).
+    pub at_ms: f64,
     pub checks: f64,
     pub differs: f64,
     /// The orders that filled the pools against today's since a learned one first did: logged − today
@@ -1128,39 +1143,226 @@ pub fn parse_select(v: &Value) -> Selection {
                 causes: list(&m["causes"], |c| (s(&c[0]), f(&c[1]))),
             }
         }),
-        ranking: x["ranking"].as_object().map(|_| {
-            let r = &x["ranking"];
-            Ranking {
-                learned: r["learned"].as_bool().unwrap_or(false),
-                because: r["because"].as_str().map(str::to_string),
-                reverted: r["reverted"].as_bool().unwrap_or(false),
-                half_life: r["half_life"].as_f64(),
-                moved: f(&r["moved"]),
-                features: f(&r["features"]),
-                sessions: f(&r["sessions"]),
-                shown: f(&r["shown"]),
-                rows: f(&r["rows"]),
-                positives: f(&r["positives"]),
-                converged: r["converged"].as_bool().unwrap_or(true),
-                checks: f(&r["checks"]),
-                differs: f(&r["differs"]),
-                value: r["value"].as_object().map(|_| estimate(&r["value"])),
-            }
+    }
+}
+
+/// A store's ranking as borg top.rs serialises it (`Ranking`, also `/api/select`'s `selection.ranking`);
+/// None for null (no model) or anything else that is not an object.
+fn ranking(r: &Value) -> Option<Ranking> {
+    r.as_object()?;
+    Some(Ranking {
+        learned: r["learned"].as_bool().unwrap_or(false),
+        because: r["because"].as_str().map(str::to_string),
+        reverted: r["reverted"].as_bool().unwrap_or(false),
+        half_life: r["half_life"].as_f64(),
+        moved: f(&r["moved"]),
+        features: f(&r["features"]),
+        sessions: f(&r["sessions"]),
+        shown: f(&r["shown"]),
+        rows: f(&r["rows"]),
+        positives: f(&r["positives"]),
+        converged: r["converged"].as_bool().unwrap_or(true),
+        at_ms: f(&r["at_ms"]),
+        checks: f(&r["checks"]),
+        differs: f(&r["differs"]),
+        value: r["value"].as_object().map(|_| estimate(&r["value"])),
+    })
+}
+
+/// A mean and its 95% interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Band {
+    pub mean: f64,
+    pub lo: f64,
+    pub hi: f64,
+}
+
+fn band(v: &Value) -> Band {
+    Band { mean: f(&v["mean"]), lo: f(&v["lo"]), hi: f(&v["hi"]) }
+}
+
+/// The learned order's live value (borg rank_ope.rs `monitor`): logged − today in changes per check over
+/// the checks a learned order filled in the newest sessions the fit reads, with its 95% interval; today's
+/// own mean changes per check on those checks, and how many checks, sessions and differing sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OrderValue {
+    pub gain: Band,
+    pub today: f64,
+    pub checks: f64,
+    pub sessions: f64,
+    pub differed: f64,
+}
+
+/// The running sum of logged − today since a learned order first filled a list: after `n` checks, `v`
+/// and its 95% session-bootstrap interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Cumulative {
+    pub ms: f64,
+    pub n: f64,
+    pub v: f64,
+    pub lo: f64,
+    pub hi: f64,
+}
+
+/// One UTC week of the whole pool log: its checks and sessions, those a learned order filled, and the
+/// value per check of the order that filled them (`used`) and of today's (`today`, the same checks).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Week {
+    pub start_ms: f64,
+    pub checks: f64,
+    pub learned: f64,
+    pub sessions: f64,
+    pub used: Band,
+    pub today: Band,
+}
+
+/// One ranking factor (borg rank.rs `NAMES`): the change in ln(priority per token) a typical step in it
+/// (`step`) causes in today's order and in the learned one, and the learned effect's standard deviation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Factor {
+    pub name: String,
+    pub today: f64,
+    pub learned: f64,
+    pub sd: f64,
+    pub step: f64,
+}
+
+/// One lesson of a pool check: its 0-based place in today's order and in the order that filled, its
+/// tokens, how it was shown (borg pools.rs role: 0 not, 1 the list, 2 and 3 a random draw past it) and
+/// graded, whether it changed the work, and whether each order's list (the budget filled) holds it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoolMember {
+    pub id: String,
+    pub today: f64,
+    pub learned: f64,
+    pub tokens: f64,
+    pub role: u8,
+    pub grade: u8,
+    pub changed: bool,
+    pub in_today: bool,
+    pub in_learned: bool,
+}
+
+/// A pool check a learned order filled: its token budget, whether its list differs from today's, and
+/// its lessons.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoolCheck {
+    pub check: String,
+    pub ms: f64,
+    pub budget: f64,
+    pub moved: bool,
+    pub members: Vec<PoolMember>,
+}
+
+/// One lesson over the shown checks: its mean 0-based place in each order, the checks it was in, the
+/// times it was shown and changed the work, and the times the learned order brought it into the list or
+/// pushed it out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub id: String,
+    pub today: f64,
+    pub learned: f64,
+    pub checks: f64,
+    pub shown: f64,
+    pub changed: f64,
+    pub into: f64,
+    pub out: f64,
+}
+
+/// `/api/ranking`: the store's ranking and what its pool log shows of it. Every list is empty and every
+/// option None when the log holds nothing for it (or the server sent none).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RankingView {
+    pub ranking: Option<Ranking>,
+    /// Why the store's model file is refused (borg top.rs `Selection::ranking_refused`); `ranking` is
+    /// None then.
+    pub ranking_refused: Option<String>,
+    pub value: Option<OrderValue>,
+    /// The first check a learned order filled.
+    pub since_ms: Option<f64>,
+    pub cumulative: Vec<Cumulative>,
+    pub weeks: Vec<Week>,
+    pub factors: Vec<Factor>,
+    /// The newest checks a learned order filled, oldest first.
+    pub checks: Vec<PoolCheck>,
+    pub lessons: Vec<Place>,
+}
+
+fn small(v: &Value) -> u8 {
+    v.as_u64().map_or(0, |n| u8::try_from(n).unwrap_or(u8::MAX))
+}
+
+pub fn parse_ranking(v: &Value) -> RankingView {
+    let x = &v["view"];
+    RankingView {
+        ranking: ranking(&v["ranking"]),
+        ranking_refused: v["ranking_refused"].as_str().map(str::to_string),
+        value: x["value"].as_object().map(|_| {
+            let e = &x["value"];
+            OrderValue { gain: band(e), today: f(&e["today"]), checks: f(&e["checks"]), sessions: f(&e["sessions"]), differed: f(&e["differed"]) }
+        }),
+        since_ms: x["since_ms"].as_f64(),
+        cumulative: list(&x["cumulative"], |p| Cumulative { ms: f(&p["ms"]), n: f(&p["n"]), v: f(&p["v"]), lo: f(&p["lo"]), hi: f(&p["hi"]) }),
+        weeks: list(&x["weeks"], |w| Week {
+            start_ms: f(&w["start_ms"]),
+            checks: f(&w["checks"]),
+            learned: f(&w["learned"]),
+            sessions: f(&w["sessions"]),
+            used: band(&w["used"]),
+            today: band(&w["today"]),
+        }),
+        factors: list(&x["factors"], |k| Factor {
+            name: s(&k["name"]),
+            today: f(&k["today"]),
+            learned: f(&k["learned"]),
+            sd: f(&k["sd"]),
+            step: f(&k["step"]),
+        }),
+        checks: list(&x["checks"], |c| PoolCheck {
+            check: s(&c["check"]),
+            ms: f(&c["ms"]),
+            budget: f(&c["budget"]),
+            moved: c["moved"].as_bool().unwrap_or(false),
+            members: list(&c["members"], |m| PoolMember {
+                id: s(&m["id"]),
+                today: f(&m["today"]),
+                learned: f(&m["learned"]),
+                tokens: f(&m["tokens"]),
+                role: small(&m["role"]),
+                grade: small(&m["grade"]),
+                changed: m["changed"].as_bool().unwrap_or(false),
+                in_today: m["in_today"].as_bool().unwrap_or(false),
+                in_learned: m["in_learned"].as_bool().unwrap_or(false),
+            }),
+        }),
+        lessons: list(&x["lessons"], |l| Place {
+            id: s(&l["id"]),
+            today: f(&l["today"]),
+            learned: f(&l["learned"]),
+            checks: f(&l["checks"]),
+            shown: f(&l["shown"]),
+            changed: f(&l["changed"]),
+            into: f(&l["into"]),
+            out: f(&l["out"]),
         }),
     }
 }
 
-/// One view's raw JSON, whether the server has it (old servers lack feed and queen), and how to load it.
+/// One view's raw JSON, whether the server has it (old servers lack feed and queen), whether the last
+/// GET failed otherwise, and how to load it.
 #[derive(Clone, Copy)]
 pub struct Source {
     pub raw: RwSignal<Value>,
+    /// The server answered 404 (`Miss::Gone`): it has no such view.
     pub missing: RwSignal<bool>,
+    /// The last GET failed for another reason (`Miss::Failed`); `raw` keeps the last good answer.
+    pub failed: RwSignal<bool>,
     pub path: &'static str,
 }
 
 impl Source {
     fn new(path: &'static str) -> Self {
-        Source { raw: RwSignal::new(Value::Null), missing: RwSignal::new(false), path }
+        Source { raw: RwSignal::new(Value::Null), missing: RwSignal::new(false), failed: RwSignal::new(false), path }
     }
 
     fn load(self, collective: String, newest: RwSignal<f64>) {
@@ -1173,17 +1375,20 @@ impl Source {
                 "messages" => "&limit=2000",
                 _ => "",
             };
-            match get(format!("/api/{}?c={collective}{extra}", self.path)).await {
-                Some(v) => {
+            match fetch(format!("/api/{}?c={collective}{extra}", self.path)).await {
+                Ok(v) => {
                     if self.path == "feed" {
                         // Items newer than what was shown before glow briefly.
                         let top = self.raw.get_untracked()["events"][0]["ms"].as_f64().unwrap_or(0.0);
                         newest.set(top);
                     }
                     self.missing.set(false);
+                    self.failed.set(false);
                     self.raw.set(v);
                 }
-                None => self.missing.set(true),
+                Err(Miss::Gone) => self.missing.set(true),
+                // A server restarting or a read error is no older server: what was shown stays.
+                Err(Miss::Failed) => self.failed.set(true),
             }
         });
     }
@@ -1198,7 +1403,7 @@ pub struct Data {
     pub live: RwSignal<bool>,
     /// The raw JSON of every view; `learning` (learning health, views/learning.rs) is read from its source,
     /// `memory` (the absorbed lessons' evidence) is joined into `lessons`.
-    pub sources: [Source; 11],
+    pub sources: [Source; 12],
     pub stats: Memo<Stats>,
     pub lessons: Memo<Vec<Lesson>>,
     pub feed: Memo<Vec<FeedEvent>>,
@@ -1211,6 +1416,8 @@ pub struct Data {
     pub unread: Memo<f64>,
     /// Lesson selection (the Conscience tab).
     pub select: Memo<Selection>,
+    /// The store's ranking and its pool log's evidence (views/ranking.rs).
+    pub ranking: Memo<RankingView>,
     /// borg itself: the release check and the members by version (the banner).
     pub update: Memo<Update>,
     /// Hand-offs and the machines that could take them.
@@ -1230,6 +1437,12 @@ impl Data {
 
     pub fn lesson(&self, id: &str) -> Option<Lesson> {
         self.lessons.with(|ls| ls.iter().find(|l| l.id == id).cloned())
+    }
+
+    /// A lesson's question, without cloning the rest of it (charts label many lessons per draw); None
+    /// while the lessons are not loaded or it is not among them.
+    pub fn question(&self, id: &str) -> Option<String> {
+        self.lessons.with(|ls| ls.iter().find(|l| l.id == id).map(|l| l.question.clone()))
     }
 }
 
@@ -1251,8 +1464,9 @@ pub fn provide() -> Data {
         Source::new("memory"),
         Source::new("update"),
         Source::new("handoffs"),
+        Source::new("ranking"),
     ];
-    let [st, le, fe, qu, dr, _, me, se, mo, up, ho] = sources;
+    let [st, le, fe, qu, dr, _, me, se, mo, up, ho, ra] = sources;
     let d = Data {
         collective: RwSignal::new(String::new()),
         collectives: RwSignal::new(Vec::new()),
@@ -1267,6 +1481,7 @@ pub fn provide() -> Data {
         messages: Memo::new(move |_| parse_messages(&me.raw.get())),
         unread: Memo::new(move |_| f(&me.raw.get()["unread"])),
         select: Memo::new(move |_| parse_select(&se.raw.get())),
+        ranking: Memo::new(move |_| parse_ranking(&ra.raw.get())),
         update: Memo::new(move |_| parse_update(&up.raw.get())),
         handoffs: Memo::new(move |_| parse_handoffs(&ho.raw.get())),
         seen: RwSignal::new(0.0),
@@ -1333,20 +1548,63 @@ mod tests {
     use super::*;
 
     /// The ranking as borg top.rs serialises it (`Ranking`: `because` a reason or null, `value` an
-    /// estimate or null), and none from a server without one.
+    /// estimate or null), and none for null (no model).
     #[test]
-    fn the_selection_reads_the_ranking() {
-        let v = serde_json::json!({"selection": {"ranking": {"learned": true, "because": null, "reverted": false, "half_life": 8, "moved": 2, "features": 8,
-            "sessions": 54, "shown": 44842, "rows": 10575, "positives": 485, "converged": true, "at_ms": 1, "checks": 40, "differs": 10,
-            "value": {"name": "logged − today", "unit": "changes per check", "mean": 0.3, "lo": 0.02, "hi": 0.6, "n": 40}}}});
-        let r = parse_select(&v).ranking.unwrap_or_default();
+    fn the_ranking_view_reads_the_ranking() {
+        let v = serde_json::json!({"collective": "team", "ranking": {"learned": true, "because": null, "reverted": false, "half_life": 8, "moved": 2, "features": 8,
+            "sessions": 54, "shown": 44842, "rows": 10575, "positives": 485, "converged": true, "at_ms": 1797238759716_i64, "checks": 40, "differs": 10,
+            "value": {"name": "logged − today", "unit": "changes per check", "mean": 0.3, "lo": 0.02, "hi": 0.6, "n": 40}}, "view": null});
+        let r = parse_ranking(&v).ranking.unwrap_or_default();
         assert_eq!((r.learned, r.because.clone(), r.half_life, r.moved, r.checks, r.differs), (true, None, Some(8.0), 2.0, 40.0, 10.0));
-        assert_eq!((r.shown, r.rows, r.converged), (44842.0, 10575.0, true));
+        assert_eq!((r.shown, r.rows, r.converged, r.at_ms), (44842.0, 10575.0, true, 1_797_238_759_716.0));
         assert_eq!(r.value.map(|e| (e.mean, e.lo, e.hi)), Some((0.3, 0.02, 0.6)));
         let why = "the learned order measured worse: -0.30 [-0.60, -0.02] changes per check over 40 checks; today's holds while that evidence stays in the newest 256 sessions";
-        let today = serde_json::json!({"selection": {"ranking": {"learned": false, "because": why, "reverted": true, "half_life": null, "value": null}}});
-        let r = parse_select(&today).ranking.unwrap_or_default();
+        let today = serde_json::json!({"ranking": {"learned": false, "because": why, "reverted": true, "half_life": null, "value": null}});
+        let r = parse_ranking(&today).ranking.unwrap_or_default();
         assert_eq!((r.learned, r.because.as_deref(), r.reverted, r.half_life, r.value), (false, Some(why), true, None, None));
-        assert_eq!(parse_select(&serde_json::json!({"selection": {}})).ranking, None);
+        assert_eq!(parse_ranking(&serde_json::json!({"ranking": null, "view": {}})).ranking, None);
+        // A model file the hooks refuse: no ranking, and why (as /api/select's `ranking_refused`).
+        let why = "/s/ranking.json: version 2 (this binary reads 1)";
+        let refused = parse_ranking(&serde_json::json!({"ranking": null, "ranking_refused": why, "view": {}}));
+        assert_eq!((refused.ranking, refused.ranking_refused.as_deref()), (None, Some(why)));
+        assert_eq!(parse_ranking(&v).ranking_refused, None, "null: not refused");
+    }
+
+    /// The view as the contract of `/api/ranking` sends it: every part read, members' roles and grades
+    /// as small numbers; nulls, missing parts and an empty body read as nothing, never as zeros that
+    /// look measured.
+    #[test]
+    fn the_ranking_view_reads_its_evidence() {
+        let v = serde_json::json!({"collective": "team", "ranking": null, "view": {
+            "value": {"mean": 0.23, "lo": 0.1, "hi": 0.46, "today": 0.55, "checks": 84, "sessions": 6, "differed": 5},
+            "since_ms": 1796949818946_i64,
+            "cumulative": [{"ms": 1796949818946_i64, "n": 1, "v": 0, "lo": 0, "hi": 0}, {"ms": 1796951045979_i64, "n": 9, "v": 3, "lo": 1, "hi": 5}],
+            "weeks": [{"start_ms": 1793664000000_i64, "checks": 87, "learned": 0, "sessions": 7, "used": {"mean": 0.62, "lo": 0.32, "hi": 1.37}, "today": {"mean": 0.62, "lo": 0.32, "hi": 1.37}}],
+            "factors": [{"name": "ln_w", "today": 0.42, "learned": -0.91, "sd": 0.4, "step": 0.42}],
+            "checks": [{"check": "a805", "session": "s1", "ms": 1797273489219_i64, "budget": 10200, "moved": true, "members": [
+                {"id": "L1", "today": 49, "learned": 0, "tokens": 93, "role": 1, "grade": 2, "changed": true, "in_today": true, "in_learned": true},
+                {"id": "L2", "today": 3, "learned": 120, "tokens": 300, "role": 300, "grade": null, "changed": false, "in_today": true, "in_learned": false}]}],
+            "lessons": [{"id": "L1", "today": 141.4, "learned": 1.9, "checks": 85, "shown": 85, "changed": 1, "into": 85, "out": 0}]}});
+        let r = parse_ranking(&v);
+        assert_eq!(r.value.map(|x| (x.gain, x.today, x.checks, x.sessions, x.differed)), Some((Band { mean: 0.23, lo: 0.1, hi: 0.46 }, 0.55, 84.0, 6.0, 5.0)));
+        assert_eq!(
+            (r.since_ms, r.cumulative.len(), r.cumulative[1]),
+            (Some(1_796_949_818_946.0), 2, Cumulative { ms: 1_796_951_045_979.0, n: 9.0, v: 3.0, lo: 1.0, hi: 5.0 })
+        );
+        assert_eq!((r.weeks[0].checks, r.weeks[0].learned, r.weeks[0].used.hi, r.weeks[0].today.mean), (87.0, 0.0, 1.37, 0.62));
+        assert_eq!(r.factors, vec![Factor { name: "ln_w".into(), today: 0.42, learned: -0.91, sd: 0.4, step: 0.42 }]);
+        let c = &r.checks[0];
+        assert_eq!((c.check.as_str(), c.budget, c.moved, c.members.len()), ("a805", 10200.0, true, 2));
+        assert_eq!((c.members[0].role, c.members[0].grade, c.members[0].changed, c.members[0].in_learned), (1, 2, true, true));
+        assert_eq!(
+            (c.members[1].role, c.members[1].grade, c.members[1].in_today, c.members[1].in_learned),
+            (u8::MAX, 0, true, false),
+            "out of range: the largest; null: 0"
+        );
+        assert_eq!((r.lessons[0].today, r.lessons[0].learned, r.lessons[0].into, r.lessons[0].out), (141.4, 1.9, 85.0, 0.0));
+
+        let none = serde_json::json!({"collective": "team", "ranking": null, "view": {"value": null, "since_ms": null, "cumulative": [], "weeks": [], "factors": [], "checks": [], "lessons": []}});
+        assert_eq!(parse_ranking(&none), RankingView::default());
+        assert_eq!(parse_ranking(&Value::Null), RankingView::default(), "no answer yet, or an older server");
     }
 }

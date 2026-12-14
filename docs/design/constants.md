@@ -186,6 +186,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 | File | Name | Value | Runaway it stops |
 |---|---|---|---|
+| `borg/src/harness/claude.rs` | `TOOL_CHARS` | 200 chars | A tool call's input filling its line of the turn so far (a command with a heredoc) |
 | `borg/src/harness/mod.rs` | `STOP_TIMEOUT_S` | 90 s | A stuck stop holding the engineer's turn: Claude Code's and Codex's Stop hook `timeout`, opencode's stop budget |
 | `borg/src/harness/mod.rs` | `DEFAULT_STOP_BUDGET` | 60 s | A hook installed with no `timeout` on an older Claude Code being cut off (Claude Code's old default) |
 | `borg/src/harness/mod.rs` | `CONTEXT_GUARD` | the stricter of claude.rs and codex.rs `CONTEXT_CHARS` (10,000) | One event filling the model's context on a harness with no limit of its own (omp, opencode) |
@@ -284,6 +285,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 |---|---|---|---|
 | `borg/src/clock.rs` | `DAY_MS` | 24 h | A unit. Every "a day" or "a week" in borg is a multiple of it |
 | `borg-web/ui/src/util.rs` | `DAY_MS`, `DAY_S` | 24 h | clock.rs `DAY_MS` (the page is a wasm workspace of its own) |
+| `borg/src/stats.rs`, `borg-mesh/src/invite.rs` | `DAY` | 24 h | clock.rs `DAY_MS`, the tests' unit |
 | `borg-web/ui/src/model.rs` | `WINDOW_MS` | 7 days | msg.rs `TTL_MS`: the window `/api/mesh` serves, and so what the Cube keeps |
 | `borg-web/ui/src/views/cube.rs` | `CATCHUP_MS`, `HEAD_STEP` | 8 h, 1/2000 of a week | `CATCHUP_S` × the fastest of `RATES`; the playhead's step, a fraction of a pixel of the timeline |
 | `borg-web/ui/src/interior.rs` | `ALCOVE_SPILL`, `NODE_SPILL` | 1.55, 4/π | The one glow a lesson's light spills, for the faces that spill none: an alcove's slit's own and its back's (0.55 of it), a node's side the sides a turning camera sees on average |
@@ -359,6 +361,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/select/policy.rs` | `PROBIT` | π/8 | The probit approximation's scale, E[σ(η)] ≈ σ(μ / √(1 + π σ² / 8)) (MacKay 1992) |
 | `borg/src/glmm.rs` | `TOL`, `EB_TOL` | 10⁻⁸, 10⁻⁴ | Newton's and EM's convergence |
 | `borg/src/glmm.rs` | `HALF_LIVES` | none, 64, 32, 16, 8 sessions | A doubling grid; a tie goes to the longer |
+| `borg/src/wording_replay.rs` | `RESAMPLES`, `SEED` | 10,000; 1 | The bootstrap's resamples and seed, pre-registered; borg web's ranking view reuses them for its weeks and running sum (rank_view.rs) |
 | `borg/src/rank.rs` | `MEANS` | 1 on the four ln terms, 0 on the rest | The ranking's prior means, at which the order is today's fill exactly (rank.rs `anchored`); each feature's prior sd is `PRIOR_SD`, fixed (I3's prior sd; I3 centred its priors on 0) |
 | `borg/src/rank.rs` | `REVERT_SESSIONS` | 4 sessions | The monitor reverts a store only with this many sessions whose logged − today is not 0: a resample misses all of k such sessions with chance about e^−k, so a session bootstrap resolves its 2.5% upper tail from k = ⌈ln 40⌉ = 4; with fewer its interval is as narrow as the few sessions make it (width 0 for one) |
 | `borg/src/select/policy.rs` | `POOL_STEPS` | −2 to 2 | A √2 grid of pool budgets around the baseline |
@@ -383,7 +386,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/ope.rs` | `SEED` | `0x006f_7065` | The bootstrap's seed, fixed so a run is deterministic (select/replay.rs's too) |
 | `borg/src/memory_export.rs` | `beta_cf`'s `TINY`, `EPS`, `MAX_TERMS` | 10⁻³⁰⁰, 10⁻¹⁵, 10,000 terms | The incomplete Beta's continued fraction (Lentz's method): `TINY` keeps a denominator off zero, `EPS` is double precision, and the fraction needs about √max(a, b) terms, so `MAX_TERMS` covers beliefs of millions of outcomes and is never the stop |
 | `borg/src/memory_export.rs` | `beta_quantile`'s halvings | 60 | Bisection on the monotone Beta CDF over [0, 1]: 60 halvings place the quantile within 2⁻⁶⁰ of the root, finer than the 4 decimals the export shows |
-| `borg/src/top.rs`, `borg/src/select/replay.rs`, `borg/src/judge_length.rs` | `Z95` | 1.96 | The normal quantile of a 95% interval: for the estimates the monitoring shows, to join two collectives' bootstrap intervals in the pooled readout (a difference beyond √(se₁² + se₂²) × 1.96 is read per collective), and for the Wilson interval of the judge's answered share per prompt-size step |
+| `borg/src/top.rs`, `borg/src/select/replay.rs`, `borg/src/judge_length.rs`, `borg-web/ui/src/views/ranking.rs` | `Z95` | 1.96 | The normal quantile of a 95% interval: for the estimates the monitoring shows, to join two collectives' bootstrap intervals in the pooled readout (a difference beyond √(se₁² + se₂²) × 1.96 is read per collective), and for the Wilson interval of the judge's answered share per prompt-size step |
 | `borg-trace/src/lib.rs` | `CHARS_PER_TOKEN` | 4 | The usual rule of thumb for English text and code; an estimate, never a bound (borg-trace, whole.rs, `borg status`) |
 | `borg/src/vectors.rs` | `SEGMENT_BITS` | 11 | SeekStorm's own default for an index of this size; borg-search's seek.rs uses it |
 | `borg/src/attention.rs` | `MIN_ALPHA`, `WINDOW`, `EXPLORE` | 0.001, 200 checks, 1 in 10 | The attention cut's floor (999 labels before it moves while the fixed rule misses none), drift window and exploration rate; used only under `BORG_STOP_ATTENTION=on` |
@@ -450,6 +453,12 @@ later value would be compared against.
 | `borg/src/presence.rs` | `IDLE_MS` | 30 min | A session without a hook this long shows as idle; nothing paces, prunes or decides by it |
 | `borg/src/presence.rs` | `FILES`, `PROMPT_CHARS` | 3 files, 100 chars | A presence record's recent files and prompt |
 | `borg/src/top.rs` | `RECENT` | 5 | Messages `borg top` lists |
+| `borg/src/rank_view.rs` | `CHECKS`, `SEEN` | 40 checks, 3 checks | The newest learned-filled checks borg web's ranking view lists with both orders, and the fewest of them a lesson is seen at for its mean places (one or two give that check's place, not how the order treats it) |
+| `borg-web/ui/src/views/ranking.rs` | `MOVES_SHOWN` | 8 lessons | Each of the moved-up and moved-down lists of the ranking section |
+| `borg-web/ui/src/views/ranking.rs` | `START_W`, `TIME_H`, `SLOPE_H`, `FACTOR_ROW`, `PLACES_H` | 560, 230, 560, 40, 380 px | The ranking section's chart sizes: a chart's width before its box is measured, the two time charts' height, the one-check chart's, a factor row's, the place scatter's tallest |
+| `borg-web/ui/src/views/ranking.rs` | `BLOCK_W`, `LABEL_ROOM`, `LABEL_BELOW`, `CHAR_W`, `LABEL_MIN` | 18, 26, 20, 6.2, 110 px | The one-check chart: a lesson block's width, a two-line label's room and its reach below its row, a character's width to cut a question, and the least room beside the chart before labels give way to the tooltip |
+| `borg-web/ui/src/views/ranking.rs` | `HOVER_PX`, `AXIS_GAP` | 7 px, 48 px | A hover takes the nearest line within this; date labels on a time axis keep this far apart |
+| `borg-web/ui/src/views/ranking.rs` | `TIP_W`, `TIP_GAP` | 360 px, 14 px | The ranking section's hover tip at its widest and its gap from the pointer |
 | `borg/src/top.rs` | `MESSAGE_CHARS` | 120 chars | One message line on `borg top`'s printed screen; `borg inbox --show` prints the whole text |
 | `borg/src/top.rs` | `LABEL_CHARS` | 36 chars | A drone's label (name, repo, harness) in `borg top`'s printed table: a name, a repo and a harness of common length |
 | `borg/src/top_live.rs` | `LABEL` | 34 chars | The same label in the live screen's table, two narrower for its columns |
@@ -508,7 +517,7 @@ later value would be compared against.
 |---|---|---|---|
 | `borg-eval/src/preempt.rs` | `EXPERT_TIMEOUT_S`, `PLAN_CHARS` | 300 s, 24,000 chars | The preempt eval's expert broker and the plan it hands over |
 | `borg-eval/src/capture_judge.rs` | `SHOWN`, `LINE_CHARS` | 20, 200 chars | The capture-judge eval's listed model misses per side and the characters of each |
-| `borg-search/src/bin/hs.rs`, `hs-bm25.rs`, `hs-facets.rs` | `TOP` | 20 | Hybrid-search runs |
+| `borg-search/src/bin/hs.rs`, `borg-search/src/bin/hs-bm25.rs`, `borg-search/src/bin/hs-facets.rs` | `TOP` | 20 | Hybrid-search runs |
 | `borg-search/src/bin/hs-vectors.rs` | `SHORT`, `WIDE`, `VECTOR_TOP` | 20, 30, 60 | Vector shortlist arms |
 | `borg-search/src/bin/hs-whole.rs` | `BM25_N` | 30 | Whole-pool arms |
 | `borg-search/src/seek.rs` | `CHUNK` | 1,000 | Model2Vec's chunk size, SeekStorm's README example |
@@ -539,7 +548,7 @@ labelled.
 | 10⁻⁹ | select/replay.rs `CLAMP` (guard), `COIN` and `SAME` (method) | A probability kept off 0 and 1; a prediction that is 1/2; two recalls that are equal |
 | 300 and 30 | select/replay.rs `READOUT_UNITS`, `READOUT_SESSIONS`; `TEST_CHECKS`, `TEST_SESSIONS` (method) | The online readout's labelled units and sessions; the question-count test's checks (in `TEST_MIN_SESSIONS` 15 sessions) and sessions |
 | 5 | select/policy.rs `ROUTE_LABELS_MIN` (guard, labels); conscience.rs `EARLY_CAP` (baseline, lessons) | A route's labels before its residual counts; an early delivery's lessons |
-| 1.96 | top.rs, select/replay.rs and judge_length.rs `Z95` (method) | Defined three times: the same 95% normal quantile |
+| 1.96 | top.rs, select/replay.rs, judge_length.rs and borg-web ui ranking.rs `Z95` (method) | Defined four times: the same 95% normal quantile |
 | 0.6 and 0.8 | queen.rs `STATED` and `DUPLICATE`; conscience.rs `STRONG` and `BLOCK` | Same value, different bars |
 | Shortlist sizes | vectors.rs `SHORTLIST` 30; borg-search `SHORT` 20, `TOP` 20, `BM25_N` 30 | Production is baseline, the binaries are experiment |
 | codex hook timeouts | harness/codex.rs `TIMEOUTS`, `adapters/codex/smoke.sh` | The smoke test checks what install writes |

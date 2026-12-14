@@ -342,9 +342,12 @@ evidence ages out of the newest 256 sessions the refit reads, the learned order 
 that arrive by an import or a move start with no effect of their own and rank on what they are. Borg
 refits it at every session end, in the background; an erase deletes it until the next one. It forgets
 older sessions when that predicts better, so after a large import the order follows the new sessions'
-verdicts quickly. `borg status` (the `ranking` line) and the Conscience tab of `borg web` show which
-order is in use and why, how far it moved, how often it changed a pool, and that value; `borg debug
-ope --store DIR` values a model offline, out of sample.
+verdicts quickly. `borg status` (the `ranking` line) shows which order is in use and why, and its value.
+The Conscience tab of `borg web` draws it ("How the list is ordered"): its value against today's order
+and the extra changes to the work since it took over, both with their intervals; changes per check by
+week since the log began; one recent check's two lists side by side, each lesson as tall as its tokens;
+what each factor counts for in today's order and in the learned one; and every lesson's place in both.
+`borg debug ope --store DIR` values a model offline, out of sample.
 
 **Outcomes and belief.** Every delivery is logged with the check that routed it and its probability,
 and what followed (changed, ignored, corrected anyway, vetoed, regretted, tested) moves the lesson's

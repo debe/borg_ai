@@ -1,7 +1,8 @@
 //! The borg web page: the collective's knowledge and what it did, live. Data comes from borg-web's
 //! JSON API; a server-sent event stream names the views whose files changed, and only those are
-//! fetched again. Tabs follow the URL hash, so a view can be linked. A banner over the tabs says when
-//! borg itself has news: a newer release, or a member on another mesh protocol (banner.rs).
+//! fetched again. Tabs follow the URL hash, so a view can be linked (`#conscience/list-order`: a tab at
+//! one of its sections). A banner over the tabs says when borg itself has news: a newer release, or a
+//! member on another mesh protocol (banner.rs).
 
 mod api;
 mod banner;
@@ -41,19 +42,42 @@ const TABS: [(&str, &str); 11] = [
     ("handoffs", "Hand-offs"),
 ];
 
-fn tab_now() -> String {
-    let h = location_hash().unwrap_or_default();
-    if TABS.iter().any(|(k, _)| *k == h) { h } else { "overview".into() }
+/// The tab the hash names and the section in it (`#conscience/list-order`), if any.
+fn route() -> (String, Option<String>) {
+    route_of(&location_hash().unwrap_or_default())
+}
+
+/// `route` of a hash (without its `#`): an unknown tab is the Overview, without a section.
+fn route_of(h: &str) -> (String, Option<String>) {
+    let (tab, section) = h.split_once('/').map_or((h, None), |(t, s)| (t, Some(s.to_string())));
+    if TABS.iter().any(|(k, _)| *k == tab) { (tab.to_string(), section) } else { ("overview".into(), None) }
+}
+
+/// Scrolls the hash's section into view once the tab has rendered it.
+fn show_section(section: Option<String>) {
+    let Some(id) = section.filter(|s| !s.is_empty()) else { return };
+    request_animation_frame(move || {
+        if let Some(el) = document().get_element_by_id(&id) {
+            el.scroll_into_view();
+        }
+    });
 }
 
 #[component]
 fn App() -> impl IntoView {
     let d = api::provide();
-    let tab = RwSignal::new(tab_now());
+    let (first, section) = route();
+    let tab = RwSignal::new(first);
+    show_section(section);
     // A new tab closes the lesson drawer.
     let _route = window_event_listener(leptos::ev::hashchange, move |_| {
-        tab.set(tab_now());
+        let (now, section) = route();
+        // A section of the open tab only scrolls: the tab is not drawn again.
+        if tab.get_untracked() != now {
+            tab.set(now);
+        }
         d.open.set(None);
+        show_section(section);
     });
     let working = move || d.drones.with(|ds| ds.iter().filter(|x| x.state == "working").count());
 
@@ -105,4 +129,18 @@ fn App() -> impl IntoView {
 fn main() {
     console_error_panic_hook::set_once();
     leptos::mount::mount_to_body(App);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hash names a tab and, after a slash, a section in it; anything else opens the Overview.
+    #[test]
+    fn a_hash_names_a_tab_and_a_section() {
+        assert_eq!(route_of("conscience/list-order"), ("conscience".to_string(), Some("list-order".to_string())));
+        assert_eq!(route_of("conscience"), ("conscience".to_string(), None));
+        assert_eq!(route_of("nowhere/list-order"), ("overview".to_string(), None));
+        assert_eq!(route_of(""), ("overview".to_string(), None));
+    }
 }

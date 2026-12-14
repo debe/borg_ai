@@ -55,8 +55,8 @@ use crate::wording_replay::{RESAMPLES, bootstrap_with};
 
 /// The targets, in the order of every per-target array here.
 pub const TARGETS: [&str; 3] = ["logged", "today", "learned"];
-const LOGGED: usize = 0;
-const TODAY: usize = 1;
+pub(crate) const LOGGED: usize = 0;
+pub(crate) const TODAY: usize = 1;
 const LEARNED: usize = 2;
 
 /// Where a store's learned target comes from (module doc).
@@ -213,7 +213,7 @@ pub fn sets(c: &LoggedCheck, lessons: &[String], model: &RankModel) -> [Vec<usiz
 
 /// A target's sums at check `c` over its lessons `set` (`ipw_check`), and the weights 1/π of its shown
 /// randomised lessons. O(|set|).
-fn ipw(c: &LoggedCheck, set: &[usize]) -> (Sums, Vec<f64>) {
+pub(crate) fn ipw(c: &LoggedCheck, set: &[usize]) -> (Sums, Vec<f64>) {
     let mut s = Sums { n: set.len() as u32, ..Sums::default() };
     let mut randomised = Vec::new();
     for m in set.iter().filter_map(|&i| c.members.get(i)).filter(|m| m.role != NOT_SHOWN) {
@@ -315,7 +315,7 @@ impl StoreValue {
 
 /// Values the checks of `log` in `v`'s range that `keep` takes under `model` into `v` and `pool` (store
 /// number `at`). O(checks × n log n).
-fn value_log(log: &rank::Log, model: &RankModel, mut v: StoreValue, at: usize, pool: &mut Pool, keep: fn(&rank::LoggedCheck) -> bool) -> StoreValue {
+fn value_log(log: &rank::Log, model: &RankModel, mut v: StoreValue, at: usize, pool: &mut Pool, keep: impl Fn(&rank::LoggedCheck) -> bool) -> StoreValue {
     let since = v.since;
     let mut sessions: BTreeMap<u32, (f64, f64, f64)> = BTreeMap::new();
     let mut totals = [0.0; 3];
@@ -402,7 +402,7 @@ fn summarize(stores: Vec<StoreValue>, pool: Pool, resamples: usize) -> Summary {
 
 /// Whether a learned order filled the check `c` (pools.rs `learned_rank`): the checks the monitor
 /// values.
-fn learned_filled(c: &rank::LoggedCheck) -> bool {
+pub(crate) fn learned_filled(c: &rank::LoggedCheck) -> bool {
     c.rank.as_deref().is_some_and(crate::pools::learned_rank)
 }
 
@@ -416,11 +416,21 @@ fn learned_filled(c: &rank::LoggedCheck) -> bool {
 /// status` and the web's Conscience tab, never computed there. O(checks × n log n).
 #[must_use]
 pub fn monitor(log: &rank::Log) -> Option<rank::Monitor> {
-    let since = log.checks.iter().filter(|c| learned_filled(c)).map(|c| c.ms).min()?;
+    monitor_from(log, 0)
+}
+
+/// `monitor` over the checks of the sessions from `first` on (an index into `Log::sessions`, oldest
+/// first): the refit's window (its newest `FIT_SESSIONS` sessions) read out of a log of every session,
+/// so the web's ranking view (rank_view.rs) shows the refit's very measure from its one read of the
+/// whole log. O(checks × n log n).
+#[must_use]
+pub(crate) fn monitor_from(log: &rank::Log, first: u32) -> Option<rank::Monitor> {
+    let keep = |c: &rank::LoggedCheck| c.session >= first && learned_filled(c);
+    let since = log.checks.iter().filter(|c| keep(c)).map(|c| c.ms).min()?;
     let prior = RankModel::prior();
     let info = ModelInfo::of(&prior, "prior", None);
     let mut pool = Pool::default();
-    let v = value_log(log, &prior, StoreValue::new(String::new(), Some(since), None, info), 0, &mut pool, learned_filled);
+    let v = value_log(log, &prior, StoreValue::new(String::new(), Some(since), None, info), 0, &mut pool, keep);
     let differed = pool.strata.iter().flatten().filter(|e| e.1 != 0.0).count() as u32;
     let s = summarize(vec![v], pool, RESAMPLES);
     let d = s.logged_minus_today?;
@@ -583,7 +593,7 @@ pub fn main(args: &[&str]) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // Not production code: tests may unwrap, expect and panic (docs/design/errors.md).
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -591,7 +601,7 @@ mod tests {
     use crate::memory::Rng;
     use crate::rank::{Logged, Member};
 
-    fn tmp(tag: &str) -> PathBuf {
+    pub(crate) fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("borg-rank-ope-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -610,7 +620,7 @@ mod tests {
 
     /// A pool line with the columns rank.rs `logged` reads.
     #[allow(clippy::too_many_arguments)]
-    fn line(
+    pub(crate) fn line(
         session: &str,
         check: &str,
         ms: i64,
@@ -639,13 +649,13 @@ mod tests {
         v.to_string()
     }
 
-    fn changed(session: &str, check: &str, lessons: &[&str]) -> String {
+    pub(crate) fn changed(session: &str, check: &str, lessons: &[&str]) -> String {
         serde_json::json!({"kind": crate::outcome::CHANGED, "session": session, "check": check, "lessons": lessons, "ms": 1, "repo": "r"}).to_string()
     }
 
     /// `hand_store`'s c1 at (`session`, `check`, `ms`): a check the learned order m1 filled, its logged
     /// set 3 changes per check below today's when C, E and B changed there.
-    fn learned_line(session: &str, check: &str, ms: i64) -> String {
+    pub(crate) fn learned_line(session: &str, check: &str, ms: i64) -> String {
         let mut c: serde_json::Value = serde_json::from_str(&line(
             session,
             check,
@@ -667,7 +677,7 @@ mod tests {
     }
 
     /// A model that puts lesson C first: today's coefficients, C's effect + 10.
-    fn c_first() -> RankModel {
+    pub(crate) fn c_first() -> RankModel {
         let mut m = RankModel { lessons: [("C".to_string(), 10.0)].into(), ..RankModel::prior() };
         m.hash = m.content_hash();
         m
@@ -910,11 +920,30 @@ mod tests {
                         tokens: (rng.next_u64() % 60) as usize,
                     };
                     let role = if i < 3 { 1 } else { (rng.next_u64() % 4) as u8 };
-                    Logged { lesson: (rng.next_u64() % 30) as u32, role, pi: if role == 1 { 1.0 } else { rng.unit() }, member, changed: rng.unit() < 0.2 }
+                    Logged {
+                        lesson: (rng.next_u64() % 30) as u32,
+                        role,
+                        pi: if role == 1 { 1.0 } else { rng.unit() },
+                        member,
+                        changed: rng.unit() < 0.2,
+                        grade: 0,
+                    }
                 })
                 .collect();
             let top = members.iter().map(|m| m.member.score).fold(0.0, f64::max);
-            let c = LoggedCheck { session: 0, check: "c".into(), ms: 0, rank: None, top, budget: 150, prefix: 3, members, fill: Vec::new(), today: Vec::new() };
+            let c = LoggedCheck {
+                session: 0,
+                check: "c".into(),
+                ms: 0,
+                rank: None,
+                top,
+                budget: 150,
+                prefix: 3,
+                members,
+                fill: Vec::new(),
+                today: Vec::new(),
+                moved: false,
+            };
             let s = sets(&c, &lessons, &prior);
             assert_eq!(s[TODAY], s[LEARNED]);
         }

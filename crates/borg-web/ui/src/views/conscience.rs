@@ -1,8 +1,9 @@
 //! Conscience: one page that answers a developer's questions, top-down. Is the conscience working (turn
-//! ends, checks, checks that did not finish)? Did the agent act on what borg said? What does it cost?
-//! Which lessons matter? How are lessons picked, and is the learned policy safe? The statistical
-//! internals sit last, folded, for the author. Every card names its question, its unit, how to read it
-//! (hover help) and, in the help only, its raw names (stats.rs kinds, borg top.rs `Selection`).
+//! ends, checks, checks that did not finish)? How does each check order its list (views/ranking.rs)?
+//! Did the agent act on what borg said? What does it cost? Which lessons matter? How are lessons
+//! picked, and is the learned policy safe? The statistical internals sit last, folded, for the author.
+//! Every card names its question, its unit, how to read it (hover help) and, in the help only, its raw
+//! names (stats.rs kinds, borg top.rs `Selection`).
 
 use std::collections::BTreeMap;
 
@@ -12,6 +13,7 @@ use crate::api::{Count, Estimate, Lesson, Selection, Totals, data};
 use crate::charts::{Donut, Help, Row, Series, StackBar, StackedChart, Tile};
 use crate::util::{ago, duration, num, pct, short_day, trunc, usd};
 use crate::views::overview::delta;
+use crate::views::ranking::{ListOrder, scroll_to_section};
 
 /// The judged placebos after which not now's fit rests mostly on its labels, for a server that names
 /// none (borg select/policy.rs `NOT_LEARNED_UNTIL`, next to `NOT_PRIOR`): display only.
@@ -167,6 +169,7 @@ pub fn Conscience() -> impl IntoView {
             "A judge model (at later checks and at session end) records whether the agent acted on each lesson."
         </p>
         <Working />
+        <ListOrder />
         <Landed />
         <Costs />
         <Lessons />
@@ -1278,53 +1281,6 @@ fn LessonSelection() -> impl IntoView {
         }
         .into_any()
     };
-    let ranking = move || {
-        let Some(r) = sel.with(|s| s.ranking.clone()) else {
-            return view! { <p class="empty">"Today's order: no model yet. borg learn fits one at a session end once checks log their lists."</p> }.into_any();
-        };
-        let fit = format!("fit on {} sessions, {} changes of {} shown lessons ({} rows fit)", num(r.sessions), num(r.positives), num(r.shown), num(r.rows));
-        // The refit's measured value of the orders that filled the pools (borg rank.rs `RankModel::value`).
-        let value = match &r.value {
-            Some(v) => format!(
-                "Learned orders against today's on their checks of the newest {} sessions: {:+.2} [{:+.2}, {:+.2}] changes per check over {} checks.",
-                num(r.sessions),
-                v.mean,
-                v.lo,
-                v.hi,
-                num(v.n)
-            ),
-            None => "Its value against today's order is measured at the refit after a learned order first fills a list.".into(),
-        };
-        if !r.learned {
-            // The reason borg top.rs `today_because` gives; a revert's already holds the value.
-            let why = r.because.clone().unwrap_or_else(|| "no learned order in use".into());
-            let value = (r.value.is_some() && !r.reverted).then(|| view! { <p class="how">{value.clone()}</p> });
-            return view! {
-                <p class="how"><b>"Today's order"</b>{format!(": {why} · {fit}")}</p>
-                {value}
-            }
-            .into_any();
-        }
-        let half = r.half_life.map_or("no forgetting".to_string(), |h| format!("half-life {} sessions", num(h)));
-        let moved = bar(
-            "list start moved".into(),
-            ratio(r.differs, r.checks),
-            pct(r.differs, r.checks),
-            format!(
-                "Of {} checks the learned order filled in all, {} put other lessons in the list's start than today's order would (raw: ranking differs / checks)",
-                num(r.checks),
-                num(r.differs)
-            ),
-            "var(--c-sky)",
-        );
-        view! {
-            <p class="how"><b>"Learned"</b>{format!(" from this collective's outcomes · {} of {} factors moved off today's · {half} · {fit}", num(r.moved), num(r.features))}</p>
-            {moved}
-            <p class="how">{value}</p>
-        }
-        .into_any()
-    };
-
     let measured = move || sel.with(|s| s.checks > 0.0);
     let state = move || {
         let s = sel.get();
@@ -1384,11 +1340,7 @@ fn LessonSelection() -> impl IntoView {
                             "Of the lessons the model found relevant (graded 2–3) for the first time in a session, those in the bottom half of the list (where a smaller list would have dropped them), by cause. (raw: misses low / positives, causes)",
                         )}
                         {misses}
-                        {sub_head(
-                            "How the list is ordered",
-                            "The order each check fills its list in. Today's: word match × weight × trust. Borg learns its own per collective from which shown lessons changed the work, anchored on today's, and uses it once it has a change to learn from. Where the lists it filled measure worse than today's order would have on the same random draws, today's order comes back while that evidence stays in the sessions the fit reads (at least 4 sessions that differ, so one unlucky draw does not decide). The checks count is all time; the value reads the learned lists of those sessions only. (raw: ranking learned, because, reverted, half_life, moved / features, sessions, shown, rows, positives, converged, checks, differs, value: logged − today over the learned-filled checks)",
-                        )}
-                        {ranking}
+                        <p class="how">"The order each check fills its list in: "<a href="#conscience/list-order" on:click=|_| scroll_to_section()>"How the list is ordered"</a>", above."</p>
                     </div>
                 </section>
                 <Diagnostics />

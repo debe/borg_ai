@@ -76,7 +76,7 @@ async fn an_ask_shows_with_who_could_take_it() {
     std::fs::write(presence::remote_path(&home), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let mind = Mind { name: "corp".into(), home: home.clone(), share: Share::Team };
-    let app = Arc::new(App { minds: vec![mind], first: "corp".into(), cwd: String::new(), stop });
+    let app = Arc::new(App { minds: vec![mind], first: "corp".into(), cwd: String::new(), stop, ranking: Default::default() });
 
     let (status, v) = get(app.clone(), "/api/handoffs?c=corp").await;
     assert_eq!(status, StatusCode::OK);

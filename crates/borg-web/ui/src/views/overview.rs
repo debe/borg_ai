@@ -9,6 +9,7 @@ use crate::api::{Stats, data};
 use crate::charts::{Funnel, Row, Series, StackedChart, Tile};
 use crate::feed::FeedList;
 use crate::util::{DAY_MS, kind, long_day, now_ms, num, pct, short_day, trunc, usd, who};
+use crate::views::ranking::{Load, headline};
 
 /// Change of the last 7 days against the 7 before, or None without a base.
 pub fn delta(s: &Stats, f: impl Fn(&crate::api::Totals) -> f64) -> Option<f64> {
@@ -186,6 +187,8 @@ pub fn Overview() -> impl IntoView {
             format!("{} questions", num(t.n("block_n")))
         }
     };
+    let ranking = d.source("ranking");
+    let list_order = move || d.ranking.with(|v| headline(v, Load::of(ranking, d.collective)));
     let funnel = Signal::derive(move || {
         let t = t();
         vec![
@@ -239,6 +242,12 @@ pub fn Overview() -> impl IntoView {
             <Tile label="Queen" value=Signal::derive(move || num(d.queen.with(|q| q.iter().filter(|e| e.state() == "open").count()) as f64))
                 sub=Signal::derive(move || format!("open · {} answered", d.queen.with(|q| q.iter().filter(|e| e.state() == "answered").count())))
                 color="var(--c-violet)" />
+            // The list order's headline, linked to its section on the Conscience tab.
+            <a class="tile-link" href="#conscience/list-order">
+                <Tile label="List order" value=Signal::derive(move || list_order().0) sub=Signal::derive(move || list_order().1)
+                    help="The order each check fills its list of lessons in: the collective's learned order, with its changes to the work per check against today's order on the same checks, or today's order (word match × weight × trust) and why. Click for the charts. (raw: /api/ranking ranking, view value)"
+                    color="var(--r-learned)" />
+            </a>
             <Tile label="Cost" value=Signal::derive(move || usd(t().usd))
                 sub=Signal::derive(move || format!("{} in the last 7 days", st.with(|s| usd(s.last(7).usd))))
                 spark=Signal::derive(move || st.with(|s| s.days.iter().rev().take(30).rev().map(|d| d.t.usd).collect::<Vec<_>>()))

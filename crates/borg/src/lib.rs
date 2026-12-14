@@ -55,6 +55,7 @@ pub mod protocol;
 pub mod queen;
 pub mod rank;
 pub(crate) mod rank_ope;
+pub mod rank_view;
 pub mod reach;
 pub mod reexec;
 pub mod review_fix;

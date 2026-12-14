@@ -16,7 +16,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -27,7 +28,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use borg::collective::{self, Route, Share};
 use borg::names::Book;
-use borg::{absorb, conscience, install, learn, memory, memory_export, msg, outcome, presence, protocol, stats, top, update};
+use borg::{absorb, conscience, install, learn, memory, memory_export, msg, outcome, presence, protocol, rank_view, stats, top, update};
 use futures_util::StreamExt;
 
 pub mod learning;
@@ -54,6 +55,69 @@ pub struct App {
     pub cwd: String,
     /// Turns true on Ctrl-C. Event streams end on it, else graceful shutdown waits for every open page.
     pub stop: tokio::sync::watch::Receiver<bool>,
+    /// `/api/ranking`'s views, each kept until the files it reads change (`RankingCache`).
+    pub ranking: RankingCache,
+}
+
+/// What `/api/ranking` serves of one collective: its ranking as `/api/select` serves it (borg top.rs
+/// `ranking`; `refused` says why a model file is refused, as `Selection::ranking_refused`) and the view
+/// of what the learned order does (borg rank_view.rs `view`).
+struct Ranked {
+    ranking: Option<top::Ranking>,
+    refused: Option<String>,
+    view: rank_view::RankView,
+}
+
+/// `/api/ranking`'s computed views per collective, each with the stamps of the files it read
+/// (`watched`'s `RANKING`): a GET recomputes only once one of them changed, since one view reads the
+/// whole pool log (a few hundred ms on a big store) while the page refetches it on every change event
+/// naming `ranking`. A view that fails to compute is not kept: the next GET tries again. One GET per
+/// collective computes at a time; the others wait for it and serve what it kept while the files are
+/// unchanged. The stamps are taken before the read, so a kept view is never staler than its stamps.
+#[derive(Default)]
+pub struct RankingCache {
+    by: Mutex<HashMap<String, (Stamps, Arc<Ranked>)>>,
+    /// Per collective, the lock the GET that computes its view holds.
+    computing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    computed: AtomicU64,
+}
+
+impl RankingCache {
+    /// How many views were computed, not served from the cache: what the tests read after GETs.
+    pub fn computed(&self) -> u64 {
+        self.computed.load(Ordering::Relaxed)
+    }
+
+    /// The kept view of the collective `name`, while it was computed from files with these `stamps`.
+    fn kept(&self, name: &str, stamps: &Stamps) -> Option<Arc<Ranked>> {
+        self.by.lock().unwrap_or_else(PoisonError::into_inner).get(name).filter(|(s, _)| s == stamps).map(|(_, r)| Arc::clone(r))
+    }
+
+    /// The view of the collective `m`: the kept one while the files it read are unchanged, else computed
+    /// and kept, by one GET at a time per collective. A poisoned lock (a panic while held) is taken over:
+    /// the map holds whole entries only, and the compute lock guards no data.
+    fn get(&self, m: &Mind) -> Result<Arc<Ranked>, borg::rank::RankError> {
+        if let Some(r) = self.kept(&m.name, &stamps_of(&m.home, RANKING)) {
+            return Ok(r);
+        }
+        let gate = Arc::clone(self.computing.lock().unwrap_or_else(PoisonError::into_inner).entry(m.name.clone()).or_default());
+        let _one = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        // Stamped again under the lock: a GET that waited serves what the one before it kept.
+        let stamps = stamps_of(&m.home, RANKING);
+        if let Some(r) = self.kept(&m.name, &stamps) {
+            return Ok(r);
+        }
+        // The fold of the pool log `borg status` reads beside the store (as top.rs `selection`).
+        let misses = Some(borg::pools::misses(&m.home)).filter(|x| x.checks > 0);
+        let (ranking, refused) = match top::ranking(&m.home, misses.as_ref()) {
+            Ok(r) => (r, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let ranked = Arc::new(Ranked { ranking, refused, view: rank_view::view(&m.home)? });
+        self.computed.fetch_add(1, Ordering::Relaxed);
+        self.by.lock().unwrap_or_else(PoisonError::into_inner).insert(m.name.clone(), (stamps, Arc::clone(&ranked)));
+        Ok(ranked)
+    }
 }
 
 impl App {
@@ -160,8 +224,8 @@ fn series(buckets: &[stats::Bucket], first: &str, last: &str) -> Vec<Value> {
 /// Runs a handler's store work off the runtime's workers: reading the statistics, the facts or the judge
 /// lengths may save them under the store's write fence and so wait for an erase (stats.rs `backfill`,
 /// facts.rs `load`, `judge_length::counts`: borg fence.rs `WRITER_WAIT`), and the other requests go
-/// on meanwhile. `stats_of`, `feed`, `lessons`, `memory_of`, `queen`, `select_of` and `learning_of` run
-/// through it; `publish` runs its rounds the same way.
+/// on meanwhile. `stats_of`, `feed`, `lessons`, `memory_of`, `queen`, `select_of`, `ranking_of` and
+/// `learning_of` run through it; `publish` runs its rounds the same way.
 async fn off_workers(f: impl FnOnce() -> Response + Send + 'static) -> Response {
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("borg web: {e}")).into_response())
 }
@@ -610,6 +674,36 @@ async fn select_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Respon
     .await
 }
 
+/// The body of `/api/ranking`.
+#[derive(Serialize)]
+struct RankingBody<'a> {
+    collective: &'a str,
+    ranking: Option<&'a top::Ranking>,
+    /// Why the store's model file is refused (`Selection::ranking_refused`); `ranking` is null then.
+    ranking_refused: Option<&'a str>,
+    view: &'a rank_view::RankView,
+}
+
+/// The collective's learned pool order: its ranking exactly as `/api/select` serves it (borg top.rs
+/// `Ranking`; null without a model file or for one refused, whose reason `ranking_refused` holds as
+/// `/api/select`'s does), and what the order does (borg
+/// rank_view.rs `RankView`: the live value against today's order, its running sum, every week of the
+/// pool log, the factors, the newest checks it filled and how it moved their lessons). Lessons are
+/// named by id; the page reads their questions from `/api/lessons`. Kept per collective until the files
+/// it reads change (`RankingCache`).
+async fn ranking_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
+    off_workers(move || {
+        let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
+        match app.ranking.get(m) {
+            Ok(r) => {
+                Json(RankingBody { collective: &m.name, ranking: r.ranking.as_ref(), ranking_refused: r.refused.as_deref(), view: &r.view }).into_response()
+            }
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("borg web: the ranking view: {e}")).into_response(),
+        }
+    })
+    .await
+}
+
 /// Whether learning works in the collective, week by week (learning.rs), backfilled from its logs.
 async fn learning_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
     off_workers(move || {
@@ -623,8 +717,9 @@ async fn learning_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Resp
 /// `protocol`), the last release check (`latest`, `checked_ms`, `error`; all null before the first) and
 /// whether its release is newer (`update`, false while `check` is off: `BORG_UPDATE_CHECK=off`), then
 /// the members this node knows of. Each member has its `key`, its `engineer` when known (by name,
-/// names.rs) and `name` (the engineer, else its short key), `host` (its machine, else its short key), `borg` (null: older than 0.7, it sent none), the `protocol` its last
-/// session agreed on, `syncs` (false: nothing syncs with it, it speaks a protocol this node does not)
+/// names.rs) and `name` (the engineer, else its short key), `host` (its machine, else its short key),
+/// `borg` (null: older than 0.7, it sent none), the `protocol` its last session agreed on, `syncs`
+/// (false: nothing syncs with it, it speaks a protocol this node does not)
 /// and `note`: what it misses on an older protocol (protocol.rs `NOTES`), or why nothing syncs; null
 /// on this node's footing. A member that has not carried an erase (forget.rs `uncarried`: its last
 /// session ran on a protocol older than protocol.rs `ERASES`) has it in its `note` too, which the page's
@@ -724,6 +819,10 @@ fn mtime(m: &std::fs::Metadata) -> u128 {
     m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
 }
 
+/// Protocol: the ranking view's name (`ranking_of`), its key in `watched` and `RankingCache`, and the
+/// name the change stream sends the page.
+const RANKING: &str = "ranking";
+
 /// The views of the page and the store files each depends on.
 fn watched(home: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
     vec![
@@ -751,6 +850,10 @@ fn watched(home: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
         // log its miss causes fold (borg pools.rs); the store's ranking the view shows (borg top.rs
         // `ranking`), written by a refit after the summary and deleted by an erase.
         ("select", vec![home.join(borg::select::summary::CACHE), home.join("outcomes.jsonl"), borg::pools::path(home), borg::rank::path(home)]),
+        // The learned order's view (borg rank_view.rs): the pool log, the verdicts it joins, the model,
+        // and the lessons and the engineers' corrections that cost a pool line logged without its
+        // members' tokens (borg rank.rs `Costs`), which decide both orders' take sets.
+        (RANKING, vec![borg::pools::path(home), home.join("outcomes.jsonl"), borg::rank::path(home), home.join("lessons.jsonl"), home.join("episodes.jsonl")]),
         // The Cube (mesh.rs): the messages, who was shown them and the hand-offs, the lessons and who
         // stamped them, the absorbs, this node's sessions, the drones and its links. Not the stats event
         // log, which changes on every hook and moves none of it.
@@ -775,11 +878,19 @@ fn watched(home: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
     ]
 }
 
+/// The stamps of one view's files (`stamp` of each, in `watched`'s order).
+type Stamps = Vec<Vec<(u64, u128)>>;
+
 /// Per view, the stamps of the files it depends on: a view changed when its stamps did.
-type Fingerprint = Vec<(&'static str, Vec<Vec<(u64, u128)>>)>;
+type Fingerprint = Vec<(&'static str, Stamps)>;
 
 fn fingerprint(home: &Path) -> Fingerprint {
     watched(home).into_iter().map(|(view, paths)| (view, paths.iter().map(|p| stamp(p)).collect())).collect()
+}
+
+/// The stamps of the files the view `view` depends on (`watched`); empty for no such view.
+fn stamps_of(home: &Path, view: &str) -> Stamps {
+    watched(home).into_iter().find(|(v, _)| *v == view).map(|(_, paths)| paths.iter().map(|p| stamp(p)).collect()).unwrap_or_default()
 }
 
 async fn events(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
@@ -835,6 +946,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/handoffs", get(handoffs))
         .route("/api/learning", get(learning_of))
         .route("/api/select", get(select_of))
+        .route("/api/ranking", get(ranking_of))
         .route("/api/update", get(update_of))
         .route("/api/mesh", get(mesh_of))
         .route("/api/events", get(events))
@@ -904,6 +1016,7 @@ mod tests {
             first: "quiet".into(),
             cwd: String::new(),
             stop: stopping,
+            ranking: RankingCache::default(),
         });
         let request = Request::builder().uri("/api/events?c=quiet").header(header::HOST, "127.0.0.1").body(Body::empty()).unwrap();
         let response = router(app).oneshot(request).await.unwrap();
@@ -1063,16 +1176,46 @@ mod tests {
         std::fs::write(home.join("outcomes.jsonl"), "{}\n").unwrap();
         let logged = fingerprint(&home);
         assert!(changed(&cached, &logged).contains(&"select"));
-        // The pool log its miss causes fold.
+        // The pool log its miss causes fold, which the ranking view reads too.
         std::fs::write(borg::pools::path(&home), "{}\n").unwrap();
         let pooled = fingerprint(&home);
-        assert_eq!(changed(&logged, &pooled), ["select"]);
+        assert_eq!(changed(&logged, &pooled), ["select", RANKING]);
         // The ranking a refit writes after the summary, and an erase deletes.
         std::fs::write(borg::rank::path(&home), "{}").unwrap();
         let ranked = fingerprint(&home);
-        assert_eq!(changed(&pooled, &ranked), ["select"]);
+        assert_eq!(changed(&pooled, &ranked), ["select", RANKING]);
         std::fs::remove_file(borg::rank::path(&home)).unwrap();
-        assert_eq!(changed(&ranked, &fingerprint(&home)), ["select"]);
+        assert_eq!(changed(&ranked, &fingerprint(&home)), ["select", RANKING]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The ranking view follows the pool log, the outcomes, the model, and the lessons and corrections
+    /// that cost old pool lines, and nothing else: the selection summary and the stats leave it alone;
+    /// `stamps_of` reads its own files' stamps.
+    #[test]
+    fn the_ranking_view_follows_the_pool_log_the_outcomes_and_the_model() {
+        let home = std::env::temp_dir().join(format!("borg-web-watch-ranking-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let has = |a: &Fingerprint, b: &Fingerprint| a.iter().zip(b).any(|(x, y)| x != y && x.0 == RANKING);
+        let mut last = fingerprint(&home);
+        for (file, moves) in [
+            (home.join(borg::select::summary::CACHE), false),
+            (home.join("stats.jsonl"), false),
+            (borg::pools::path(&home), true),
+            (home.join("outcomes.jsonl"), true),
+            (borg::rank::path(&home), true),
+            (home.join("lessons.jsonl"), true),
+            (home.join("episodes.jsonl"), true),
+        ] {
+            let before = stamps_of(&home, RANKING);
+            std::fs::write(&file, "{}\n").unwrap();
+            let now = fingerprint(&home);
+            assert_eq!(has(&now, &last), moves, "{}", file.display());
+            assert_eq!(stamps_of(&home, RANKING) != before, moves, "{}", file.display());
+            last = now;
+        }
+        assert!(stamps_of(&home, "no such view").is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 

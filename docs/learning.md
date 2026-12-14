@@ -201,8 +201,24 @@ reverted collective's pools fill in today's order, which the monitor does not re
 moves only as the learned-filled sessions age out of the newest 256. The first refit where those left
 no longer revert uses the learned order again; that can come before the last of them has aged out,
 once fewer than 4 remain or their interval reaches 0 (rank.rs module doc). Each refit counts a `rank_fit` event (`why`: `learned`, `reverted`
-or `today`); `borg status` and the Conscience tab show the order in use, why today's when it is, and
-the value. `borg debug ope --store` values a model offline, never on the checks it was fit on.
+or `today`); `borg status` shows the order in use, why today's when it is, and the value.
+`borg debug ope --store` values a model offline, never on the checks it was fit on.
+
+The Conscience tab of `borg web` draws the ranking live from the pool log (`/api/ranking`, borg
+rank_view.rs; recomputed when the pool log, the outcomes, the lessons, the corrections or the model change):
+- the value: logged − today over the checks a learned order filled in the newest 256 sessions, the
+  monitor's estimate, live rather than as of the last refit, with today's mean on those checks for the
+  share;
+- the extra changes to the work: the running sum of logged − today over every learned-filled check, with
+  a 95% session bootstrap, one point per session;
+- changes per check by week over the whole log, for the order that filled the pools and for today's
+  order on the same draws (one line before the learned order took over);
+- one check's two orders: the newest 40 checks a learned order filled, today's take set against the
+  logged one, each lesson as tall as its tokens, the lessons shown past the list included;
+- what each factor counts for: the change in ln(priority per token) one typical step (its sd over the
+  shown lessons of the newest 256 sessions) causes, today's (1 on word match, weight and trust, 0 on the
+  rest) against the learned coefficient with its 95% interval;
+- every lesson's mean place in both orders over those 40 checks, and the lessons that moved most.
 
 **Cues.** At the end of `borg learn`, one model call per new or reworded lesson writes ten short cues
 in the words of the work where it matters again (prompts, paths and commands, proposals,

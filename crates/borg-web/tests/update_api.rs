@@ -33,7 +33,7 @@ async fn the_update_view_names_the_release_and_the_members_by_version() {
     std::fs::create_dir_all(&home).unwrap();
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let mind = Mind { name: "corp".into(), home: home.clone(), share: Share::Team };
-    let app = Arc::new(App { minds: vec![mind], first: "corp".into(), cwd: String::new(), stop });
+    let app = Arc::new(App { minds: vec![mind], first: "corp".into(), cwd: String::new(), stop, ranking: Default::default() });
 
     // Nothing checked, no mesh: this borg alone.
     let (status, v) = get(app.clone(), "/api/update?c=corp").await;

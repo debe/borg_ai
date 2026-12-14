@@ -98,9 +98,30 @@ fn labelled(text: &str) -> Vec<&str> {
     out
 }
 
+/// The register's (file, constant) pairs: every file of a row with every constant it names, the file
+/// as the row spells it (relative to `crates/`).
+fn registered(reg: &str) -> std::collections::HashSet<(String, String)> {
+    let mut out = std::collections::HashSet::new();
+    for line in reg.lines().filter(|l| l.starts_with("| `")) {
+        let mut cells = line.trim_start_matches("| ").split(" | ");
+        let Some(files) = cells.next().and_then(ticked) else { continue };
+        // Every backticked item of the name cell: a row may name a file beside its constants
+        // (`VERSION`; `misses.json`).
+        let names: Vec<&str> = cells.next().map(|c| c.split('`').skip(1).step_by(2).collect()).unwrap_or_default();
+        for f in &files {
+            for n in &names {
+                out.insert(((*f).to_string(), (*n).to_string()));
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn every_kind_labelled_constant_is_in_the_register() {
-    let reg = register();
+    // Matched by file and name: a name another file's row registers (a `TIP_W` or a `Z95` of its own)
+    // must not let a new constant pass unregistered.
+    let reg = registered(&register());
     let mut files = Vec::new();
     for e in std::fs::read_dir(root().join("crates")).unwrap().flatten() {
         sources(&e.path().join("src"), &mut files);
@@ -110,8 +131,9 @@ fn every_kind_labelled_constant_is_in_the_register() {
     let mut missing = Vec::new();
     for f in &files {
         let text = std::fs::read_to_string(f).unwrap();
+        let rel = f.strip_prefix(root().join("crates")).unwrap_or(f).to_string_lossy().into_owned();
         for name in labelled(&text) {
-            if !reg.contains(&format!("`{name}`")) {
+            if !reg.contains(&(rel.clone(), name.to_string())) {
                 missing.push(format!("{} {name}", f.strip_prefix(root()).unwrap_or(f).display()));
             }
         }
@@ -126,4 +148,7 @@ fn the_checks_read_what_they_should() {
     assert!(has_word("const LABEL: usize", "LABEL") && !has_word("const LABEL_CHARS: usize", "LABEL"));
     let code = "/// Display: a label.\npub const LABEL: usize = 34;\n/// The port.\nconst PORT: u16 = 1;\n/// Guard: a cap.\n#[allow(x)]\npub(crate) const CAP: Duration = x;\n";
     assert_eq!(labelled(code), vec!["LABEL", "CAP"]);
+    let reg = registered("| `a/x.rs`, `a/y.rs` | `VERSION`; `f.json` | 1 | x |\n| `a/z.rs` | `TIP_W` | 1 | z |\n");
+    assert!(reg.contains(&("a/y.rs".into(), "VERSION".into())), "every file of a row, every backticked name");
+    assert!(!reg.contains(&("a/x.rs".into(), "TIP_W".into())), "a name registered for another file does not count");
 }

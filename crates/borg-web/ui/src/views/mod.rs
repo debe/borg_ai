@@ -8,4 +8,5 @@ pub mod learning;
 pub mod messages;
 pub mod overview;
 pub mod queen;
+pub mod ranking;
 pub mod steering;
