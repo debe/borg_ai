@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Release checks: formatting, lints, the workspace tests, the vectors build's tests and, when node 23.6+
-# or bun is installed, every adapter test file (the omp and opencode adapters', opencode's TUI plugin's,
-# the shared fold's and the adapter harnesses' conformance suite), then a publish dry run of every crate
-# (needs the network). Stops at the first failure.
+# Release checks: shell scripts portable to macOS (scripts/portable.sh), formatting, lints, the workspace
+# tests, the vectors build's tests and, when node 23.6+ or bun is installed, every adapter test file (the
+# omp and opencode adapters', opencode's TUI plugin's, the shared fold's and the adapter harnesses'
+# conformance suite), then a publish dry run of every crate (needs the network). Stops at the first
+# failure.
 #
 # usage: scripts/check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 step() { printf '\n==> %s\n' "$*"; }
+
+# First: a bash-4 builtin or a GNU-only flag fails macOS CI only after its build, so fail it here.
+step "shell scripts: nothing macOS (bash 3.2, BSD tools) lacks (scripts/portable.sh)"
+scripts/portable.sh
 
 step "cargo fmt --check"
 cargo fmt --all --check
@@ -62,14 +67,19 @@ BORG_TEST_BIN="$(cargo metadata --format-version 1 --no-deps | sed -E 's/.*"targ
 export BORG_TEST_BIN
 # Every adapter test file, found rather than listed, so a new one is never left out; one file at a time,
 # as each gives borg its budgets per call.
-mapfile -t adapter_tests < <(find adapters -name '*.test.ts' -not -path '*/node_modules/*' | sort)
+# A read loop, not mapfile: macOS runs bash 3.2, which has no mapfile.
+adapter_tests=()
+while IFS= read -r t; do adapter_tests+=("$t"); done < <(find adapters -name '*.test.ts' -not -path '*/node_modules/*' | sort)
 if command -v node >/dev/null 2>&1 && node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 23 || (a === 23 && b >= 6) ? 0 : 1)'; then
     step "adapter tests and the harness conformance suite (node --test): ${adapter_tests[*]}"
     node --test --test-concurrency=1 "${adapter_tests[@]}"
 elif command -v bun >/dev/null 2>&1; then
     # node is the gate's runner; bun runs what it can load: tui.test.ts needs node:module's
     # stripTypeScriptTypes, which bun lacks.
-    mapfile -t bun_tests < <(printf '%s\n' "${adapter_tests[@]}" | grep -v '/tui/tui\.test\.ts$')
+    bun_tests=()
+    for t in "${adapter_tests[@]}"; do
+        case $t in */tui/tui.test.ts) ;; *) bun_tests+=("$t") ;; esac
+    done
     step "adapter tests and the harness conformance suite (bun test, without tui.test.ts): ${bun_tests[*]}"
     bun test "${bun_tests[@]}"
 else

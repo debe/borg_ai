@@ -8,7 +8,9 @@ cd "$(dirname "$0")/../crates/borg-web/ui"
 
 # Sorted bytewise (LC_ALL=C): a locale's collation orders `views/cube.rs` and `views/cube/` differently, and
 # the hash must be the same on every machine.
-hash() { cat Cargo.toml Cargo.lock Trunk.toml index.html $(find src -name '*.rs' | LC_ALL=C sort) | sha256sum | cut -d' ' -f1; }
+# sha256sum is GNU's (macOS has it from 15 on); shasum -a 256 prints the same.
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } # portable: shasum fallback
+hash() { cat Cargo.toml Cargo.lock Trunk.toml index.html $(find src -name '*.rs' | LC_ALL=C sort) | sha256 | cut -d' ' -f1; }
 
 if [ "${1:-}" = "--check" ]; then
     if [ "$(hash)" != "$(cat ../dist/.source-hash 2>/dev/null)" ]; then

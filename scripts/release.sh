@@ -42,6 +42,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 info()  { echo "==> $*"; }
+# Edits FILE with sed's other arguments, through a temp file: GNU's and BSD's sed -i differ.
+edit() { local f=$1; shift; sed "$@" "$f" > "$f.tmp" && mv "$f.tmp" "$f"; }
 error() { echo "Error: $*" >&2; exit 1; }
 
 [[ -n "$VERSION" ]] || { usage >&2; exit 1; }
@@ -88,8 +90,10 @@ fi
 
 info "Setting the version to $VERSION"
 # The workspace version, which every crate inherits, and each "=X.Y.Z" pin on a workspace crate.
-sed -i "/^\[workspace.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"$VERSION\"/" Cargo.toml
-sed -i -E "s/(path = \"[^\"]*\", version = \")=[0-9]+\.[0-9]+\.[0-9]+\"/\1=$VERSION\"/" crates/*/Cargo.toml
+edit Cargo.toml "/^\[workspace.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"$VERSION\"/"
+for f in crates/*/Cargo.toml; do
+    edit "$f" -E "s/(path = \"[^\"]*\", version = \")=[0-9]+\.[0-9]+\.[0-9]+\"/\1=$VERSION\"/"
+done
 cargo update -w -q
 bad=$(cargo metadata --format-version 1 --no-deps | jq -r --arg v "$VERSION" \
     '.packages[] | select(.version != $v) | "\(.name) \(.version)"')
@@ -109,7 +113,7 @@ fi
 
 if [[ "$TAGGED" == false ]]; then
     info "Dating the CHANGELOG section and committing"
-    sed -i "s/^## $VERSION (unreleased)$/## $VERSION ($(date +%Y-%m-%d))/" CHANGELOG.md
+    edit CHANGELOG.md "s/^## $VERSION (unreleased)$/## $VERSION ($(date +%Y-%m-%d))/"
     git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md
     git diff --cached --quiet || git commit -q -m "release: $VERSION"
 fi

@@ -649,6 +649,7 @@ node --test adapters/conformance/declarations.test.ts   # every fold's copy of t
 node --test adapters/conformance/wake.test.ts   # both adapters' copy of the wake row's count
 node --test adapters/conformance/conformance.test.ts   # harness conformance (docs/harnesses.md)
 scripts/arch.sh                               # the harness abstraction's metrics and gates
+scripts/portable.sh                           # shell scripts use nothing macOS's bash 3.2 and BSD tools lack
 scripts/ui.sh                                 # rebuilds the page's committed dist/ (check.sh checks it is fresh)
 cargo run -p borg-web --example demo_store -- /tmp/borg-demo   # a made-up team store for the page
 python3 scripts/figures.py                    # regenerates the figures in docs/img

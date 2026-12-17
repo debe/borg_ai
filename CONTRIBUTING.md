@@ -14,16 +14,21 @@ scripts/check.sh      # what CI runs, plus the tool-backed gates; must pass befo
 
 It stops at the first failure and runs, in order:
 
-1. `cargo fmt --all --check` (`max_width = 160`);
-2. `scripts/ui.sh --check`: `crates/borg-web/dist` matches the Leptos sources in `crates/borg-web/ui`
+1. `scripts/portable.sh`: the shell scripts macOS runs use nothing macOS's bash 3.2 and BSD tools
+   lack, such as `mapfile` or GNU `sed -i`. It reads `scripts/*.sh` but itself and the tests' fixture
+   files with a `sh` or `bash` first line (under 64 KiB), comment lines aside. It runs first, because
+   macOS CI would otherwise fail on them only after its build. A guarded use (a fallback, such as
+   `sha256sum` else `shasum`) ends in `# portable: <why>`;
+2. `cargo fmt --all --check` (`max_width = 160`);
+3. `scripts/ui.sh --check`: `crates/borg-web/dist` matches the Leptos sources in `crates/borg-web/ui`
    (rebuild with `scripts/ui.sh` after a UI change; it needs trunk);
-3. `cargo clippy --workspace --all-targets -- -D warnings`, and the same for
+4. `cargo clippy --workspace --all-targets -- -D warnings`, and the same for
    `-p borg-ai --no-default-features`;
-4. `cargo test --workspace`;
-5. `scripts/arch.sh`, the architecture gates below;
-6. `cargo test -p borg-ai --no-default-features`;
-7. the adapter tests and the harness conformance suite (`node --test adapters/...`).
-8. `cargo publish --dry-run --workspace --locked`: every published crate packages and builds as
+5. `cargo test --workspace`;
+6. `scripts/arch.sh`, the architecture gates below;
+7. `cargo test -p borg-ai --no-default-features`;
+8. the adapter tests and the harness conformance suite (`node --test adapters/...`).
+9. `cargo publish --dry-run --workspace --locked`: every published crate packages and builds as
    crates.io would see it (needs the network).
 
 CI runs `scripts/check.sh` on Linux and macOS for every push to main. It does not run on pull
