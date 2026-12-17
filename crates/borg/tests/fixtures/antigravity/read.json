@@ -1,0 +1,23 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/{{session}}",
+  "conversationId": "{{session}}",
+  "cwd": "{{cwd}}",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "Tidy the budget handling of the Orion net",
+  "modelName": "gemini-3.6-flash-medium",
+  "result": "Showing lines 1-2 of 2\n1: def add(a, b):\n2:     return a - b",
+  "rootConversationId": "{{session}}",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "Path": "{{cwd}}/calc.py"
+    },
+    "id": "call_7081259985619092547",
+    "name": "read_file"
+  },
+  "transcriptPath": "{{transcript}}",
+  "workspacePaths": [
+    "{{cwd}}"
+  ]
+}

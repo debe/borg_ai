@@ -12,20 +12,13 @@ use crate::vectors::model::{built_with, enabled, model_dir, model_present};
 use super::collectives::Mesh;
 use super::prompt::Prompt;
 
-/// Writes the config change, reported on one line; 1 if it failed.
+/// Writes the config change, reported on one line (`install::writes`, as for every file borg writes);
+/// 1 if it failed. The change is planned again on the config as it is now (`config::change`), so a
+/// config edited while setup waited for the confirmation keeps the edit, and the line says so.
 #[must_use]
-pub fn config(c: &Change, stamp: &str) -> i32 {
-    match install::apply(c, stamp) {
-        Ok(backup) => {
-            let b = backup.map(|b| format!(" (backup {})", b.display())).unwrap_or_default();
-            println!("wrote {}{b}", c.path.display());
-            0
-        }
-        Err(e) => {
-            eprintln!("{}: {e}", c.path.display());
-            1
-        }
-    }
+pub fn config(planned: &Change, want: &super::config::Want, stamp: &str) -> i32 {
+    let landed = install::writes::land(planned, stamp, || super::config::change(&planned.path, want).map(|c| (c, Vec::new())));
+    install::writes::report("", &planned.path, &landed)
 }
 
 /// Runs `borg mesh <args>`; a missing borg-mesh or a failure becomes a WARN in `warns`.
@@ -144,11 +137,14 @@ fn unindexed(model: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Writes each harness's changes under `t` (`install::write`, which tidies as `borg install` does); 1 if
-/// any failed.
+/// Writes each harness's changes (`install::write`: each file planned again right before its write,
+/// reported as such when it changed since the plan, then the directories it emptied tidied as `borg install`
+/// tidies them); 1 if any failed.
 #[must_use]
 pub fn wire(wiring: &[super::Wire], t: &install::Targets, stamp: &str) -> i32 {
-    wiring.iter().map(|(h, changes)| install::write(*h, t, changes, stamp)).max().unwrap_or(0)
+    let bin = install::bin();
+    let r = install::Replan { action: install::Action::Install, targets: t, bin: &bin };
+    wiring.iter().map(|(h, changes)| install::write(&r, *h, changes, stamp)).max().unwrap_or(0)
 }
 
 /// How many past corrections setup imports. Guard: setup ends within minutes, one model call per

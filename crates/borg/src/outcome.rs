@@ -1398,6 +1398,13 @@ fn is_placebo(o: &Outcome) -> bool {
     o.kind == DELIVERY && o.route == ROUTE_PLACEBO
 }
 
+/// Whether a record of `kind` and `route` can open a session ([`open_sessions`]): an ask or a placebo's
+/// delivery. Every other record only settles, judges or counts.
+#[must_use]
+pub fn opens(kind: &str, route: &str) -> bool {
+    kind == ASKED || (kind == DELIVERY && route == ROUTE_PLACEBO)
+}
+
 /// Does `r`, a placebo channel's verdict that settles (`settles`: `asked_then_changed`, `asked_ignored`,
 /// `asked_not_arisen`) or settle record (`asked_not_corrected`), close placebo delivery `d` of its
 /// lesson? A settle record names the placebo's own check, so it closes exactly that one, and settling
@@ -1434,8 +1441,19 @@ fn open_placebos<'a>(mine: &[&'a Outcome]) -> Vec<(&'a str, &'a Outcome)> {
 /// episode (`last_episode`, newest episode ms per session) are at least `IDLE_MS` old. Sorted. Only
 /// sessions with an ask still without its result or an open placebo (`open_placebos`), so `borg learn`
 /// (under the store lock) settles what is new, not every session it ever settled: one pass over the
-/// log.
-pub fn idle_sessions<'a>(outcomes: &'a [Outcome], last_episode: &HashMap<String, i64>, now: i64) -> Vec<&'a str> {
+/// log ([`open_sessions`]).
+#[must_use]
+pub fn idle_sessions<'a, S: std::hash::BuildHasher>(outcomes: &'a [Outcome], last_episode: &HashMap<String, i64, S>, now: i64) -> Vec<&'a str> {
+    let mut idle: Vec<&str> = open_sessions(outcomes, last_episode).into_iter().filter(|&(_, at)| at <= now).map(|(s, _)| s).collect();
+    idle.sort_unstable();
+    idle
+}
+
+/// The sessions with an ask still without its result or an open placebo (`open_placebos`), each with
+/// when it is idle ([`idle_sessions`]): `IDLE_MS` after its newest ask or placebo and its newest episode
+/// (`last_episode`). One pass over the log; in no particular order.
+#[must_use]
+pub fn open_sessions<'a, S: std::hash::BuildHasher>(outcomes: &'a [Outcome], last_episode: &HashMap<String, i64, S>) -> Vec<(&'a str, i64)> {
     let mut newest: HashMap<&str, i64> = HashMap::new();
     let (mut asked, mut resolved) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     // Per session, its placebo channel's records: deliveries, verdicts and settles.
@@ -1457,13 +1475,11 @@ pub fn idle_sessions<'a>(outcomes: &'a [Outcome], last_episode: &HashMap<String,
     }
     let mut open: std::collections::HashSet<&str> = asked.difference(&resolved).map(|(s, _)| *s).collect();
     open.extend(placebos.iter().filter(|(_, rs)| !open_placebos(rs).is_empty()).map(|(s, _)| *s));
-    let mut idle: Vec<&str> = newest
+    newest
         .into_iter()
-        .filter(|&(s, ms)| open.contains(s) && ms.max(last_episode.get(s).copied().unwrap_or(i64::MIN)) <= now - IDLE_MS)
-        .map(|(s, _)| s)
-        .collect();
-    idle.sort();
-    idle
+        .filter(|(s, _)| open.contains(s))
+        .map(|(s, ms)| (s, ms.max(last_episode.get(s).copied().unwrap_or(i64::MIN)).saturating_add(IDLE_MS)))
+        .collect()
 }
 
 /// Usefulness of a lesson from its asked outcomes:

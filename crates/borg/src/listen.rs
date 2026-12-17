@@ -32,6 +32,8 @@
 //! - codex (`Queue`): the stop starts `borg listen --queue` detached when none runs. Each wake is
 //!   `codex queue --thread <session> --message <text>`, bounded by `QUEUE_TIMEOUT`, and a failed one
 //!   backs off (`backoff`) before the same messages are tried again.
+//! - Antigravity (`None`): no hook can wake an idle session, and the stop starts no waiter; messages
+//!   wait for its next prompt, the one place they show (msg.rs `deliver`).
 //!
 //! The engineer's turn holds every wake off: `<session>.busy` from its prompt to its stop, and
 //! `<session>.stopping` while the stop runs (`Stopping`). A turn that never reached its stop (an Esc)
@@ -61,6 +63,7 @@ use serde_json::{Value, json};
 use crate::harness::{self, DroneWake, Harness};
 use crate::msg::{self, Message};
 use crate::presence::{self, safe};
+use crate::procs::stat as proc_stat;
 use crate::{collective, learn, reexec, top};
 
 /// The opt-in records and the waiters' files, in the collective's store.
@@ -635,7 +638,8 @@ pub fn after_stop(home: &Path, h: &dyn Harness, stop: Option<&Stopping>, input: 
             let _ = spawn_queue(home, session, cwd);
             out
         }
-        DroneWake::Rewake => out,
+        // Claude Code's waiter starts by itself; nothing wakes the others, so nothing starts.
+        DroneWake::Rewake | DroneWake::None => out,
     }
 }
 
@@ -690,46 +694,17 @@ fn spawn_queue(home: &Path, session: &str, cwd: &str) -> std::io::Result<()> {
 
 // ---------------------------------------------------------------- the harness process
 
-/// A process's command name, parent and start time (`/proc/<pid>/stat` on Linux, `proc_pidinfo` on
-/// macOS).
-#[cfg(target_os = "macos")]
-fn proc_stat(pid: u32) -> Option<(String, u32, u64)> {
-    // SAFETY: a plain C struct, all zeroes valid.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`, a plain C struct of that size.
-    let n = unsafe { libc::proc_pidinfo(libc::c_int::try_from(pid).ok()?, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    if n != size {
-        return None;
-    }
-    let comm: Vec<u8> = info.pbi_comm.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
-    Some((String::from_utf8_lossy(&comm).into_owned(), info.pbi_ppid, info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn proc_stat(pid: u32) -> Option<(String, u32, u64)> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (l, r) = (s.find('(')?, s.rfind(')')?);
-    let rest: Vec<&str> = s.get(r + 2..)?.split_whitespace().collect();
-    // After the command: state, ppid, ..., starttime (field 22 of stat(5), the 20th after it).
-    Some((s.get(l + 1..r)?.to_string(), rest.get(1)?.parse().ok()?, rest.get(19)?.parse().ok()?))
-}
-
 /// Processes between a harness and borg: shells, wrappers, a sandbox, borg itself.
 const WRAPPERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish", "borg", "env", "timeout", "nice", "nohup", "setsid", "script",
     "bwrap",
 ];
 
-/// Guard: the most processes `ancestor` walks up; a chain of wrappers deeper than this is no harness's,
-/// and the walk ends whatever `/proc` reports.
-const ANCESTRY: usize = 16;
-
 /// The nearest ancestor that is no shell, wrapper or borg, when its command name starts with `name`:
 /// the harness this runs under, with its start time, so a reused pid is no match.
 fn ancestor(name: &str) -> Option<(u32, u64)> {
     let mut pid = std::os::unix::process::parent_id();
-    for _ in 0..ANCESTRY {
+    for _ in 0..crate::procs::ANCESTRY {
         let (comm, ppid, start) = proc_stat(pid)?;
         if !WRAPPERS.contains(&comm.as_str()) {
             return comm.starts_with(name).then_some((pid, start));
@@ -806,33 +781,11 @@ fn lesson_ids(ids: &[String]) -> Vec<String> {
     ids.iter().filter(|id| crate::hook::lesson_of_wake_id(id).is_some()).cloned().collect()
 }
 
-/// `f` with the session's store and state routed as its hooks route them (hook.rs `main`): `BORG_HOME` the
-/// collective's store `home`, `BORG_STATE` its `state` unless set; restored after, so a re-exec routes
-/// from the root store again. The waiter's other threads never touch the environment: `answers` reads
-/// stdin, and the helpers a `queue` call may leave (runner.rs `run_bounded`) only do pipe I/O.
+/// `f` with the session's store and state as its hooks route them (hook.rs `main`), on this thread
+/// (learn.rs `in_store`): the collective's store `home`, its `state` unless `BORG_STATE` names a
+/// directory of its own. The environment is never changed, so a re-exec routes from the root store again.
 fn routed<T>(home: &Path, f: impl FnOnce() -> T) -> T {
-    let (was_home, was_state) = (std::env::var_os("BORG_HOME"), std::env::var_os("BORG_STATE"));
-    // SAFETY: the waiter's main thread is the only one that reads or writes the environment: its other
-    // threads are `answers`'s reader (stdin alone) and, after a `queue` call, `run_bounded`'s helpers
-    // (pipe reads and writes alone), and `f` starts no thread that outlives it and reads it.
-    unsafe {
-        std::env::set_var("BORG_HOME", home);
-        if was_state.is_none() {
-            std::env::set_var("BORG_STATE", home.join("state"));
-        }
-    }
-    let out = f();
-    // SAFETY: as above.
-    unsafe {
-        match was_home {
-            Some(h) => std::env::set_var("BORG_HOME", h),
-            None => std::env::remove_var("BORG_HOME"),
-        }
-        if was_state.is_none() {
-            std::env::remove_var("BORG_STATE");
-        }
-    }
-    out
+    crate::learn::in_store(home, f)
 }
 
 /// The files a detached check's asks move (hook.rs `queued_file`, check_async.rs `Checked`), beside the
@@ -1495,23 +1448,34 @@ fn binder() -> Option<String> {
 /// The session whose shell runs this command, with its harness: a session variable set here, or the
 /// local drone of a harness whose shell names its pid (opencode), unless its adapter binds (`by_pid`
 /// false: a pid can name several sessions). Several (a harness inside another's shell): the one whose
-/// hook touched its presence last (msg.rs `pick`).
+/// harness process runs nearest, else whose hook touched its presence last (msg.rs `pick`).
 ///
 /// # Errors
 /// Several and none has a hook record here.
 fn caller(drones: &[top::Drone], by_pid: bool) -> Result<Option<(String, &'static str)>, msg::MsgError> {
     let pids = if by_pid { harness::env_pids() } else { Vec::new() };
-    msg::pick(harness::env_sessions(), &pids, drones)
+    msg::pick(harness::env_sessions(), &pids, drones, crate::procs::ancestry)
 }
 
-/// What `borg listen` tells the session about how it is woken.
-fn told(wake: DroneWake) -> String {
-    let how = match wake {
-        DroneWake::Rewake => "borg wakes this session once its turn ends.".to_string(),
-        DroneWake::Plugin => "The borg adapter wakes this session once its turn ends.".to_string(),
-        DroneWake::Queue => "borg wakes this session through `codex queue` once its turn ends.".to_string(),
-    };
-    format!("[borg listen] This session listens: a message for it wakes it while it is idle. {how} `borg listen --off` stops it.")
+/// What `borg listen` tells the session about how it is woken: the whole sentence per [`DroneWake`], so
+/// a harness nothing can wake is never told that a message wakes it. One that cannot be woken is told
+/// the one place its messages show (msg.rs `deliver`): its next prompt (Antigravity's first model call
+/// of a turn).
+fn told(wake: DroneWake) -> &'static str {
+    match wake {
+        DroneWake::Rewake => {
+            "[borg listen] This session listens: a message for it wakes it while it is idle. borg wakes this session once its turn ends. `borg listen --off` stops it."
+        }
+        DroneWake::Plugin => {
+            "[borg listen] This session listens: a message for it wakes it while it is idle. The borg adapter wakes this session once its turn ends. `borg listen --off` stops it."
+        }
+        DroneWake::Queue => {
+            "[borg listen] This session listens: a message for it wakes it while it is idle. borg wakes this session through `codex queue` once its turn ends. `borg listen --off` stops it."
+        }
+        DroneWake::None => {
+            "[borg listen] Nothing can wake this session while it is idle: messages for it wait for its next prompt. `borg listen --off` stops listening."
+        }
+    }
 }
 
 /// `borg listen` in `session` of harness `h`: the opt-in recorded, explicit (a check's asks wake it too,

@@ -1501,7 +1501,7 @@ mod tests {
 
     #[test]
     fn the_ambiguous_session_error_names_the_flag_correct_takes() {
-        let e = crate::msg::pick(vec![("s1".into(), "claude"), ("s2".into(), "codex")], &[], &[]).unwrap_err().to_string();
+        let e = crate::msg::pick(vec![("s1".into(), "claude"), ("s2".into(), "codex")], &[], &[], Vec::new).unwrap_err().to_string();
         assert!(e.contains("--from"), "msg's own wording: {e}");
         let h = session_hint(&e);
         assert!(h.contains("--session ID") && !h.contains("--from"), "{h}");

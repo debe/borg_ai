@@ -2593,7 +2593,7 @@ corp (team): 3 drone(s), 2 active, 1 remote
         sessions: Vec<(String, &'static str)>,
         pids: Vec<(u32, &'static str)>,
     ) -> impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, msg::MsgError> {
-        move |ds| msg::pick(sessions.clone(), &pids, ds)
+        move |ds| msg::pick(sessions.clone(), &pids, ds, Vec::new)
     }
 
     /// A store at `base`/`store` and a repo at `base`/`work` whose engineer is ann@x: one message to the

@@ -181,17 +181,17 @@ fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, SetupError> {
         return Ok(0);
     }
     let mut warns = Vec::new();
-    let (code, mesh, services) = carry_out(o, &plan, &t, ask, &mut warns);
+    let (code, mesh, services) = carry_out(o, &plan, &want, &t, ask, &mut warns);
     ask.heading("5. Check");
     Ok(verify(o, &warns, mesh, services).max(code))
 }
 
-/// Once the engineer confirmed `plan`: the config first, then the rest ([`act`]) and the services. The
+/// Once the engineer confirmed `plan`: the config (`want`) first, then the rest ([`act`]) and the services. The
 /// exit code, the mesh command that finished, and whether the services run.
-fn carry_out<'p>(o: &Opts, plan: &'p Plan, t: &Targets, ask: &mut Prompt, warns: &mut Vec<String>) -> (i32, Option<&'p Mesh>, bool) {
+fn carry_out<'p>(o: &Opts, plan: &'p Plan, want: &config::Want, t: &Targets, ask: &mut Prompt, warns: &mut Vec<String>) -> (i32, Option<&'p Mesh>, bool) {
     let stamp = format!("{}Z", install::utc(learn::now_ms()));
     // Wiring without the config would put every repo into the implicit `default` team collective.
-    match plan.config.as_ref().map_or(0, |c| steps::config(c, &stamp)) {
+    match plan.config.as_ref().map_or(0, |c| steps::config(c, want, &stamp)) {
         0 => {
             let (code, mesh) = act(o, plan, t, ask, &stamp, warns);
             // Borg's background services (service.rs): a mesh daemon per team collective, and borg web.

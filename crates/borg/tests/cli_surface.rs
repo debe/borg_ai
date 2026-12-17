@@ -18,7 +18,7 @@ fn tmp(name: &str) -> PathBuf {
     std::fs::create_dir_all(d.join("home")).unwrap();
     std::fs::create_dir_all(d.join("bin")).unwrap();
     std::fs::write(d.join("collectives.json"), r#"{"default": "off", "collectives": []}"#).unwrap();
-    for model in ["claude", "codex", "omp", "opencode"] {
+    for model in ["claude", "codex", "omp", "opencode", "agy"] {
         let fake = d.join("bin").join(model);
         std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
         use std::os::unix::fs::PermissionsExt;

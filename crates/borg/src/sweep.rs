@@ -189,6 +189,20 @@ fn transcript(st: &Swept, locate: &dyn Fn() -> Option<PathBuf>) -> Option<(PathB
 /// the read of the small `.swept`); else the read runs under the lock of the `.swept` file in `state`.
 /// Its new episodes go to `place` ([`record`]: the store their cwd routes to); the stores that got one.
 fn sweep(h: &dyn Harness, state: &Path, session: &str, locate: &dyn Fn() -> Option<PathBuf>, how: (Restart, bool), place: Place) -> BTreeSet<PathBuf> {
+    sweep_from(h, state, session, locate, how, place, "")
+}
+
+/// [`sweep`], a first read of a transcript that names no cwd (Antigravity's) going on from `cwd`, the
+/// hook's own (assimilate.rs `seeded`).
+fn sweep_from(
+    h: &dyn Harness,
+    state: &Path,
+    session: &str,
+    locate: &dyn Fn() -> Option<PathBuf>,
+    how: (Restart, bool),
+    place: Place,
+    cwd: &str,
+) -> BTreeSet<PathBuf> {
     let (restart, whole) = how;
     let file = swept_file(state, session);
     if !whole {
@@ -212,6 +226,7 @@ fn sweep(h: &dyn Harness, state: &Path, session: &str, locate: &dyn Fn() -> Opti
             return BTreeSet::new();
         }
         let Some((read, carry)) = added(&st, &path, len, restart) else { return BTreeSet::new() };
+        let carry = assimilate::seeded(h, carry, cwd);
         let Some((found, carry)) = assimilate::log_lines(h, &path, session, carry, read.lines) else { return BTreeSet::new() };
         let placed = if found.is_empty() { Placed::whole(BTreeSet::new()) } else { place(found) };
         // A store whose fence refused its episodes keeps the offset where it was: the next sweep places
@@ -287,7 +302,8 @@ pub fn turn_end(h: &dyn Harness, session: &str, input: &Value) {
     }
     let home = user_home();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        sweep(h, &crate::notes::state_dir(), session, &|| h.session_log(&home, session, input), (Restart::Tail, false), &record)
+        let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
+        sweep_from(h, &crate::notes::state_dir(), session, &|| h.session_log(&home, session, input), (Restart::Tail, false), &record, cwd)
     }));
 }
 
@@ -883,6 +899,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Antigravity has no session end: its turn ends sweep from the hook's cwd (the transcript names
+    /// none), and the replay is the one owner of a reply (assimilate.rs `replays_prompts`).
+    #[test]
+    fn an_antigravity_turn_end_records_each_reply_once_from_the_hooks_cwd() {
+        let root = temp("agy");
+        let (base, state) = (root.join("home"), root.join("state"));
+        let cfg: Config = serde_json::from_str(DEV).unwrap();
+        let place = |f: Vec<Found>| record_in(f, Some(&cfg), &base);
+        let ag = &harness::antigravity::Antigravity;
+        let session = "0e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+        let t = fixture(&format!("antigravity/brain/{session}/.system_generated/logs/transcript_full.jsonl"));
+        let turn = || sweep_from(ag, &state, session, &|| Some(t.clone()), (Restart::Tail, false), &place, "/home/dev/work/relay");
+        assert_eq!(turn(), BTreeSet::from([base.join("collectives/dev")]));
+        assert!(assimilate::replays_prompts(ag), "the PreInvocation hook records no candidate of its own");
+        let eps = stored(&base);
+        let candidates = std::fs::read_to_string(base.join("collectives/dev").join(learn::candidates::FILE)).unwrap_or_default();
+        let records = |said: &str| eps.iter().filter(|e| e.correction.contains(said)).count() + candidates.matches(said).count();
+        // The answer, the guard's refusal and the next prompt: one record each, routed by the hook's cwd.
+        for said in ["make it configurable, default 3", "never force-push", "use jittered backoff"] {
+            assert_eq!(records(said), 1, "{said}: {eps:?} {candidates}");
+        }
+        assert!(eps.iter().all(|e| e.repo == "relay" && e.harness == ag.name()), "{eps:?}");
+        // The next turn end (nothing new) records nothing again.
+        assert!(turn().is_empty());
+        assert_eq!(stored(&base).len(), eps.len());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn an_idle_sessions_new_lines_are_swept_and_learned() {
         let root = temp("idle");
@@ -1059,6 +1103,7 @@ mod tests {
             omp: None,
             opencode: None,
             codex: None,
+            antigravity: Vec::new(),
             session: None,
             since: Some(borg_trace::parse_ts("2026-10-01T00:00:00Z")),
             limit: None,

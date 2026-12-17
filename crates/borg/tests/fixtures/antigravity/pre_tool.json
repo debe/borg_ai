@@ -1,0 +1,23 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/{{session}}",
+  "conversationId": "{{session}}",
+  "cwd": "{{cwd}}",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "Tidy the budget handling of the Orion net",
+  "modelName": "gemini-3.6-flash-medium",
+  "rootConversationId": "{{session}}",
+  "stepIdx": 3,
+  "toolCall": {
+    "args": {
+      "CommandLine": "cargo test -q",
+      "WaitMsBeforeAsync": 5000,
+      "toolSummary": "Run the tests"
+    },
+    "id": "call_2600542321329367096",
+    "name": "run_command"
+  },
+  "transcriptPath": "{{transcript}}",
+  "workspacePaths": [
+    "{{cwd}}"
+  ]
+}

@@ -77,7 +77,7 @@ team collective named `default`, which a mesh would share. Check the routing wit
 `borg collective ~/work/some-repo`. Then:
 
 ```sh
-borg install all              # dry run: prints the diff for claude, omp, opencode and codex
+borg install all              # dry run: prints the diff for claude, omp, opencode, codex and antigravity
 borg install all --apply      # each changed file gets a backup
 borg doctor                   # checks wiring, the skill, config, the model CLI, the stores and vectors
 borg vectors --fetch          # ~490 MB, once; then each store indexes itself as lessons arrive
@@ -86,6 +86,10 @@ borg assimilate --apply --limit 50                                  # correction
 borg assimilate --from-dir ~/work/handbook --plan /tmp/plan.json    # team documents: writes a plan (model calls)
 borg assimilate --from-dir ~/work/handbook --apply --plan /tmp/plan.json
 ```
+
+`all` wires every harness, also one this machine does not run: it creates `~/.gemini/config/hooks.json`
+(with its skill) where it is missing, and `borg update` keeps it wired. Name the harnesses instead
+(`borg install claude --apply`) to wire only those.
 
 For a team, continue with [Team sync](team-sync.md).
 
@@ -221,6 +225,7 @@ root). The mesh syncs the files marked *synced*, and only for a team collective.
 | `personal.jsonl` | Your personal lessons of this collective, delivered only to you. Local, never synced |
 | `episodes.jsonl` | The corrections, vetoes and regrets `borg learn` turns into lessons |
 | `outcomes.jsonl` | What followed each lesson asked: ignored, changed, corrected, vetoed, regretted, tested. Also every graded check with its routes and propensities, what delivery did with each lesson (`delivery`), each run of a session's end hook (`ended`), and the judge's verdicts on placebos |
+| `outcomes.settle` | One line, `<length> <mtime> <due>`: the outcome log as the last settle of idle sessions read it, and the soonest a session it left open may be settled. A `borg learn` reads it to skip a store with nothing due; when the log only grew, it reads only the new lines. Local, rebuilt by the next settle when missing |
 | `select-summary.json` | The lesson selection summary the hooks read: the outcome log folded and the policy's fit, rebuilt from the log whenever it is missing or of another format. Local, never synced. `select-summary.json.lock` (local) lets one learned check of the store decide and record at a time; the fixed rule takes no lock. `select-reverted` (local) is the monitor's mark that put the fixed rule back: delete it to let the learned policy learn again |
 | `beliefs.bin`, `beliefs-regrets.bin` | What the hooks need from both outcome logs, folded: each later hook reads only the lines added since. Rebuilt from the logs when a log was rewritten, the file is damaged or borg's version changed; `borg learn` rebuilds it. Local, never synced; deleting them is safe |
 | `outcomes-team.jsonl` | The outcomes redacted for the team: lesson ids, what followed, when, the asking probability, session and repo hashed. Synced. `outcomes-team.published` (local) remembers how much was published |
@@ -250,7 +255,16 @@ the example [`crates/borg/data/systems.json`](../crates/borg/data/systems.json).
 
 `borg install` edits your **user** harness config. It prints a diff until you pass `--apply`, and backs
 up every file it changes. A second run changes nothing. `--home DIR` installs into another home, for
-testing.
+testing. Right before it writes a file it plans that file again: a file you edited since the plan (while
+`borg setup` waits for its confirmation, say) gets the plan for what you wrote, so your edit stays, the
+backup holds the bytes that were on disk, and the line says it differs from the plan you saw (`<file>
+changed since the plan: planned again on its new text and wrote it`). A file the new plan leaves alone
+(a skill file whose directory you linked into a checkout of your own, say) gets the planner's reason
+instead (`<file> changed since the plan; planned again: <why>`), and one that needs nothing any more says
+`needs nothing now`.
+`borg setup`'s collectives config and `borg update` (it runs `borg install <harness> --apply`) write
+the same way. A file written in between is refused with `changed since the plan`, never overwritten.
+On install, a harness whose config or adapter could not be written gets none of its other files.
 
 - **Claude Code:** one hook per event in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`):
   `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` (90 s timeout), a second
@@ -279,12 +293,21 @@ testing.
   (3 s, Codex's maximum) and `Interrupt` (3 s: an Esc ends the turn of a session that
   [listens](commands.md#waking-a-session)). Each runs `<path to borg> hook codex <event>`. Codex runs them only after you
   trust them: open codex and run `/hooks`. `borg doctor` reports any of borg's hooks codex does not trust.
+- **Antigravity:** borg's own group `"borg"` in the global `~/.gemini/config/hooks.json`, which the App,
+  the CLI (`agy`) and the IDE share: `SessionStart` (10 s), `PreInvocation` (30 s), `PreToolUse` (10 s),
+  `PostToolUse` (30 s) and `Stop` (90 s), the tool events as matcher groups matching every tool. Each runs
+  `<path to borg> hook antigravity <event>`. Install writes that group whole, keeping an `"enabled": false`
+  you set on it (`borg status` then says `switched off`, and `borg update` keeps it off), and takes borg's
+  commands out of every other group (a group they alone filled goes), so none runs twice. Uninstall removes
+  borg's commands from every group; your hooks stay, in borg's group too. A group named `borg` that holds
+  a hook of yours is refused, and nothing is written. No trust step.
 - **Upgrades:** install and uninstall also remove the hooks and skill files an older borg installed and
   this one no longer uses, such as Claude Code's `SessionStart` hook from 0.3 and before.
 
 - **The `borg` skill,** for every harness above: `SKILL.md` and `references/*.md` in
   `~/.claude/skills/borg` (or `$CLAUDE_CONFIG_DIR/skills/borg`), `~/.omp/agent/skills/borg`,
-  `~/.config/opencode/skills/borg` and `~/.codex/skills/borg` (or `$CODEX_HOME/skills/borg`). It teaches
+  `~/.config/opencode/skills/borg`, `~/.codex/skills/borg` (or `$CODEX_HOME/skills/borg`) and
+  `~/.gemini/config/skills/borg`. It teaches
   the agent what borg is, how `collectives.json` works, when to run `setup`, `doctor`, `mesh` and
   `vectors`, and how to message other sessions (`tell`, `ask`, `inbox`, `listen`); it tells the agent to show you every dry run before `--apply`. Each file is copied whole.
   Uninstall removes only files exactly as this borg ships them, then the empty directory; a file you
@@ -298,8 +321,8 @@ After an upgrade, `borg install all --apply` brings both up to date.
 
 ## Import what you already have
 
-**Past sessions.** Mine your Claude Code, omp, opencode and Codex sessions for corrections and for your
-answers to the agent's own questions:
+**Past sessions.** Mine your Claude Code, omp, opencode, Codex and Antigravity sessions for corrections
+and for your answers to the agent's own questions:
 
 ```sh
 borg assimilate                         # dry run: what it found, per collective and harness; no model calls
@@ -309,8 +332,10 @@ borg assimilate --session <id>          # one session only, to check what it giv
 ```
 
 It reads `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), `$PI_CODING_AGENT_DIR/sessions`
-(default `~/.omp/agent/sessions`) and `$CODEX_HOME/sessions` (default `~/.codex/sessions`), or
-`--claude DIR`, `--omp DIR`, `--codex DIR`, and opencode
+(default `~/.omp/agent/sessions`), `$CODEX_HOME/sessions` (default `~/.codex/sessions`), Antigravity's
+`brain` directories (`$ANTIGRAVITY_APP_DATA_DIR/brain`, `~/.gemini/antigravity-cli/brain`,
+`~/.gemini/antigravity/brain` and `~/.gemini/antigravity-ide/brain`), or `--claude DIR`, `--omp DIR`,
+`--codex DIR`, `--antigravity DIR` (one `brain` directory), and opencode
 1.x and 2.x sessions through the `opencode` CLI when it is installed (read-only exports; `--opencode DIR`
 reads a directory of `opencode export` / `opencode session export` files instead). opencode 1.x lists
 every session with one query. opencode 2.x lists sessions per project only, so Borg asks it for the
@@ -324,6 +349,14 @@ one model call per episode, at the mean cost of this machine's recorded learn ca
 one reported a cost). Answers (Claude Code `AskUserQuestion`, omp `ask`, opencode `question`, Codex
 `request_user_input`) become episodes marked `via: answer`; the learn call decides whether an answer
 holds a lesson beyond its task. Codex rollouts give answers only: Codex records no rejected tool call.
+In Antigravity an answer is the reply to an agent's message that ends in a question, so a
+rhetorical question makes the reply an answer; Antigravity's `ask_question` tool is not read.
+Antigravity's transcripts add the refusals of a hook of yours with their reason, and your no at its
+permission prompt with the next prompt as its reason: Antigravity cancels the rest of that batch and
+interrupts the turn, and the cancelled calls are no refusal (headless mode's auto-deny is recorded and
+read the same way: [Antigravity notes](harnesses.md#antigravity-notes)). They name no cwd, so
+Borg takes it from Antigravity's `cache/last_conversations.json`, which names only each workspace's last
+conversation, and an older conversation counts as off.
 Each episode routes by the directory it happened in, so off repos contribute nothing. A second run
 adds nothing twice: an episode is the same when it has the same id (the harness's id for the tool
 call), the same words in the same session as one the live hook recorded, or is a prompt of the
@@ -476,6 +509,7 @@ from the sub-agents your harness ran, with 0 tokens:
 | omp | a session's task agents | `~/.omp/agent/sessions/` (or `$PI_CODING_AGENT_DIR/sessions`), `<repo>/<ts>_<session>/<Task>.jsonl` beside the session's own file |
 | opencode | a session's subagents | the child sessions its task calls name, exported through `opencode` itself, read-only; only when `~/.local/share/opencode` (or `$XDG_DATA_HOME/opencode`) exists. Every session at once: 1.x only (2.x has no query that lists them); at session end, both |
 | Codex | a session's spawned agents | `~/.codex/sessions/` (or `$CODEX_HOME/sessions`): every rollout whose `session_meta` names the thread that spawned it, grouped under the session that spawned the first; history a forked agent inherited is not its own work. Built from codex's serde names, not yet checked against a real spawned rollout |
+| Antigravity | none yet | Its sub-agent runs are not read |
 
 `--home DIR` reads under another home; the harnesses' own directory variables still win.
 
@@ -532,7 +566,7 @@ All are optional.
 |---|---|---|
 | `BORG_CONFIG` | `~/.config/borg/collectives.json` | The collectives config |
 | `BORG_HOME` | `~/.local/share/borg` | Root of the stores |
-| `BORG_STATE` | `/tmp/borg` | Per-session scratch state |
+| `BORG_STATE` | `/tmp/borg` | Per-session scratch state. A hook in a collective uses `<store>/state` when it is unset, and `borg learn` reads each store's own `state/` for the idle sessions it settles there, unless this names another directory |
 | `BORG_BIN` | `borg` on `PATH` | The binary the omp and opencode adapters run, for hooks and for `borg listen` (whose `--stream` waiter also retries a wake the harness refused) |
 | `BORG_OPENCODE_LOG` | none | A file the opencode adapter logs what it did to, with every error it swallowed |
 | `BORG_RELAY` | the collective's `relay` | Mesh relay for every collective: `default` (n0), `disabled`, or URL(s) |
@@ -582,6 +616,8 @@ answers only when pinned with `codex:`, even for a Codex drone; its call ignores
 runs with hooks off (`-c features.hooks=false`). A Codex drone on a machine with no `claude`, `omp` or
 `opencode` therefore needs `BORG_PREDICT_MODEL=codex:<model>` and `BORG_LEARN_MODEL=codex:<model>`:
 without them its turn-end checks never judge and Borg learns nothing. `borg doctor` says so.
+Antigravity has no runner of its own: its drones' calls go through `claude`, `omp` or `opencode`, or a
+pinned `codex:`.
 Each call runs without tools, plugins or extensions (opencode with every permission denied), and is
 killed with everything it started when its time limit passes or borg itself is killed. opencode 1.x
 runs with `--pure`; opencode 2.x runs with `--standalone` (a private server, never your background

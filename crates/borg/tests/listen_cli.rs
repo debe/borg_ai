@@ -596,6 +596,18 @@ fn under_a_binding_plugin_the_shells_listen_binds_no_session_by_pid() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A harness nothing can wake (`DroneWake::None`: Antigravity) is told so, never that a message wakes
+/// it, and told the one place its messages show: its next prompt (its first model call of a turn).
+#[test]
+fn listen_in_a_session_nothing_can_wake_says_so_and_only_so() {
+    let (root, work) = setup("nowake");
+    let r = borg(&root, &work, &["listen"], &[("ANTIGRAVITY_CONVERSATION_ID", "0b1e7a52-0000-4000-8000-000000000001")], "");
+    assert_eq!(r.code, Some(0), "{}", r.err);
+    assert!(r.out.contains("Nothing can wake this session while it is idle") && !r.out.contains("wakes it"), "{}", r.out);
+    assert!(r.out.contains("wait for its next prompt.") && !r.out.contains("next hook"), "{}", r.out);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---------------------------------------------------------------- a detached check's asks
 
 /// A store lesson about the work, and a fake `claude` on PATH (`root/bin`) that reads its prompt from

@@ -12,9 +12,9 @@
 **Collaborative working with a conscience, for coding agents.**
 
 Your agent session tells a colleague's sessions what it is about to change and asks what they know,
-whether they run Claude Code, opencode, omp or Codex, on any machine of the team. You see every session
-the team runs, hold one that is about to break something, and hand work in progress to another
-session.
+whether they run Claude Code, opencode, omp, Codex or Antigravity, on any machine of the team. You see
+every session the team runs, hold one that is about to break something, and hand work in progress to
+another session.
 
 Each session also has a conscience. An agent forgets a correction when its session ends, so you make
 the same correction next week, and each teammate makes it again. Borg turns the corrections you give
@@ -22,9 +22,9 @@ your agent into short lessons, and when a later session, yours or a teammate's, 
 decision, it asks the agent the question the correction taught. What the agent does next raises or
 lowers that lesson's rank; unused lessons fade.
 
-Borg works with Claude Code, opencode, omp (oh-my-pi) and Codex: hooks in Claude Code and Codex,
-extensions in opencode and omp. It shares with the team peer to peer, with no server. It is in daily
-use by a team on Linux and macOS, syncing across NATs; read [Evidence and limits](#evidence-and-limits)
+Borg works with Claude Code, opencode, omp (oh-my-pi), Codex and Antigravity: hooks in Claude Code,
+Codex and Antigravity, extensions in opencode and omp. It shares with the team peer to peer, with no
+server. It is in daily use by a team on Linux and macOS, syncing across NATs; read [Evidence and limits](#evidence-and-limits)
 before you rely on it.
 
 - [What we see in daily use](#what-we-see-in-daily-use)
@@ -97,6 +97,7 @@ usual:
 | opencode 1.18.32, 1.19.0, 2.0.23, 2.0.29, 2.5.1 | `opencode` | The on-screen fold of the agent's answers needs 2.4.0 or newer. [adapters/opencode](https://github.com/debe/borg_ai/blob/main/adapters/opencode/README.md) |
 | omp 18.8.5, 18.10.4, 18.15.0, 19.7.0 | `omp` | A tool call's context needs omp 18.4.4 or newer. Two of its screen folds need omp settings that are off by default; `borg doctor` names them. [adapters/omp](https://github.com/debe/borg_ai/blob/main/adapters/omp/README.md) |
 | Codex CLI 0.153.2 | `codex`, then `/hooks` once to trust borg's hooks | Hooks in `~/.codex/hooks.json`; `borg doctor` says when codex skips them. Borg's own model calls need `claude`, `omp` or `opencode` on `PATH`, or `BORG_PREDICT_MODEL=codex:<model>` and `BORG_LEARN_MODEL=codex:<model>`. [adapters/codex](https://github.com/debe/borg_ai/blob/main/adapters/codex/README.md) |
+| Antigravity (CLI `agy` 1.5.31; App and IDE share its hooks) | `agy`, the App or the IDE | Borg's group `"borg"` in `~/.gemini/config/hooks.json`. Lessons and messages arrive with a turn's first model call, not after a tool call; nothing wakes an idle session. Borg's own model calls need `claude`, `omp` or `opencode` on `PATH`, or `BORG_PREDICT_MODEL=codex:<model>` and `BORG_LEARN_MODEL=codex:<model>`. [Antigravity notes](https://github.com/debe/borg_ai/blob/main/docs/harnesses.md#antigravity-notes) |
 
 Borg's model steps (learning, the checks) run headless through a logged-in CLI on `PATH`, the drone's
 own harness first (Sonnet by default for `claude`). Without one, Borg still records episodes and delivers
@@ -176,10 +177,11 @@ borg listen         # woken again, and also for the questions the turn-end check
 Borg starts a waiter in the way its harness allows, with no model call, and the waiter starts the next
 turn when a message arrives: on Claude Code a background Stop hook (`asyncRewake`), in opencode and omp
 a stream the adapter keeps running, and on Codex a detached waiter that queues a turn with
-`codex queue`. The wake names who wrote and how many messages wait, and the
-session's next prompt hook shows the messages themselves. In a session where `borg listen` ran, the
-questions a turn-end check left waiting wake it too, and the wake carries them; a wake that fails puts
-them back, so the next prompt still asks them. Elsewhere they arrive with the next prompt or tool call.
+`codex queue`. Antigravity has no way to wake an idle session: a message waits for its next prompt. The
+wake names who wrote and how many messages wait, and the session's next prompt hook shows the messages
+themselves. In a session where `borg listen` ran, the questions a turn-end check left waiting wake it
+too, and the wake carries them; a wake that fails puts them back, so the next prompt still asks them.
+Elsewhere they arrive with the next prompt or tool call.
 Nothing wakes a session while the engineer's own turn runs. `borg top` shows who listens in its WAKE
 column.
 
@@ -282,10 +284,11 @@ flowchart LR
 
 **Learning.** Borg records an *episode* when you push back ("no, use a channel", in any language: a model
 judges each prompt at session end) or reject a tool call with a reason. Your answers to the agent's own
-questions (Claude Code `AskUserQuestion`, opencode `question`, omp `ask`, Codex `request_user_input`) are
-episodes too. Borg reads each harness's own transcript beside its hooks, so a harness update cannot
-silence them. At session end `borg learn` makes one model call per episode and writes or updates a
-lesson. Team documents become lessons through `borg assimilate --from-dir`.
+questions (Claude Code `AskUserQuestion`, opencode `question`, omp `ask`, Codex `request_user_input`, and
+in Antigravity the reply to an agent's message that ends in a question) are episodes too. Borg reads each
+harness's own transcript beside its hooks, so a harness update cannot silence them. At session end `borg
+learn` makes one model call per episode and writes or updates a lesson. Team documents become lessons
+through `borg assimilate --from-dir`.
 [Sources of lessons](https://github.com/debe/borg_ai/blob/main/docs/learning.md#sources-of-lessons)
 
 **Delivery.** Lessons arrive at two moments. *At the prompt or a touched file* they come free, by word
@@ -363,8 +366,8 @@ usefulness belief. A lesson nobody judged, or whose point never came up, counts 
 ignored. The Knowledge tab of `borg web` shows it. [Outcomes](https://github.com/debe/borg_ai/blob/main/docs/learning.md#outcomes-and-the-usefulness-belief)
 
 **Review → fix.** A reviewer sub-agent finds a bug and a fix step fixes it before any commit. `borg
-review-fix` reads those runs from Claude Code, opencode, omp and Codex at 0 tokens, and each fixed
-finding becomes a lesson for the moment of building. On by default. [Review → fix](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#review--fix-findings)
+review-fix` reads those runs from Claude Code, opencode, omp and Codex at 0 tokens (not yet from
+Antigravity), and each fixed finding becomes a lesson for the moment of building. On by default. [Review → fix](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#review--fix-findings)
 
 **Regret.** A later commit that fixes an earlier decision is linked to it (`borg why` shows both ends).
 With `BORG_REGRESS=learn` the fix becomes a lesson for the decision point; by default Borg only links
@@ -560,7 +563,8 @@ failed these checks; the numbers are in the evidence doc. `BORG_SELECT=fixed` ke
 **Not shown:** that Borg helps strangers on public data; decision → fix precision on real history (so
 `BORG_REGRESS` stays `links`); whether the regret credit improves the belief (the check was
 inconclusive: no data yet); the weights of vetoes and green tests. opencode, omp and Codex get no early
-delivery of ordinary lessons, and there a hand-over's evidence is the tool calls, not prose.
+delivery of ordinary lessons, and on every harness but Claude Code a hand-over's evidence is the tool
+calls, not prose. Antigravity's early delivery has no evaluation yet.
 Full table, the regret check and every known limit: [Evidence and limits](https://github.com/debe/borg_ai/blob/main/docs/evidence.md).
 
 ## Upgrade and uninstall

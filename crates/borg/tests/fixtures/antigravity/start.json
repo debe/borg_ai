@@ -1,0 +1,13 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/{{session}}",
+  "conversationId": "{{session}}",
+  "cwd": "{{cwd}}",
+  "hookEventName": "SessionStart",
+  "lastUserInput": "Tidy the budget handling of the Orion net",
+  "modelName": "gemini-3.6-flash-medium",
+  "rootConversationId": "{{session}}",
+  "transcriptPath": "{{transcript}}",
+  "workspacePaths": [
+    "{{cwd}}"
+  ]
+}

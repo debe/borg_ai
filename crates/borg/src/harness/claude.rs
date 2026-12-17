@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::version::{self, Version};
-use super::{Caps, DroneWake, Harness, Probe, Run, STOP_TIMEOUT_S, SubAgent, Transcript, Wiring};
+use super::{Caps, DroneWake, Harness, Probe, Run, STOP_TIMEOUT_S, Shape, SubAgent, Transcript, Wiring};
 
 /// Claude Code hook events and the canonical borg events they become.
 pub const EVENTS: [(&str, &str); 8] = [
@@ -111,7 +111,7 @@ impl Harness for Claude {
     }
 
     fn wiring(&self) -> Wiring {
-        Wiring::CommandHooks { events: &EVENTS, timeouts: &TIMEOUTS, rewake: &["wait"], retired: &RETIRED, through_links: true }
+        Wiring::CommandHooks { events: &EVENTS, timeouts: &TIMEOUTS, rewake: &["wait"], retired: &RETIRED, through_links: true, shape: Shape::Claude }
     }
 
     fn since(&self) -> &'static [(&'static str, Version)] {

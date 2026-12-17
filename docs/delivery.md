@@ -15,8 +15,9 @@ Borg spends tokens only where a lesson is likely to matter.
 ![One turn: free early delivery, a free word gate at the turn end, one graded model call, an extra round only for a grade-3 lesson](img/turn.svg)
 
 1. **Early, free.** When a prompt or touched file first names a lesson's topic, Borg adds that topic's
-   top lessons to the context, by word matching only, on Claude Code only so far: omp, opencode and Codex
-   could take it, but it waits for an evaluation there. Standing lessons
+   top lessons to the context, by word matching only, on Claude Code and Antigravity (at the prompt only):
+   omp, opencode and Codex could take it, but it waits for an evaluation there. Antigravity's has no
+   evaluation behind it yet. Standing lessons
    (ratified constraints, see [Saying no](learning.md#saying-no)) are no ranking guess: they arrive early
    on every harness that takes the context, once their scope is named, an unscoped one at the first
    prompt. `BORG_EARLY=off` turns early delivery off.
@@ -97,8 +98,10 @@ Borg spends tokens only where a lesson is likely to matter.
    the first holds the lock, and `borg learn` settles no session whose lock another pass holds. A stop
    that finds the pass holding the lock does not wait: it checks and asks, but judges nothing and asks
    no lesson whose delivery is still open, which the pass is judging. A
-   session whose end hook never ran
-   gets the same pass when a later `borg learn` settles it as idle. Cost: one call per batch, on the
+   session whose end hook never ran (Antigravity has none)
+   gets the same pass when a later `borg learn` (or `borg assimilate --apply`, `borg setup`'s import,
+   review→fix) settles it as idle, in its own collective's store with that store's lessons and state,
+   whichever collective that command was started for. Cost: one call per batch, on the
    checks' model (`BORG_PREDICT_MODEL`), each counted as a `model_call` with why `judge` and its
    dollars in the statistics. A session with nothing open makes no call; `BORG_LEARN=off` or
    `BORG_PREDICT_MODEL=off` turns it off.
@@ -377,9 +380,14 @@ gives borg a Claude transcript, so the work so far that a hand-over records as i
 turn's tool calls and edits, not the agent's prose. The stop reads the agent's last message. Details
 per harness: [Capabilities](harnesses.md#capabilities).
 
+**On Antigravity** a prompt's context reaches the model (as `injectSteps`, at a turn's first model call
+only), but no tool call's: waiting hand-overs, messages and a detached check's questions arrive with
+the next prompt. It gives borg no Claude transcript either, so there too a hand-over's evidence is the
+turn's tool calls.
+
 **Time limits.** A detached check's call (the default) has its own limit, at least 45 s and measured
 from the model's own checks ([Detached](#when-a-lesson-arrives)); no hook waits for it. With
-`BORG_ASYNC=off`, the turn-end call stops after `BORG_PREDICT_TIMEOUT_S` (45 s). Claude Code's and Codex's
+`BORG_ASYNC=off`, the turn-end call stops after `BORG_PREDICT_TIMEOUT_S` (45 s). Claude Code's, Codex's and Antigravity's
 Stop hooks get a 90 s timeout from `borg install`, and opencode's adapter gives a stop the same 90 s.
 omp gives a stop 30 s, which no setting changes; borg's stop budget for omp is 28 s, which the adapter
 passes on as `BORG_STOP_BUDGET_MS`, so the call there stops after at most 25 s. A call that fails or

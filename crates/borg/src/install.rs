@@ -8,9 +8,11 @@
 //! skills (`install/skill.rs`). An installed borg needs no checkout.
 //!
 //! Someone else's config is precious, so: the default is a dry run that prints the exact diff;
-//! `--apply` first writes a timestamped backup next to every file it changes; merging keeps every
-//! other key and hook as it was; re-running changes nothing; uninstall removes only what install adds
-//! (borg's own hook commands, and adapter and skill files whose content is this borg's). `--home`
+//! `--apply` first writes a timestamped backup next to every file it changes, and writes each file
+//! as it is planned again right before the write (`install/writes.rs`: a file edited since the plan
+//! keeps the edit, and the line says so); merging keeps
+//! every other key and hook as it was; re-running changes nothing; uninstall removes only what install
+//! adds (borg's own hook commands, and adapter and skill files whose content is this borg's). `--home`
 //! replaces HOME *and ignores every config-dir variable* (the harnesses' and `$BORG_HOME`/`$BORG_CONFIG`,
 //! see [`home_overrides`]), so a test can never reach a real config or store.
 
@@ -21,6 +23,7 @@ mod own;
 mod parts;
 pub mod setup;
 pub mod skill;
+pub mod writes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -35,7 +38,8 @@ use crate::harness::wiring::{Hooks, WiringError};
 use crate::harness::{self, Harness, Wiring};
 use crate::{learn, outcome};
 use change::read;
-pub use change::{Action, Change, apply, diff};
+pub use change::{Action, Change, Note, apply, diff};
+pub use writes::{Replan, write};
 
 /// `all` (every visible harness) or one harness by name.
 fn parse(s: &str) -> Option<Vec<&'static dyn Harness>> {
@@ -95,7 +99,7 @@ impl Targets {
 ///
 /// A config or skill file that exists but cannot be read, or a hook config borg cannot merge into
 /// ([`WiringError`]): nothing is planned then.
-pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<(Vec<Change>, Vec<String>), InstallError> {
+pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<(Vec<Change>, Vec<Note>), InstallError> {
     let path = t.path(h);
     let before = read(&path).map_err(|source| InstallError::Read { path: path.clone(), source })?;
     let mut notes = Vec::new();
@@ -116,7 +120,7 @@ pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<
     changes.extend(skill);
     notes.extend(left);
     if action == Action::Install {
-        notes.extend(h.install_notes());
+        notes.extend(h.install_notes().into_iter().map(|text| Note { about: None, text }));
     }
     Ok((changes, notes))
 }
@@ -191,6 +195,7 @@ pub fn collectives(cfg: Option<&collective::Config>, base: &Path) -> Vec<Route> 
 }
 
 /// How `h` is wired under `t`, in one line: its hooks or adapter, then its skill.
+#[must_use]
 pub fn wiring(h: &dyn Harness, t: &Targets) -> String {
     let line = hooks_line(h, t);
     match skill::status(h.name(), t.skill_dir(h).as_deref()) {
@@ -220,9 +225,10 @@ fn hooks_line(h: &dyn Harness, t: &Targets) -> String {
     let events: Vec<&str> = k.events.iter().map(|(_, e)| *e).filter(|e| w.iter().any(|(x, _)| x == e)).collect();
     let mut bins: Vec<String> = w.iter().map(|(_, b)| b.display().to_string()).collect();
     bins.dedup();
-    match (events.len(), missing.is_empty()) {
-        (0, _) => format!("not wired ({})", path.display()),
-        (_, true) => format!("wired: {} -> {}", path.display(), bins.join(", ")),
+    match events.len() {
+        0 if k.switched_off(text.as_deref()) => format!("switched off: {} (borg's group has \"enabled\": false; install keeps it off)", path.display()),
+        0 => format!("not wired ({})", path.display()),
+        _ if missing.is_empty() => format!("wired: {} -> {}", path.display(), bins.join(", ")),
         _ => format!("PARTIAL ({} only): {} -> {}", events.join(","), path.display(), bins.join(", ")),
     }
 }
@@ -419,6 +425,9 @@ fn hook_checks(h: &dyn Harness, k: &Hooks, t: &Targets) -> Vec<(Level, String)> 
     }
     let wired = k.wired(text.as_deref());
     if wired.is_empty() {
+        if k.switched_off(text.as_deref()) {
+            out.push((Level::Ok, format!("{name}: borg's group in {} is switched off (\"enabled\": false); borg install keeps it off", path.display())));
+        }
         return out;
     }
     let missing = k.missing(&wired);
@@ -756,6 +765,8 @@ fn run(action: Action, hs: &[&dyn Harness], t: &Targets, bin: &Path, apply_flag:
     let stamp = format!("{}Z", utc(learn::now_ms()));
     let mut code = 0;
     for &h in hs {
+        // One CLI version per harness for the plan shown and every replan before a write.
+        let t = &t.pinned(action, h);
         let changes = match plan(action, h, t, bin) {
             Err(e) => {
                 eprintln!("{}: {e}", h.name());
@@ -772,7 +783,7 @@ fn run(action: Action, hs: &[&dyn Harness], t: &Targets, bin: &Path, apply_flag:
         if changes.is_empty() {
             println!("{}: nothing to change ({})", h.name(), t.path(h).display());
         } else if apply_flag {
-            code = code.max(write(h, t, &changes, &stamp));
+            code = code.max(write(&Replan { action, targets: t, bin }, h, &changes, &stamp));
         } else {
             for c in &changes {
                 print!("{}", diff(&c.path, c.before.as_deref(), c.after.as_deref()));
@@ -795,28 +806,6 @@ fn footer(action: Action, apply_flag: bool, code: i32) {
     {
         println!("{hint}");
     }
-}
-
-/// Writes `h`'s changes under `t` in order, each reported on its own line, then tidies the directories
-/// of borg's own files (install/own.rs) that are left empty; 1 if any write failed. `borg install` and
-/// `borg setup` both write through here.
-fn write(h: &dyn Harness, t: &Targets, changes: &[Change], stamp: &str) -> i32 {
-    let mut code = 0;
-    for c in changes {
-        match apply(c, stamp) {
-            Ok(backup) => {
-                let b = backup.map(|b| format!(" (backup {})", b.display())).unwrap_or_default();
-                let what = if c.after.is_some() { "wrote" } else { "removed" };
-                println!("{}: {what} {}{b}", h.name(), c.path.display());
-            }
-            Err(e) => {
-                eprintln!("{}: {}: {e}", h.name(), c.path.display());
-                code = 1;
-            }
-        }
-    }
-    t.own(h).tidy();
-    code
 }
 
 #[cfg(test)]
@@ -1082,7 +1071,7 @@ mod tests {
         std::fs::write(&tui, "// mine").unwrap();
         let (changes, notes) = plan(Action::Uninstall, OPENCODE, &t, bin).unwrap();
         assert!(changes.iter().any(|c| c.path == t.path(OPENCODE)) && !changes.iter().any(|c| c.path == tui));
-        assert!(notes.iter().any(|n| n.contains("tui.tsx: left alone")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.is_about(&tui) && n.text.contains("tui.tsx: left alone")), "the note is about the part itself: {notes:?}");
         assert_eq!(changes.len(), 1 + skill);
         apply_all(Action::Uninstall);
         assert_eq!(std::fs::read_to_string(&tui).unwrap(), "// mine");
@@ -1462,8 +1451,8 @@ mod tests {
         let t = Targets::under(&home);
         let (change, notes) = plan(Action::Install, &Noted("git"), &t, Path::new("/b/borg")).unwrap();
         assert_eq!(change.len(), 1 + skill::FILES.len(), "the hook config and the skill");
-        assert_eq!(notes, ["run /hooks in noted and trust borg"]);
-        assert_eq!(plan(Action::Uninstall, &Noted("git"), &t, Path::new("/b/borg")).unwrap().1, Vec::<String>::new());
+        assert_eq!(notes, [Note { about: None, text: "run /hooks in noted and trust borg".into() }]);
+        assert_eq!(plan(Action::Uninstall, &Noted("git"), &t, Path::new("/b/borg")).unwrap().1, Vec::<Note>::new());
         let checks = harness_checks([&Noted("git") as &dyn Harness].into_iter(), &t);
         assert!(checks[0].0 == Level::Ok && checks[0].1.starts_with("git: git version"), "{checks:?}");
         assert_eq!(checks[1], (Level::Warn, format!("noted: {} is not trusted", home.join(".noted/hooks.json").display())));

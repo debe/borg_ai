@@ -459,12 +459,20 @@ wrong fix links; that replay has not run, so `BORG_REGRESS` stays `links`.
   for it yet.
 - Turn-end asking of the engineer (`BORG_QUEEN=on`) failed its test and is off.
 - omp, opencode and Codex get no early delivery of ordinary lessons yet; standing lessons (ratified
-  constraints) do arrive early there.
+  constraints) do arrive early there. Antigravity's early delivery is on with no
+  evaluation behind it.
 - omp gives a stop 30 s, which no setting changes. borg's stop budget there is 28 s, so the turn-end call stops
   after at most 25 s (less what the stop spent before it; 18 s while live mode's wait took 7 s); about
   one in eight measured turn-end calls took longer than 18 s, and such a turn ends without questions.
-- On omp, opencode and Codex a free hand-over's evidence is the turn's tool calls and edits, not the
-  agent's prose.
+- On omp, opencode, Codex and Antigravity a free hand-over's evidence is the turn's tool calls
+  and edits, not the agent's prose.
+- Antigravity shows context only at a turn's first model call, never after a tool call, and records an
+  edit only through `edit_file` or `write_file`: an edit through an MCP or other tool is not in `.edits`.
+  Its subagent handling and `write_file` follow its docs, unrecorded. History of a conversation that is
+  not its workspace's last has no cwd and counts as off. An answer is the next prompt after a model turn
+  ending in `?`, so a rhetorical question makes it an answer; its `ask_question` tool is not read (no
+  record seen yet).
+- Antigravity cannot wake an idle session, and its sub-agent runs are not read for review → fix.
 - Codex skips an untrusted hook without a word, and fires no PostToolUse for a failed `apply_patch`, a
   patch run through a shell heredoc or a command still running when it yields: borg never sees those
   edits. In code mode borg's context reaches the model only after the whole `exec` script, and codex cuts

@@ -11,7 +11,7 @@ use crate::harness::version::Version;
 use crate::harness::wiring::Hooks;
 use crate::harness::{Harness, Level};
 
-use super::{Targets, change::read, parts, version, which};
+use super::{Action, Targets, change::read, parts, version, which};
 
 /// Where [`Targets`] gets a harness CLI's version.
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +27,16 @@ impl Targets {
     #[must_use]
     pub(super) fn probing(self) -> Self {
         Targets { cli: Cli::Probe, ..self }
+    }
+
+    /// The same locations for `h` alone, its CLI's version asked once now ([`cli_version`]; never for an
+    /// uninstall, which asks nothing): `borg install` plans `h` with it and replans every file before its
+    /// write (install/writes.rs), so one process runs per gated harness, not one per file. A given
+    /// version stays as it is, with no process.
+    #[must_use]
+    pub(super) fn pinned(&self, action: Action, h: &dyn Harness) -> Targets {
+        let cli = if action == Action::Install { cli_version(self, h) } else { None };
+        Targets { cli: Cli::Given(cli), ..self.clone() }
     }
 }
 

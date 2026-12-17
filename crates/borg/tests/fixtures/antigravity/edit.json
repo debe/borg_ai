@@ -1,0 +1,25 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/{{session}}",
+  "conversationId": "{{session}}",
+  "cwd": "{{cwd}}",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "Tidy the budget handling of the Orion net",
+  "modelName": "gemini-3.6-flash-medium",
+  "result": "Made 1 replacement in {{cwd}}/calc.py starting at line 2 (+1/-1 lines).",
+  "rootConversationId": "{{session}}",
+  "stepIdx": 7,
+  "toolCall": {
+    "args": {
+      "Path": "{{cwd}}/calc.py",
+      "Replacement": "    return a + b",
+      "Target": "    return a - b"
+    },
+    "id": "call_5019402439674691",
+    "name": "edit_file"
+  },
+  "transcriptPath": "{{transcript}}",
+  "workspacePaths": [
+    "{{cwd}}"
+  ]
+}

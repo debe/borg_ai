@@ -521,7 +521,7 @@ mod tests {
         sessions: Vec<(String, &'static str)>,
         pids: Vec<(u32, &'static str)>,
     ) -> impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, crate::msg::MsgError> {
-        move |ds| crate::msg::pick(sessions.clone(), &pids, ds)
+        move |ds| crate::msg::pick(sessions.clone(), &pids, ds, Vec::new)
     }
 
     /// The live screen acknowledges the messages to the engineer a frame showed only when no session

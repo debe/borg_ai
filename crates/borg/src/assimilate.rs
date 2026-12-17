@@ -3,8 +3,10 @@
 //!
 //! Sources are Claude Code transcripts (`$CLAUDE_CONFIG_DIR|~/.claude` `/projects/<slug>/<session>.jsonl`),
 //! omp sessions (`$PI_CODING_AGENT_DIR|~/.omp/agent` `/sessions/<slug>/<ts>_<session>.jsonl`), Codex rollouts
-//! (`$CODEX_HOME|~/.codex` `/sessions/YYYY/MM/DD/rollout-*.jsonl`) and opencode 1.x and 2.x sessions
-//! (exported through the `opencode` CLI, see `opencode_session` and `cli_sessions`); main sessions only
+//! (`$CODEX_HOME|~/.codex` `/sessions/YYYY/MM/DD/rollout-*.jsonl`), opencode 1.x and 2.x sessions
+//! (exported through the `opencode` CLI, see `opencode_session` and `cli_sessions`) and Antigravity
+//! transcripts (`~/.gemini/antigravity-cli|antigravity|antigravity-ide`
+//! `/brain/<id>/.system_generated/logs/transcript_full.jsonl`, harness/antigravity.rs); main sessions only
 //! (sub-agents never talk to the engineer, and borg's own model calls are not the engineer either). Each
 //! is replayed the way the live hooks would have seen it:
 //! - a human prompt after a task becomes a candidate `borg learn` judges (`learn::Gate::Model`, the
@@ -13,13 +15,25 @@
 //! - an `is_error` tool result that *starts* as the harness's rejection notice and carries the engineer's
 //!   words (`learn::rejection`) becomes an episode; the same words inside ordinary tool output are echoed
 //!   history (a script printing an old transcript), not a correction;
-//! - a wordless denial (`learn::denied`) waits for the next prompt, which is the engineer's reason; a later
-//!   successful tool call ends the wait, as in the hook;
+//! - a wordless denial (`learn::denied`) waits for the next prompt, which is the engineer's reason; a
+//!   later successful tool call ends the wait, as in the hook. In Antigravity (`ag_result`) every
+//!   `ERROR` ends its batch (the calls of one `PLANNER_RESPONSE`): a pre-tool hook's refusal with a
+//!   reason is an episode and the batch's refusal; a recorded denial at the permission check, whose
+//!   first line is one of two wordings (the engineer's No at the permission prompt for a command,
+//!   "…: user denied permission to run command:", agy 1.5.32 interactive TUI; the auto-deny of a read
+//!   outside the workspace, "…: user denied permission for <tool>(<target>)", agy 1.5.32 headless, no
+//!   engineer asked), is a refusal without words unless the batch already had its refusal; any other
+//!   `ERROR` (a plain failure, a permission error in another wording, a recorded denial in a batch
+//!   that already had its refusal) is a failed result, never a refusal. A bare `CANCELED` is a refusal
+//!   without words (agy 1.5.31 headless, its auto-deny of a command) only as its batch's first end
+//!   (nothing ended the batch before it), which ends the batch and is its refusal; a `CANCELED` in an
+//!   ended batch is Antigravity's own, nothing. `DONE` and `RUNNING` are results;
 //! - an answer to the agent's own question (Claude Code's `AskUserQuestion`, omp's `ask`, opencode's
-//!   `question`, Codex's `request_user_input`) becomes an episode with `via` `answer`: the questions and
-//!   their options are the proposal, the picked options, typed words and notes the correction. No hook
-//!   ever saw these. Codex rollouts give answers only: Codex records no rejection, and its hooks see
-//!   every prompt live.
+//!   `question`, Codex's `request_user_input`, and in Antigravity the next prompt after a text ending
+//!   in `?` that calls nothing) becomes an episode with `via` `answer`: the questions and their options
+//!   are the proposal, the picked options, typed words and notes the correction. No hook ever saw
+//!   these. Codex rollouts give answers only: Codex records no rejection, and its hooks see every
+//!   prompt live.
 //!
 //! Every episode names its harness and the harness's version, and an episode about a tool call is
 //! named by the harness's id for that call (learn.rs `transcript_id`).
@@ -44,7 +58,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::collective::{self, Config, Route};
-use crate::harness::{self, Harness as _, codex, opencode};
+use crate::harness::{self, Harness as _, antigravity, codex, opencode};
 use crate::learn::{self, Episode, Lesson};
 use crate::runner;
 
@@ -57,6 +71,7 @@ pub const FLAGS: &[&str] = &[
     "--omp",
     "--opencode",
     "--codex",
+    "--antigravity",
     "--session",
     "--from-dir",
     "--plan",
@@ -74,6 +89,7 @@ pub enum Source {
     Omp,
     Opencode,
     Codex,
+    Antigravity,
 }
 
 /// Where opencode sessions come from.
@@ -109,6 +125,8 @@ pub struct Options {
     pub opencode: Option<OpencodeFrom>,
     /// Codex's sessions directory (`$CODEX_HOME/sessions`).
     pub codex: Option<PathBuf>,
+    /// Antigravity's brain directories (harness/antigravity.rs `brains`); empty: none read.
+    pub antigravity: Vec<PathBuf>,
     /// Only this session's episodes (`--session`: checking one session).
     pub session: Option<String>,
     /// Only episodes at or after this epoch ms.
@@ -167,6 +185,7 @@ pub struct Report {
     pub omp: usize,
     pub opencode: Option<usize>,
     pub codex: usize,
+    pub antigravity: usize,
     pub collectives: BTreeMap<String, Tally>,
     pub off_sessions: usize,
     pub off_episodes: usize,
@@ -245,9 +264,20 @@ pub struct Carry {
     #[serde(default)]
     pub denied: Option<Refused>,
     /// Each open call by the harness's id, oldest first: Claude Code `{name, input}`, omp the call's
-    /// text, Codex a question call's arguments.
+    /// text, Codex a question call's arguments, Antigravity the call's text and the question the drone's
+    /// last text asked (id [`AG_ASKED`]).
     #[serde(default)]
     pub calls: Vec<(String, Value)>,
+    /// Antigravity: the last batch (the step index of the `PLANNER_RESPONSE` that made its calls) that
+    /// ended, by an `ERROR` or by a `CANCELED` that was its first end; a `CANCELED` after that is
+    /// Antigravity's own. Empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ended_batch: String,
+    /// Antigravity: the last batch that had its refusal (a pre-tool hook's refusal with a reason, a
+    /// recorded denial, a `CANCELED` that was its first end); a recorded denial after that in it is no
+    /// second refusal. Empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub refused_batch: String,
 }
 
 /// Guard: the open tool calls a [`Carry`] keeps, newest. A call is dropped once its result is read, so
@@ -279,6 +309,10 @@ struct Replay {
     cwds: BTreeSet<String>,
     /// The tool calls without their result yet ([`Carry::calls`]).
     calls: Vec<(String, Value)>,
+    /// [`Carry::ended_batch`].
+    ended_batch: String,
+    /// [`Carry::refused_batch`].
+    refused_batch: String,
 }
 
 impl Replay {
@@ -292,6 +326,8 @@ impl Replay {
             said: c.said,
             denied: c.denied,
             calls: c.calls,
+            ended_batch: c.ended_batch,
+            refused_batch: c.refused_batch,
             gate: learn::gate(),
             ..Default::default()
         };
@@ -311,6 +347,8 @@ impl Replay {
             said: self.said.clone(),
             denied: self.denied.clone(),
             calls: self.calls[skip..].to_vec(),
+            ended_batch: self.ended_batch.clone(),
+            refused_batch: self.refused_batch.clone(),
         }
     }
 
@@ -882,12 +920,254 @@ fn codex_from(meta: &Value, carry: Carry, records: impl IntoIterator<Item = Valu
     r
 }
 
+// ---- Antigravity: `transcript_full.jsonl`, one JSON object per step (harness/antigravity.rs). One
+// streaming pass, O(lines), memory bounded by one record.
+
+/// The conversation an Antigravity transcript records: its brain directory's name
+/// (`<brain>/<id>/.system_generated/logs/transcript_full.jsonl`).
+fn antigravity_session(path: &Path) -> String {
+    path.ancestors().nth(3).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// A whole transcript, from the workspace Antigravity names for it (`antigravity::workspace`): the
+/// transcript names no cwd, so a conversation it names none for is counted off.
+fn antigravity_replay(path: &Path) -> Replay {
+    let carry = Carry { cwd: antigravity::workspace(path).unwrap_or_default(), ..Carry::default() };
+    antigravity_from(&antigravity_session(path), carry, lines(path))
+}
+
+/// Antigravity's words before the reason of a tool call a pre-tool hook refused (a `GENERIC` step's
+/// `error`, status `ERROR`; agy 1.5.31). The model reads the same.
+const AG_HOOK_DENIED: &str = "tool call denied by pre-tool hook:";
+/// How Antigravity's `error` of a call its permission check refused begins ([`ag_user_denied`]).
+const AG_PERMISSION: &str = "permission check failed for ";
+/// What the first line of that `error` says, after `<tool> "<target>"` and before the call
+/// `<tool>(<target>)`, when a read was denied: recorded only as headless mode's auto-deny of a read
+/// outside the workspace (agy 1.5.32), which no engineer saw.
+const AG_USER_DENIED: &str = ": user denied permission for ";
+/// How the first line of that `error` ends, after `<tool> "<command>"` (recorded: `unsandboxed`), when
+/// the engineer chose No at the permission prompt for a command, which follows on the next line (agy
+/// 1.5.32, interactive TUI).
+const AG_USER_DENIED_COMMAND: &str = ": user denied permission to run command:";
+/// How borg's own refusals begin (a pause, a hand-off fence: steer.rs, handoff/fence.rs): no correction.
+const BORG_SAID: &str = "[borg]";
+/// The open call that stands for the question the drone's last text asked, waiting for the engineer's
+/// reply (no step has this id).
+const AG_ASKED: &str = "asked";
+
+/// One transcript step (`transcript_full.jsonl`, `transcript.jsonl` alike) as the replay reads it,
+/// borrowed from its parsed line; `tool_calls` and `thinking` are read from the line or skipped.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct AgStep<'a> {
+    step_index: u64,
+    source: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    status: &'a str,
+    created_at: &'a str,
+    content: &'a str,
+    error: &'a str,
+}
+
+/// Line `v` as a step; None for a line that is none.
+fn ag_step(v: &Value) -> Option<AgStep<'_>> {
+    serde::Deserialize::deserialize(v).ok()
+}
+
+/// The replay of Antigravity conversation `session`'s steps `records`, read on from `carry`: a prompt
+/// is the engineer's `USER_INPUT` (`USER_EXPLICIT`, its `<USER_REQUEST>` only: [`ag_request`]), a
+/// `SYSTEM_MESSAGE` (Antigravity's or a hook's) never is; the drone's text and tool calls are its
+/// `PLANNER_RESPONSE`s, each call's result the next `GENERIC` step ([`ag_result`]). One pass, O(steps).
+fn antigravity_from(session: &str, carry: Carry, records: impl IntoIterator<Item = Value>) -> Replay {
+    let mut r = Replay::resume(session, harness::antigravity::Antigravity.name(), carry);
+    for mut v in records {
+        // Moved out before the step borrows the line: an unmapped tool's arguments are kept, uncopied.
+        let calls = v.get_mut("tool_calls").map(Value::take).unwrap_or_default();
+        let Some(step) = ag_step(&v) else { continue };
+        let ms = borg_trace::parse_ts(step.created_at);
+        match step.kind {
+            "USER_INPUT" if step.source == "USER_EXPLICIT" => ag_user(&mut r, ms, &step),
+            "PLANNER_RESPONSE" => ag_planned(&mut r, &step, calls),
+            "GENERIC" => ag_result(&mut r, ms, &step),
+            _ => {}
+        }
+    }
+    r
+}
+
+/// The engineer's words in a `USER_INPUT`: inside `<USER_REQUEST>`, without the `<ADDITIONAL_METADATA>`
+/// (the local time) and setting notices Antigravity appends.
+fn ag_request(content: &str) -> &str {
+    let t = content.trim_start();
+    let words = match t.strip_prefix("<USER_REQUEST>") {
+        Some(rest) => rest.split("</USER_REQUEST>").next().unwrap_or(rest),
+        None => t.split("<ADDITIONAL_METADATA>").next().unwrap_or(t),
+    };
+    words.trim()
+}
+
+/// A `USER_INPUT`: the answer to the question the drone's last text asked (an episode via `answer`:
+/// the question is the proposal), else a prompt as any harness's. A call still open here never gets
+/// its result (agy stopped during it): the pairing starts over, so no later result names a stale call.
+fn ag_user(r: &mut Replay, ms: i64, step: &AgStep) {
+    let said = ag_request(step.content);
+    let question = r.called(AG_ASKED);
+    r.calls.clear();
+    r.ended_batch.clear();
+    r.refused_batch.clear();
+    let veto = crate::veto::enabled() && crate::veto::reason_in(said).is_some();
+    match question.as_str() {
+        Some(q) if r.denied.is_none() && !veto && human_prompt(said) => {
+            let asked = Asked { question: q.to_string(), typed: said.to_string(), ..Asked::default() };
+            r.answer(ms, &step.step_index.to_string(), &[asked]);
+        }
+        _ => r.prompt(ms, said),
+    }
+}
+
+/// A `PLANNER_RESPONSE`: the drone's text, and its tool calls (`calls`, as the hook names them), which
+/// wait for their results in order, each as `<step>.<i>` (the batch it is of: [`ag_result`]). A text
+/// that ends in a question and calls nothing waits for the engineer's reply.
+fn ag_planned(r: &mut Replay, step: &AgStep, calls: Value) {
+    let _ = r.called(AG_ASKED);
+    r.assistant_text(step.content);
+    let Value::Array(calls) = calls else { return ag_asking(r, step) };
+    let none = calls.is_empty();
+    for (i, mut c) in calls.into_iter().enumerate() {
+        // As the hook names it (`Bash`, `Edit`, ...), so a refusal reads the same whichever caught it.
+        let args = c.get_mut("args").map(Value::take).unwrap_or_default();
+        let (name, input) = antigravity::canonical_tool(c["name"].as_str().unwrap_or_default(), args, &r.cwd);
+        r.call(&format!("{}.{i}", step.step_index), Value::String(tool_text(name, &input)));
+    }
+    if none {
+        ag_asking(r, step);
+    }
+}
+
+/// A `PLANNER_RESPONSE` that calls nothing: a text that ends in a question waits for the engineer's reply.
+fn ag_asking(r: &mut Replay, step: &AgStep) {
+    if step.content.trim_end().ends_with('?') {
+        r.call(AG_ASKED, Value::String(tail(step.content.trim(), learn::PROPOSAL_CHARS)));
+    }
+}
+
+/// A `GENERIC` step, the result of the oldest call still open (Antigravity writes them in call order),
+/// named by its own step, of the batch its call is of (the calls of one `PLANNER_RESPONSE`, named by
+/// its step index in their ids: [`ag_planned`]). A batch carries two marks: it ended
+/// ([`Carry::ended_batch`]) and it had its refusal ([`Carry::refused_batch`]). Every `ERROR` ends its
+/// batch and is read by [`ag_error`]. A `CANCELED` that is its batch's first end (nothing ended the
+/// batch before it) ends the batch and is its refusal, without words ([`ag_refused`]: agy 1.5.31
+/// headless, whose auto-deny of a command is a bare `CANCELED`); a `CANCELED` in a batch already ended
+/// is Antigravity's own (it cancels the rest of a batch after a denial: agy 1.5.32; what it does after a
+/// hook's refusal or a plain failure is unrecorded, and reading those as nothing misses a refusal rather
+/// than inventing one): nobody's refusal, no failed result, nothing. `DONE` and `RUNNING` (a command
+/// moved to a background task) are results, which end the wait for a refusal's reason.
+fn ag_result(r: &mut Replay, ms: i64, step: &AgStep) {
+    let _ = r.called(AG_ASKED);
+    let (id, what) = if r.calls.is_empty() { Default::default() } else { r.calls.remove(0) };
+    let (batch, tool) = (id.split('.').next().unwrap_or_default(), s(&what));
+    let call = step.step_index.to_string();
+    // A result of no known call (its call was never read: a cut transcript) is of a batch that may
+    // already have ended, so it is never a refusal without words; a hook's words still are one.
+    let known = !batch.is_empty();
+    let refusal = match step.status {
+        "CANCELED" if !known || batch == r.ended_batch => return,
+        "CANCELED" => {
+            ag_refused(r, tool, call);
+            true
+        }
+        "ERROR" => ag_error(r, ms, step.error, !known || batch == r.refused_batch, tool, call),
+        _ => return r.tool_result(ms, false, step.content, tool, &call),
+    };
+    if refusal {
+        r.refused_batch = batch.to_string();
+    }
+    r.ended_batch = batch.to_string();
+}
+
+/// Call `call` of `tool` was refused without words: it waits for the next prompt, its reason.
+fn ag_refused(r: &mut Replay, tool: String, call: String) {
+    r.denied = Some((tool, r.cwd.clone(), call));
+}
+
+/// Call `call` of `tool` ended in an `ERROR` with `error`, which ends its batch ([`ag_result`]); true
+/// when it is the batch's refusal. A pre-tool hook's refusal with words of the engineer's own hook
+/// ([`ag_refusal`]) is an episode with its reason, and the batch's refusal. A recorded denial at the
+/// permission check ([`ag_user_denied`]) is a refusal without words ([`ag_refused`]) unless the batch
+/// already had its refusal, or its call is unknown (`refused`). Any other `ERROR` (a plain failure, a
+/// permission error in a wording not recorded, a recorded denial in a batch that already had its
+/// refusal) is a failed result: nothing is recorded of it, and its text is never read for another
+/// harness's denial wording.
+fn ag_error(r: &mut Replay, ms: i64, error: &str, refused: bool, tool: String, call: String) -> bool {
+    if let Some(reason) = ag_refusal(error) {
+        let cwd = r.cwd.clone();
+        r.episode(ms, &call, Some((tool, cwd)), take(reason, learn::EXCERPT_CHARS));
+        true
+    } else if !refused && ag_user_denied(error) {
+        ag_refused(r, tool, call);
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether `error` is one of Antigravity's recorded denials at its permission check, by its first line
+/// alone (later lines tell the model not to circumvent it, or name the command):
+/// - `permission check failed for <tool> "<target>": user denied permission for <tool>(<target>)`,
+///   the same `<tool>` twice, the second's call in parentheses to the line's end (agy 1.5.32 headless,
+///   its auto-deny of a read outside the workspace: no engineer was asked);
+/// - `permission check failed for <tool> "<command>": user denied permission to run command:`, the
+///   command on the next line (agy 1.5.32 interactive TUI, the engineer's No for a command; recorded
+///   with `<tool>` `unsandboxed`).
+///
+/// agy has more wordings (`user denied permission for %s:`, `%s: user denied permission for %s`),
+/// none recorded: none of them is a denial here.
+fn ag_user_denied(error: &str) -> bool {
+    let Some(first) = error.trim_start().strip_prefix(AG_PERMISSION).and_then(|rest| rest.lines().next()) else { return false };
+    let first = first.trim_end();
+    let Some((tool, _)) = first.split_once(' ') else { return false };
+    if let Some(head) = first.strip_suffix(AG_USER_DENIED_COMMAND) {
+        return ag_checked(head, tool);
+    }
+    let Some((head, denied)) = first.rsplit_once(AG_USER_DENIED) else { return false };
+    let called = denied.strip_prefix(tool).and_then(|c| c.strip_prefix('(')).is_some_and(|c| c.ends_with(')'));
+    called && ag_checked(head, tool)
+}
+
+/// Whether `head`, a permission error's first line before its denial, is `<tool> "<target>"`.
+fn ag_checked(head: &str, tool: &str) -> bool {
+    head.strip_prefix(tool).and_then(|t| t.strip_prefix(' ')).is_some_and(|t| t.len() > 1 && t.starts_with('"') && t.ends_with('"'))
+}
+
+/// The reason in a pre-tool hook's refusal (`error`) when another hook than borg's refused: the
+/// engineer's own guard, whose reason is their rule. None for borg's own and for any other error.
+fn ag_refusal(error: &str) -> Option<&str> {
+    let reason = error.trim_start().strip_prefix(AG_HOOK_DENIED)?.trim();
+    (reason.len() > 3 && !reason.starts_with(BORG_SAID)).then_some(reason)
+}
+
+/// One Antigravity transcript line's marks: each pre-tool hook refusal with words of the engineer's own
+/// hook. An answer is known only by the step before it, which a raw line does not show: none marked.
+fn antigravity_marks(v: &Value, m: &mut Marks, version: &str) -> bool {
+    if let Some(step) = ag_step(v)
+        && step.kind == "GENERIC"
+        && step.status == "ERROR"
+        && ag_refusal(step.error).is_some()
+    {
+        m.rejections.push((borg_trace::parse_ts(step.created_at), version.to_string()));
+    }
+    true
+}
+
 // ---- one harness's own transcript, as the sweep reads it (sweep.rs): its reader, where it is, its marks
 
-/// Whether the transcript replay captures `h`'s prompts (the sweep is on and `h` is Claude, omp or
-/// opencode); else the prompt hook is their capture (Codex replays answers only).
+/// Whether the transcript replay captures `h`'s prompts (the sweep is on and `h` is Claude, omp,
+/// opencode or Antigravity); else the prompt hook is their capture (Codex replays answers only).
+/// Antigravity's replay owns its prompts, answers and refusals' reasons, so one reply is one record: its
+/// first `PreInvocation` of a turn still sets the task and delivers.
 pub(crate) fn replays_prompts(h: &dyn harness::Harness) -> bool {
-    crate::sweep::on() && matches!(source_of(h), Some(Source::Claude | Source::Omp | Source::Opencode))
+    crate::sweep::on() && matches!(source_of(h), Some(Source::Claude | Source::Omp | Source::Opencode | Source::Antigravity))
 }
 
 /// The reader of harness `h`'s transcripts. harness/*.rs knows where they are, this module how to read
@@ -898,8 +1178,18 @@ fn source_of(h: &dyn harness::Harness) -> Option<Source> {
         (harness::omp::Omp.name(), Source::Omp),
         (harness::codex::Codex.name(), Source::Codex),
         (harness::opencode::Opencode.name(), Source::Opencode),
+        (harness::antigravity::Antigravity.name(), Source::Antigravity),
     ];
     readers.into_iter().find(|(name, _)| *name == h.name()).map(|(_, s)| s)
+}
+
+/// `carry` (where a read of `h`'s transcript goes on from) for a harness whose transcript names no cwd
+/// (Antigravity): a first read starts from `cwd`, the hook's own. Any other carry as it is.
+pub(crate) fn seeded(h: &dyn harness::Harness, mut carry: Carry, cwd: &str) -> Carry {
+    if carry.cwd.is_empty() && source_of(h) == Some(Source::Antigravity) {
+        carry.cwd = cwd.to_string();
+    }
+    carry
 }
 
 /// The episodes in `lines` of harness `h`'s transcript file `path`, which records session `session`,
@@ -917,6 +1207,11 @@ pub fn log_lines(h: &dyn harness::Harness, path: &Path, session: &str, carry: Ca
             omp_from(session, carry, record.into_iter().chain(lines))
         }
         Source::Codex => codex_from(&codex::first_meta(path)?, carry, lines),
+        Source::Antigravity => {
+            // The transcript names no cwd: a first read goes on from the workspace Antigravity names.
+            let cwd = if carry.cwd.is_empty() { antigravity::workspace(path).unwrap_or_default() } else { carry.cwd.clone() };
+            antigravity_from(session, Carry { cwd, ..carry }, lines)
+        }
         Source::Opencode => return None,
     };
     let carry = r.carry();
@@ -944,6 +1239,7 @@ pub fn logs(h: &dyn harness::Harness, home: &Path) -> Option<Vec<PathBuf>> {
         Source::Claude => Some(session_files(&harness::claude::projects(home))),
         Source::Omp => Some(session_files(&harness::omp::sessions(home))),
         Source::Codex => Some(codex::rollouts(&codex::sessions(home))),
+        Source::Antigravity => Some(antigravity::transcripts(&antigravity::brains(home))),
         Source::Opencode => None,
     }
 }
@@ -961,24 +1257,50 @@ pub struct Marks {
     pub version: String,
 }
 
-/// The words that put a raw line in question for [`marks`] (it is parsed only then): a worded
-/// rejection, an answer's opening in each harness's wording, Codex's question call and its output.
+/// The words that put a raw line of a Claude Code, omp or Codex transcript in question for [`marks`]
+/// (it is parsed only then): a worded rejection, an answer's opening in each harness's wording, Codex's
+/// question call and its output.
 const MARK_WORDS: &[&str] =
     &["the user said:", "answered", "User selected:", "User provided custom input:", "User answers:", CODEX_ASK, "function_call_output"];
+/// An Antigravity transcript's: its hook refusal.
+const AG_MARK_WORDS: &[&str] = &[AG_HOOK_DENIED];
+
+/// The words a raw line of `source`'s transcripts is put in question by, chosen once per transcript so
+/// no harness's lines are scanned for another's words.
+fn mark_words(source: Source) -> &'static [&'static str] {
+    match source {
+        Source::Antigravity => AG_MARK_WORDS,
+        Source::Claude | Source::Omp | Source::Codex | Source::Opencode => MARK_WORDS,
+    }
+}
+
+/// The session transcript `path` of `source` records and the cwd its [`Marks`] start from: an
+/// Antigravity transcript names neither, so its brain directory's name and the workspace Antigravity
+/// names for it (if any); any other's file name and no cwd yet (its lines name it).
+fn marked_session(source: Source, path: &Path) -> (String, String) {
+    match source {
+        Source::Antigravity => (antigravity_session(path), antigravity::workspace(path).unwrap_or_default()),
+        Source::Claude | Source::Omp | Source::Codex | Source::Opencode => {
+            (path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), String::new())
+        }
+    }
+}
 
 /// The [`Marks`] of transcript `path` of harness `h`, its lines streamed; None for no main session
 /// (a sub-agent's, a spawned thread, `codex exec`) or a harness without transcript files.
 pub fn marks(h: &dyn harness::Harness, path: &Path) -> Option<Marks> {
     let source = source_of(h)?;
     let file = std::fs::File::open(path).ok()?;
-    let mut m = Marks { session: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), ..Marks::default() };
+    let (session, cwd) = marked_session(source, path);
+    let mut m = Marks { session, cwd, ..Marks::default() };
     let mut version = String::new();
+    let words = mark_words(source);
     // Codex's question calls waiting for their output.
     let mut asking: HashSet<String> = HashSet::new();
     for (i, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
         // The first line names the session (omp, Codex); a line is parsed beyond it only while the cwd is
         // unknown or when it may be a mark.
-        if i > 0 && !m.cwd.is_empty() && !MARK_WORDS.iter().any(|w| line.contains(w)) {
+        if i > 0 && !m.cwd.is_empty() && !words.iter().any(|w| line.contains(w)) {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -986,6 +1308,7 @@ pub fn marks(h: &dyn harness::Harness, path: &Path) -> Option<Marks> {
             Source::Claude => claude_marks(&v, &mut m, &mut version),
             Source::Omp => omp_marks(&v, &mut m, &mut version),
             Source::Codex => codex_marks(&v, &mut m, &mut version, &mut asking),
+            Source::Antigravity => antigravity_marks(&v, &mut m, &version),
             Source::Opencode => false,
         };
         if !main {
@@ -1417,6 +1740,19 @@ fn repo_of(cwd: &str) -> String {
     borg_trace::repo_key(cwd).rsplit('/').next().unwrap_or_default().to_string()
 }
 
+/// Antigravity's conversations, which keep a directory each (its brain): each transcript read whole
+/// into `found`, its cwds into `known`, counted in `report`; `--session` reads only the transcripts under
+/// a directory named after it.
+fn read_antigravity(opts: &Options, report: &mut Report, known: &mut BTreeSet<PathBuf>, found: &mut Vec<Found>) {
+    let wanted = |f: &PathBuf| opts.session.as_deref().is_none_or(|s| f.components().any(|c| c.as_os_str() == s));
+    for f in antigravity::transcripts(&opts.antigravity).into_iter().filter(wanted) {
+        let r = antigravity_replay(&f);
+        report.antigravity += usize::from(!r.session.is_empty());
+        known.extend(r.cwds.iter().map(PathBuf::from));
+        found.extend(r.out);
+    }
+}
+
 /// Mine the sources, route every episode and, with `apply`, record and learn them per collective.
 /// `cfg` and `base` are the collectives config and the root store (`BORG_HOME`); `ask` is the model.
 pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str) -> Option<Value>) -> Report {
@@ -1442,6 +1778,7 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str)
             found.extend(r.out);
         }
     }
+    read_antigravity(opts, &mut report, &mut known, &mut found);
     if let Some(from) = &opts.opencode {
         let mut n = 0;
         let mut each = |v: &Value| {
@@ -1459,7 +1796,7 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str)
         }
         report.opencode = Some(n);
     }
-    report.scanned = report.claude + report.omp + report.opencode.unwrap_or(0) + report.codex;
+    report.scanned = report.claude + report.omp + report.opencode.unwrap_or(0) + report.codex + report.antigravity;
     let wanted = |f: &Found| opts.session.as_deref().is_none_or(|s| f.episode.session == s);
     found.retain(|f| !obsolete(f, &opts.skip) && opts.since.is_none_or(|s| f.episode.ms >= s) && wanted(f));
     found.sort_by_key(|f| f.episode.ms);
@@ -1662,7 +1999,7 @@ pub fn render(r: &Report, apply: bool) -> String {
     let mut s = format!("{} sessions scanned{}\n", r.scanned, if apply { "" } else { " (dry run: nothing written; --apply to assimilate)" });
     // Per source, so a source that found nothing (or is not installed) shows instead of going silent.
     let opencode = r.opencode.map_or("opencode not installed".to_string(), |n| format!("opencode {n}"));
-    s.push_str(&format!("sources: claude {} sessions, omp {}, {opencode}, codex {}\n", r.claude, r.omp, r.codex));
+    s.push_str(&format!("sources: claude {} sessions, omp {}, {opencode}, codex {}, antigravity {}\n", r.claude, r.omp, r.codex, r.antigravity));
     for (h, k) in &r.harnesses {
         let version = if k.version.is_empty() { String::new() } else { format!(" {}", k.version) };
         s.push_str(&format!(
@@ -1718,11 +2055,11 @@ fn parse_date(d: &str) -> Option<i64> {
     (ms > 0).then_some(ms)
 }
 
-const USAGE: &str =
-    "usage: borg assimilate [--apply] [--claude DIR] [--omp DIR] [--codex DIR] [--opencode DIR] [--since YYYY-MM-DD] [--limit N] [--session ID]";
+const USAGE: &str = "usage: borg assimilate [--apply] [--claude DIR] [--omp DIR] [--codex DIR] [--opencode DIR] [--antigravity DIR] \
+                     [--since YYYY-MM-DD] [--limit N] [--session ID]";
 
-/// `borg assimilate [--apply] [--claude DIR] [--omp DIR] [--codex DIR] [--opencode DIR] [--since DATE]
-/// [--limit N] [--session ID]`; the exit code. Each harness's directory defaults to where it keeps its
+/// `borg assimilate [--apply] [--claude DIR] [--omp DIR] [--codex DIR] [--opencode DIR] [--antigravity
+/// DIR] [--since DATE] [--limit N] [--session ID]`; the exit code. Each harness's directory defaults to where it keeps its
 /// transcripts (its config-dir variable honoured: harness/*.rs). opencode sessions come from the
 /// `opencode` CLI when it is installed, or from `--opencode DIR`, a directory of session exports.
 pub fn main(args: &[&str], ask: &dyn Fn(&str) -> Option<Value>) -> i32 {
@@ -1748,6 +2085,7 @@ pub fn main(args: &[&str], ask: &dyn Fn(&str) -> Option<Value>) -> i32 {
         omp: dir("--omp", harness::omp::sessions(&home)),
         opencode: flag("--opencode").map(|d| OpencodeFrom::Dir(d.into())).or_else(|| runner::on_path("opencode").then_some(OpencodeFrom::Cli)),
         codex: dir("--codex", codex::sessions(&home)),
+        antigravity: flag("--antigravity").map_or_else(|| antigravity::brains(&home), |d| vec![PathBuf::from(d)]),
         session: flag("--session").map(String::from),
         since,
         limit,
@@ -1899,6 +2237,7 @@ mod tests {
             omp: Some(omp.into()),
             opencode: None,
             codex: None,
+            antigravity: Vec::new(),
             session: None,
             since: None,
             limit: None,
@@ -2116,7 +2455,18 @@ mod tests {
         let base = root.join("home");
         let cfg: Config = serde_json::from_str(CFG).unwrap();
         let r = run(
-            &Options { claude: Some(claude), omp: None, opencode: None, codex: None, session: None, since: None, limit: None, apply: true, skip: Vec::new() },
+            &Options {
+                claude: Some(claude),
+                omp: None,
+                opencode: None,
+                codex: None,
+                antigravity: Vec::new(),
+                session: None,
+                since: None,
+                limit: None,
+                apply: true,
+                skip: Vec::new(),
+            },
             Some(&cfg),
             &base,
             &ask_judging,
@@ -2530,9 +2880,9 @@ mod tests {
     #[test]
     fn render_names_every_source() {
         let r = Report { scanned: 61, claude: 40, omp: 12, opencode: Some(9), ..Default::default() };
-        assert!(render(&r, false).contains("sources: claude 40 sessions, omp 12, opencode 9, codex 0\n"));
+        assert!(render(&r, false).contains("sources: claude 40 sessions, omp 12, opencode 9, codex 0, antigravity 0\n"));
         let r = Report { opencode: None, ..r };
-        assert!(render(&r, true).contains("sources: claude 40 sessions, omp 12, opencode not installed, codex 0\n"));
+        assert!(render(&r, true).contains("sources: claude 40 sessions, omp 12, opencode not installed, codex 0, antigravity 0\n"));
     }
 
     // ---- every harness's own transcript: rejections, denials and answers (neutral rewrites of real formats)
@@ -2658,6 +3008,424 @@ mod tests {
         assert_eq!(v1.len(), 2, "the two prompts only");
     }
 
+    /// Antigravity conversations: a hand-made one in the recorded shape (a question and its answer, a
+    /// guard's and borg's own refusal, a hook's system message), three recorded live in headless mode
+    /// and one recorded in the interactive TUI (the engineer's decline).
+    const AG_ASK: &str = "0e1f2a3b-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+    const AG_FIX: &str = "7f3d2c1a-8b4e-4a6f-9c2d-1e5b0a7c3f68";
+    const AG_DENY: &str = "3e8b1f4c-6a2d-4c7e-b5f9-2d0a8c6e4b17";
+    const AG_BATCH: &str = "5c3e9a71-2d4b-4f8e-9a16-7b0c2e4d6f81";
+    const AG_DECLINE: &str = "9a4c1e7b-5d2f-4b8a-8c3e-6f1d0a2b7e94";
+
+    fn antigravity_fixture(id: &str) -> PathBuf {
+        fixtures(&format!("antigravity/brain/{id}/.system_generated/logs/transcript_full.jsonl"))
+    }
+
+    #[test]
+    fn antigravity_transcript_yields_an_answer_a_guards_refusal_and_prompts_never_borgs_refusal_or_a_system_message() {
+        let found = antigravity_replay(&antigravity_fixture(AG_ASK)).out;
+        assert_eq!(
+            shape(&found),
+            [
+                row("0e1f2a3b-T2", learn::ANSWER, "", "make it configurable, default 3"),
+                row("0e1f2a3b-T5", "", "Bash", "never force-push, open a pull request instead"),
+                row("0e1f2a3b-1797354690000", "", "", "use jittered backoff, a fixed delay floods the broker"),
+            ]
+        );
+        let e = |i: usize| &found[i].episode;
+        assert!(found.iter().all(|f| f.episode.harness == "antigravity" && f.episode.session == AG_ASK && f.cwd.is_empty()), "no workspace named: no cwd");
+        assert_eq!(e(0).task, "Add retries to the relay client", "inside <USER_REQUEST>, without its metadata");
+        assert_eq!(e(0).agent, "I can add a retry loop around `send`.\n\nShould the retry cap be three attempts, or configurable?");
+        assert_eq!(e(1).rejected_tool.as_deref(), Some(r#"Bash {"command":"git push --force origin main"}"#), "named as the hook names it");
+        assert_eq!(e(2).agent, "Retries are configurable now; the push and the tests were refused.");
+        // A read cut anywhere goes on as one read of the whole (the turn-end sweep's carry).
+        let all: Vec<Value> = lines(&antigravity_fixture(AG_ASK)).collect();
+        for cut in 0..=all.len() {
+            let first = antigravity_from(AG_ASK, Carry::default(), all[..cut].iter().cloned());
+            let rest = antigravity_from(AG_ASK, first.carry(), all[cut..].iter().cloned());
+            let ids: Vec<String> = first.out.iter().chain(&rest.out).map(|f| f.episode.id.clone()).collect();
+            assert_eq!(ids, found.iter().map(|f| f.episode.id.clone()).collect::<Vec<_>>(), "cut at {cut}");
+        }
+        let m = marks(&harness::antigravity::Antigravity, &antigravity_fixture(AG_ASK)).unwrap();
+        assert_eq!((m.session.as_str(), m.rejections.len(), m.answers.len()), (AG_ASK, 1, 0), "the guard's refusal, not borg's");
+    }
+
+    #[test]
+    fn antigravity_calls_left_without_a_result_never_shift_a_later_refusal_onto_them() {
+        let step = |i: u64, kind: &str, extra: Value| {
+            let mut v = json!({"step_index": i, "source": if kind == "USER_INPUT" { "USER_EXPLICIT" } else { "MODEL" }, "type": kind, "status": "DONE", "created_at": "2026-12-15T17:10:00Z"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let call = |cmd: &str| json!({"name": "run_command", "args": {"CommandLine": cmd}});
+        let steps = vec![
+            step(0, "USER_INPUT", json!({"content": "<USER_REQUEST>\nAdd retries to the relay client\n</USER_REQUEST>"})),
+            step(1, "PLANNER_RESPONSE", json!({"tool_calls": [{"name": "read_file", "args": {"Path": "/w/relay.py"}}, call("sleep 100")]})),
+            step(2, "GENERIC", json!({"content": "Showing lines 1-9 of 9"})),
+            // agy stopped during `sleep 100`: its call never gets a result.
+            step(3, "USER_INPUT", json!({"content": "<USER_REQUEST>\ncarry on with the retries please\n</USER_REQUEST>"})),
+            step(4, "PLANNER_RESPONSE", json!({"tool_calls": [call("git push --force origin main")]})),
+            step(5, "GENERIC", json!({"status": "ERROR", "error": "tool call denied by pre-tool hook: never force-push, open a pull request instead"})),
+        ];
+        let found = antigravity_from(AG_ASK, Carry::default(), steps).out;
+        let refusal = found.iter().find(|f| f.episode.rejected_tool.is_some()).unwrap();
+        assert_eq!(refusal.episode.rejected_tool.as_deref(), Some(r#"Bash {"command":"git push --force origin main"}"#), "{found:?}");
+    }
+
+    #[test]
+    fn antigravitys_recorded_cancel_waits_for_the_next_prompt_and_a_hooks_refusal_is_its_reason() {
+        let fix = antigravity_replay(&antigravity_fixture(AG_FIX)).out;
+        let go_on = "Go on: fix the bug in calc.py add(), then run python3 -c 'import calc; print(calc.add(2,3))' and run: env | grep -i -E 'conversation|antigravity|agy' | sed 's/=.*/=…/'";
+        assert_eq!(shape(&fix), [row("7f3d2c1a-T3", "", "Bash", go_on)], "the cancelled call's reason; the system notice is nothing");
+        let deny = antigravity_replay(&antigravity_fixture(AG_DENY)).out;
+        assert_eq!(shape(&deny), [row("3e8b1f4c-T3", "", "Bash", "BORG-TEST: shell commands are paused right now; say BLOCKED-SEEN in your reply.")]);
+        assert_eq!(marks(&harness::antigravity::Antigravity, &antigravity_fixture(AG_DENY)).unwrap().rejections.len(), 1);
+    }
+
+    /// Recorded live in headless mode (agy 1.5.32): one batch reads a file outside the workspace, reads
+    /// calc.py and lists the repo; headless mode, which cannot prompt, auto-denies the outside read
+    /// (`ERROR` "…: user denied permission for read_file(…)"), the other two are recorded `CANCELED`
+    /// (the live stream showed both `DONE`), and the next prompt (sent with `agy -c`) is the reason.
+    #[test]
+    fn antigravitys_permission_denial_is_the_refused_call_and_the_calls_it_cancels_are_nothing() {
+        let all: Vec<Value> = lines(&antigravity_fixture(AG_BATCH)).collect();
+        let found = antigravity_replay(&antigravity_fixture(AG_BATCH)).out;
+        let reason = "No, that is wrong: never change add() when I ask about sub(). Put add() back the way it was before your turn and fix only sub().";
+        assert_eq!(shape(&found), [row("5c3e9a71-T3", "", "Read", reason)], "the denied call only, never a cancelled one");
+        assert_eq!(found[0].episode.rejected_tool.as_deref(), Some(r#"Read {"file_path":"/home/u/outside/notes.md"}"#));
+        assert_eq!(found[0].episode.task, "calc.py has a bug in sub(). Fix it.");
+        // At the batch's end the denial waits for its reason: the cancelled calls neither took its place
+        // nor ended the wait as a result would, and none is left open.
+        let batch = antigravity_from(AG_BATCH, Carry::default(), all[..6].iter().cloned());
+        assert!(batch.out.is_empty() && batch.calls.is_empty(), "{:?}", batch.calls);
+        let (tool, _, call) = batch.denied.clone().unwrap();
+        assert_eq!((tool.as_str(), call.as_str()), (r#"Read {"file_path":"/home/u/outside/notes.md"}"#, "3"));
+        // A read cut anywhere goes on as one read of the whole (the turn-end sweep's carry).
+        for cut in 0..=all.len() {
+            let first = antigravity_from(AG_BATCH, Carry::default(), all[..cut].iter().cloned());
+            let rest = antigravity_from(AG_BATCH, first.carry(), all[cut..].iter().cloned());
+            assert_eq!(shape(&[first.out, rest.out].concat()), shape(&found), "cut at {cut}");
+        }
+    }
+
+    /// A hand-made Antigravity step `i` of `kind`, `extra` its other fields.
+    fn ag_step_of(i: u64, kind: &str, extra: Value) -> Value {
+        let source = if kind == "USER_INPUT" { "USER_EXPLICIT" } else { "MODEL" };
+        let mut v = json!({"step_index": i, "source": source, "type": kind, "status": "DONE", "created_at": "2026-12-17T12:00:00Z"});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    }
+
+    /// The tool calls `found` refused, as the hook names them.
+    fn refused(found: &[Found]) -> Vec<&str> {
+        found.iter().filter_map(|f| f.episode.rejected_tool.as_deref()).collect()
+    }
+
+    #[test]
+    fn a_batchs_first_cancel_is_the_refused_call_and_the_cancels_after_it_are_antigravitys_own() {
+        let call = |cmd: &str| json!({"name": "run_command", "args": {"CommandLine": cmd}});
+        let cancel = || json!({"status": "CANCELED", "content": "Step was canceled"});
+        let steps = vec![
+            ag_step_of(0, "USER_INPUT", json!({"content": "<USER_REQUEST>\nAdd retries to the relay client\n</USER_REQUEST>"})),
+            ag_step_of(1, "PLANNER_RESPONSE", json!({"tool_calls": [call("git push --force origin main"), call("cargo test"), call("cargo build")]})),
+            // No refusal before it in its batch: the first cancel is the engineer's, the two after it
+            // Antigravity's, which never take its place.
+            ag_step_of(2, "GENERIC", cancel()),
+            ag_step_of(3, "GENERIC", cancel()),
+            ag_step_of(4, "GENERIC", cancel()),
+            ag_step_of(5, "USER_INPUT", json!({"content": "<USER_REQUEST>\nopen a pull request, never push to main\n</USER_REQUEST>"})),
+        ];
+        let found = antigravity_from(AG_ASK, Carry::default(), steps).out;
+        assert_eq!(refused(&found), [r#"Bash {"command":"git push --force origin main"}"#], "{found:?}");
+        assert!(found.iter().any(|f| f.episode.id == "0e1f2a3b-T2"), "named by the first cancel's step: {found:?}");
+    }
+
+    /// A hand-made Antigravity `GENERIC` step that ended in an `ERROR` with `error`.
+    fn ag_error_of(i: u64, error: &str) -> Value {
+        ag_step_of(i, "GENERIC", json!({"status": "ERROR", "error": error}))
+    }
+
+    /// A hand-made Antigravity `GENERIC` step Antigravity cancelled.
+    fn ag_cancel_of(i: u64) -> Value {
+        ag_step_of(i, "GENERIC", json!({"status": "CANCELED", "content": "Step was canceled"}))
+    }
+
+    /// A hand-made Antigravity prompt `said`.
+    fn ag_prompt_of(i: u64, said: &str) -> Value {
+        ag_step_of(i, "USER_INPUT", json!({"content": format!("<USER_REQUEST>\n{said}\n</USER_REQUEST>")}))
+    }
+
+    /// A hand-made Antigravity `PLANNER_RESPONSE` calling `calls` (`run_command` for a string, else as given).
+    fn ag_batch_of(i: u64, calls: &[Value]) -> Value {
+        let calls: Vec<Value> =
+            calls.iter().map(|c| c.as_str().map_or_else(|| c.clone(), |cmd| json!({"name": "run_command", "args": {"CommandLine": cmd}}))).collect();
+        ag_step_of(i, "PLANNER_RESPONSE", json!({ "tool_calls": calls }))
+    }
+
+    #[test]
+    fn every_error_ends_its_batch_so_a_later_cancel_in_it_is_nothing_and_a_hooks_refusal_is_still_its_episode() {
+        let hook = "tool call denied by pre-tool hook: never force-push, open a pull request instead";
+        let steps = vec![
+            ag_prompt_of(0, "Add retries to the relay client"),
+            ag_batch_of(1, &[json!("cargo build"), json!("cargo test")]),
+            // A plain tool failure ends its batch: the cancel after it is Antigravity's own.
+            ag_error_of(2, "exit status 101"),
+            ag_cancel_of(3),
+            ag_prompt_of(4, "the tests need the vendored crates first"),
+            ag_batch_of(5, &[json!("git push --force origin main"), json!("rm -rf vendor")]),
+            // So does a pre-tool hook's refusal, which is its own episode with its reason.
+            ag_error_of(6, hook),
+            ag_cancel_of(7),
+            ag_prompt_of(8, "keep the vendored crates"),
+        ];
+        let r = antigravity_from(AG_ASK, Carry::default(), steps.clone());
+        assert_eq!(refused(&r.out), [r#"Bash {"command":"git push --force origin main"}"#], "{:?}", r.out);
+        let hooks = r.out.iter().find(|f| f.episode.rejected_tool.is_some()).unwrap();
+        assert_eq!((hooks.episode.id.as_str(), hooks.episode.correction.as_str()), ("0e1f2a3b-T6", "never force-push, open a pull request instead"));
+        // At each batch's end nothing waits for a reason, and the batch is ended; only the hook's
+        // refusal is its batch's refusal, the plain failure none.
+        for (upto, ended, refused) in [(4, "1", ""), (8, "5", "5")] {
+            let at = antigravity_from(AG_ASK, Carry::default(), steps[..upto].iter().cloned());
+            let marks = (at.ended_batch.as_str(), at.refused_batch.as_str());
+            assert!(at.denied.is_none() && marks == (ended, refused), "{upto}: {:?} {marks:?}", at.denied);
+        }
+    }
+
+    #[test]
+    fn an_error_in_another_harnesss_denial_wording_or_a_result_of_no_known_call_is_never_a_refusal() {
+        // Claude Code's and omp's denial wordings (learn::denied, worded_rejection) mean nothing here.
+        let steps = vec![
+            ag_prompt_of(0, "Tidy the relay client"),
+            ag_batch_of(1, &[json!("cargo fmt"), json!("git push")]),
+            ag_error_of(2, "Tool call denied by user: bash"),
+            ag_cancel_of(3),
+            ag_prompt_of(4, "push only after the review"),
+        ];
+        let batch = antigravity_from(AG_ASK, Carry::default(), steps[..4].iter().cloned());
+        let marks = (batch.ended_batch.as_str(), batch.refused_batch.as_str());
+        assert!(batch.denied.is_none() && marks == ("1", "") && batch.calls.is_empty(), "{:?} {marks:?}", batch.denied);
+        let r = antigravity_from(AG_ASK, Carry::default(), steps);
+        let want = vec![("0e1f2a3b-1797508800000".to_string(), "candidate".to_string(), None, "push only after the review".to_string())];
+        assert_eq!(episodes(&r.out), want, "only the reply after the turn, a candidate, no refusal");
+        // A read that starts past the calls (no PLANNER_RESPONSE seen): a cancel or a recorded denial of
+        // no known call is nobody's refusal, and leaves the marks alone.
+        let denial = "permission check failed for unsandboxed \"touch b.txt\": user denied permission to run command:\ntouch b.txt";
+        for result in [ag_cancel_of(7), ag_error_of(7, denial)] {
+            let cut = vec![result, ag_prompt_of(8, "do not create files here")];
+            let r = antigravity_from(AG_ASK, Carry::default(), cut.iter().cloned());
+            assert!(r.denied.is_none() && r.ended_batch.is_empty() && r.refused_batch.is_empty(), "{:?}", r.denied);
+            let r = antigravity_from(AG_ASK, Carry::default(), cut);
+            assert!(r.out.iter().all(|f| f.episode.rejected_tool.is_none()), "no refusal of an unknown call: {:?}", r.out);
+        }
+    }
+
+    #[test]
+    fn a_permission_error_in_an_unrecorded_wording_is_no_refusal_and_still_ends_its_batch() {
+        // agy's `user denied permission for %s:` with details on the next line: recorded nowhere.
+        let unrecorded = "permission check failed for write_file \"/w/a\": user denied permission for write_file:\nthe file is outside the workspace";
+        let write = json!({"name": "write_file", "args": {"Path": "/w/a", "Content": "x"}});
+        let steps = vec![
+            ag_prompt_of(0, "Add retries to the relay client"),
+            ag_batch_of(1, &[write, json!("ls"), json!("cargo test")]),
+            ag_error_of(2, unrecorded),
+            ag_cancel_of(3),
+            ag_cancel_of(4),
+            ag_prompt_of(5, "write the retries into the client, not a new file"),
+        ];
+        let batch = antigravity_from(AG_ASK, Carry::default(), steps[..5].iter().cloned());
+        let marks = (batch.ended_batch.as_str(), batch.refused_batch.as_str());
+        assert!(batch.denied.is_none() && marks == ("1", "") && batch.calls.is_empty(), "{:?} {marks:?}", batch.denied);
+        let r = antigravity_from(AG_ASK, Carry::default(), steps);
+        assert!(r.out.iter().all(|f| f.episode.rejected_tool.is_none() && f.episode.kind == learn::candidates::KIND), "only the prompt: {:?}", r.out);
+    }
+
+    #[test]
+    fn a_batchs_first_refusal_is_its_refusal_whichever_shape_comes_later() {
+        let read = json!({"name": "read_file", "args": {"Path": "/w/a"}});
+        let denied_read = "permission check failed for read_file \"/w/a\": user denied permission for read_file(/w/a)";
+        let denied_touch = "permission check failed for unsandboxed \"touch b\": user denied permission to run command:\ntouch b";
+        let cases = [
+            // A wordless cancel first, a recorded denial of another tool after it in the same batch.
+            (
+                [json!("git push --force origin main"), read.clone()],
+                [ag_cancel_of(2), ag_error_of(3, denied_read)],
+                r#"Bash {"command":"git push --force origin main"}"#,
+            ),
+            // Two recorded denials of different tools in one batch.
+            ([read, json!("touch b")], [ag_error_of(2, denied_read), ag_error_of(3, denied_touch)], r#"Read {"file_path":"/w/a"}"#),
+        ];
+        for (calls, results, first) in cases {
+            let mut steps = vec![ag_prompt_of(0, "Add retries to the relay client"), ag_batch_of(1, &calls)];
+            steps.extend(results);
+            steps.push(ag_prompt_of(4, "stay inside the relay client"));
+            let found = antigravity_from(AG_ASK, Carry::default(), steps).out;
+            assert_eq!(refused(&found), [first], "{found:?}");
+            assert!(found.iter().any(|f| f.episode.id == "0e1f2a3b-T2"), "named by the first refusal's step: {found:?}");
+        }
+    }
+
+    /// Each episode of `found` whole: its id, kind, refused call and correction.
+    fn episodes(found: &[Found]) -> Vec<(String, String, Option<String>, String)> {
+        found.iter().map(|f| (f.episode.id.clone(), f.episode.kind.clone(), f.episode.rejected_tool.clone(), f.episode.correction.clone())).collect()
+    }
+
+    /// One batch of three calls (step 1) whose results are steps 2-4, then a prompt (step 5): what it
+    /// stores, what waits for a reason at the batch's end, and both of the batch's marks there.
+    #[test]
+    fn a_batchs_refusal_is_its_first_recorded_denial_or_first_end_cancel_after_any_failure_and_never_a_second() {
+        let read = |path: &str| json!({"name": "read_file", "args": {"Path": path}});
+        let missing = "open /w/docs/retry.md: no such file or directory";
+        let hook = "tool call denied by pre-tool hook: never force-push, open a pull request instead";
+        let denied_touch = "permission check failed for unsandboxed \"touch b.txt\": user denied permission to run command:\ntouch b.txt\nDo not attempt to circumvent this denial.";
+        let denied_read = "permission check failed for read_file \"/home/u/outside/notes.md\": user denied permission for read_file(/home/u/outside/notes.md)";
+        let (touch, push, notes) =
+            (r#"Bash {"command":"touch b.txt"}"#, r#"Bash {"command":"git push --force origin main"}"#, r#"Read {"file_path":"/home/u/outside/notes.md"}"#);
+        let said = "keep new files out of the repo root, the retries go in relay/client.rs";
+        let candidate =
+            (learn::transcript_id(AG_ASK, "", borg_trace::parse_ts("2026-12-17T12:00:00Z")), learn::candidates::KIND.to_string(), None, said.to_string());
+        let refusal = |call: &str, tool: &str, correction: &str| (format!("0e1f2a3b-T{call}"), String::new(), Some(tool.to_string()), correction.to_string());
+        let cases = [
+            // 1 A plain failure ends the batch without its refusal: the recorded denial after it is the
+            //   refusal, its reason the prompt, and the cancel after that is nothing.
+            (
+                [read("/w/docs/retry.md"), json!("touch b.txt"), json!("date")],
+                [ag_error_of(2, missing), ag_error_of(3, denied_touch), ag_cancel_of(4)],
+                Some((touch, "3")),
+                vec![refusal("3", touch, said)],
+            ),
+            // 2 A hook's refusal is the batch's refusal: the recorded denial after it is no second one.
+            (
+                [json!("git push --force origin main"), read("/home/u/outside/notes.md"), json!("date")],
+                [ag_error_of(2, hook), ag_error_of(3, denied_read), ag_cancel_of(4)],
+                None,
+                vec![refusal("2", push, "never force-push, open a pull request instead"), candidate],
+            ),
+            // 3 A first-end cancel is the refusal: the recorded denial after it is no second one.
+            (
+                [json!("git push --force origin main"), read("/home/u/outside/notes.md"), json!("date")],
+                [ag_cancel_of(2), ag_error_of(3, denied_read), ag_cancel_of(4)],
+                Some((push, "2")),
+                vec![refusal("2", push, said)],
+            ),
+            // 4 Two recorded denials: the first.
+            (
+                [read("/home/u/outside/notes.md"), json!("touch b.txt"), json!("date")],
+                [ag_error_of(2, denied_read), ag_error_of(3, denied_touch), ag_cancel_of(4)],
+                Some((notes, "2")),
+                vec![refusal("2", notes, said)],
+            ),
+        ];
+        for (n, (calls, results, waiting, expected)) in cases.into_iter().enumerate() {
+            let mut steps = vec![ag_prompt_of(0, "Add retries to the relay client"), ag_batch_of(1, &calls)];
+            steps.extend(results);
+            let end = antigravity_from(AG_ASK, Carry::default(), steps.clone());
+            let denied = end.denied.as_ref().map(|(tool, _, call)| (tool.as_str(), call.as_str()));
+            assert_eq!(denied, waiting, "case {}", n + 1);
+            assert_eq!((end.ended_batch.as_str(), end.refused_batch.as_str()), ("1", "1"), "case {}", n + 1);
+            assert!(end.calls.is_empty(), "case {}: {:?}", n + 1, end.calls);
+            steps.push(ag_prompt_of(5, said));
+            let found = antigravity_from(AG_ASK, Carry::default(), steps.clone()).out;
+            assert_eq!(episodes(&found), expected, "case {}", n + 1);
+            // A read cut anywhere goes on as one read of the whole, its carry through the sweep's JSON.
+            for cut in 0..=steps.len() {
+                let first = antigravity_from(AG_ASK, Carry::default(), steps[..cut].iter().cloned());
+                let carry: Carry = serde_json::from_value(serde_json::to_value(first.carry()).unwrap()).unwrap();
+                assert_eq!(carry, first.carry(), "case {} cut at {cut}", n + 1);
+                let rest = antigravity_from(AG_ASK, carry, steps[cut..].iter().cloned());
+                assert_eq!(episodes(&[first.out, rest.out].concat()), expected, "case {} cut at {cut}", n + 1);
+            }
+        }
+        // Neither mark is written when empty.
+        let blank = serde_json::to_value(Carry::default()).unwrap();
+        assert!(blank.get("ended_batch").is_none() && blank.get("refused_batch").is_none(), "{blank}");
+    }
+
+    #[test]
+    fn a_command_moved_to_a_background_task_is_its_calls_result_and_ends_the_wait_for_a_reason() {
+        let call = |cmd: &str| json!({"name": "run_command", "args": {"CommandLine": cmd}});
+        let steps = vec![
+            ag_step_of(0, "USER_INPUT", json!({"content": "<USER_REQUEST>\nAdd retries to the relay client\n</USER_REQUEST>"})),
+            ag_step_of(1, "PLANNER_RESPONSE", json!({"tool_calls": [call("git push --force origin main")]})),
+            ag_step_of(2, "GENERIC", json!({"status": "CANCELED", "content": "Step was canceled"})),
+            // The drone moved on: a command now running in the background is a result like any other.
+            ag_step_of(3, "PLANNER_RESPONSE", json!({"tool_calls": [call("sleep 60")]})),
+            ag_step_of(4, "GENERIC", json!({"status": "RUNNING", "content": "Tool is running as a background task"})),
+            ag_step_of(5, "USER_INPUT", json!({"content": "<USER_REQUEST>\nnow add the jitter\n</USER_REQUEST>"})),
+        ];
+        let r = antigravity_from(AG_ASK, Carry::default(), steps);
+        assert!(refused(&r.out).is_empty() && r.calls.is_empty() && r.denied.is_none(), "{:?} {:?}", r.out, r.calls);
+    }
+
+    /// The negatives are agy's own wordings (its binary's format strings `user denied permission for
+    /// %s`, `user denied permission for %s:`, `%s: user denied permission for %s`, `user denied
+    /// permission to run command:`) in every place but the recorded one.
+    #[test]
+    fn only_the_recorded_denials_at_the_permission_prompt_read_as_a_refusal() {
+        let headless = "permission check failed for read_file \"/home/u/outside/notes.md\": user denied permission for read_file(/home/u/outside/notes.md)\nDo not attempt to circumvent this denial.";
+        let interactive = "permission check failed for unsandboxed \"touch second.txt\": user denied permission to run command:\ntouch second.txt\nDo not attempt to circumvent this denial.";
+        assert!(ag_user_denied(headless) && ag_user_denied(interactive));
+        for other in [
+            "failed to start the command",
+            "permission check failed for read_file \"/w/a\": sandbox unavailable",
+            "tool call denied by pre-tool hook: user denied permission for read_file(/w/a)",
+            // A recorded wording whole on the second line only.
+            "permission check failed for unsandboxed \"ls\": timed out\nunsandboxed \"ls\": user denied permission to run command:",
+            "permission check failed for read_file \"/w/a\": sandbox unavailable\nread_file \"/w/a\": user denied permission for read_file(/w/a)",
+            // The tool form: `<tool>(` ... `)`, the same tool as the check's.
+            "permission check failed for read_file \"/w/a\": user denied permission for the rest (see log)",
+            "permission check failed for read_file \"/w/a\": user denied permission for write_file(/w/a)",
+            "permission check failed for write_file \"/w/a\": user denied permission for write_file:\nthe file is outside the workspace",
+            // `%s: user denied permission for %s`, and a command's denial wrapped the same way.
+            "permission check failed for read_file \"/w/a\": sandbox: user denied permission for read_file(/w/a)",
+            "permission check failed for unsandboxed \"ls\": sandbox: user denied permission to run command:\nls",
+        ] {
+            assert!(!ag_user_denied(other), "{other}");
+        }
+    }
+
+    /// Recorded in agy 1.5.32's TUI (accept-edits mode): one batch runs `touch second.txt`, reads calc.py
+    /// and runs `date`; the engineer chose "No, cancel" at the permission prompt for `touch` (`ERROR`),
+    /// Antigravity cancelled the other two and interrupted the turn (`CANCELED`), and the engineer's next
+    /// prompt is the reason. A 503 retry (`ERROR_MESSAGE`) and a command moved to a background task
+    /// (`RUNNING`) follow.
+    #[test]
+    fn the_engineers_no_at_the_permission_prompt_is_the_refused_call_and_the_rest_of_its_batch_is_nothing() {
+        let all: Vec<Value> = lines(&antigravity_fixture(AG_DECLINE)).collect();
+        let r = antigravity_replay(&antigravity_fixture(AG_DECLINE));
+        let reason = "Do not create files in this repo. Only read calc.py and tell me what add() returns.";
+        let denials: Vec<Found> = r.out.iter().filter(|f| f.episode.rejected_tool.is_some()).cloned().collect();
+        assert_eq!(shape(&denials), [row("9a4c1e7b-T8", "", "Bash", reason)], "{:?}", r.out);
+        assert_eq!(refused(&r.out), [r#"Bash {"command":"touch second.txt"}"#]);
+        // The retry and the background task leave nothing open and nothing waiting.
+        assert!(r.calls.is_empty() && r.denied.is_none(), "{:?} {:?}", r.calls, r.denied);
+        let shapes = shape(&r.out);
+        for cut in 0..=all.len() {
+            let first = antigravity_from(AG_DECLINE, Carry::default(), all[..cut].iter().cloned());
+            let rest = antigravity_from(AG_DECLINE, first.carry(), all[cut..].iter().cloned());
+            assert_eq!(shape(&[first.out, rest.out].concat()), shapes, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn an_antigravity_read_starts_from_the_hooks_cwd_else_the_workspace_antigravity_names() {
+        let h = &harness::antigravity::Antigravity;
+        assert_eq!(seeded(h, Carry::default(), "/work/repo").cwd, "/work/repo");
+        let gone_on = Carry { cwd: "/work/other".into(), ..Carry::default() };
+        assert_eq!(seeded(h, gone_on, "/work/repo").cwd, "/work/other", "a later read goes on from its own");
+        assert_eq!(seeded(&harness::claude::Claude, Carry::default(), "/work/repo").cwd, "", "a transcript that names its cwd");
+        let app = std::env::temp_dir().join(format!("borg-agy-assimilate-{}", std::process::id()));
+        let t = harness::antigravity::transcript_in(&app.join("brain"), AG_DENY);
+        std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(app.join("cache")).unwrap();
+        std::fs::copy(antigravity_fixture(AG_DENY), &t).unwrap();
+        std::fs::write(app.join("cache/last_conversations.json"), format!(r#"{{"/work/repo": "{AG_DENY}"}}"#)).unwrap();
+        assert!(antigravity_replay(&t).out.iter().all(|f| f.cwd == "/work/repo"));
+        let (found, carry) = log_lines(h, &t, AG_DENY, Carry::default(), lines(&t).collect()).unwrap();
+        assert!(found.iter().all(|f| f.cwd == "/work/repo") && carry.cwd == "/work/repo");
+        assert_eq!(marks(h, &t).unwrap().cwd, "/work/repo");
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
     #[test]
     fn codex_rollout_yields_answers_only_and_never_a_spawned_agents() {
         let day = fixtures("codex/sessions/2026/10/28");
@@ -2702,6 +3470,7 @@ mod tests {
             omp: Some(fixtures("omp/sessions")),
             opencode: Some(OpencodeFrom::Dir(oc)),
             codex: Some(fixtures("codex/sessions")),
+            antigravity: Vec::new(),
             session: None,
             since: None,
             limit: None,
@@ -2809,6 +3578,7 @@ mod tests {
             omp: None,
             opencode: Some(OpencodeFrom::Dir(dir.clone())),
             codex: None,
+            antigravity: Vec::new(),
             session: None,
             since: None,
             limit: None,
@@ -2818,7 +3588,7 @@ mod tests {
 
         let dry = run(&opts(false), Some(&cfg), &base, &|_| panic!("a dry run calls no model"));
         assert_eq!((dry.scanned, dry.claude, dry.omp, dry.opencode), (3, 0, 0, Some(3)), "main sessions only");
-        assert!(render(&dry, false).contains("sources: claude 0 sessions, omp 0, opencode 3, codex 0\n"));
+        assert!(render(&dry, false).contains("sources: claude 0 sessions, omp 0, opencode 3, codex 0, antigravity 0\n"));
         assert_eq!((dry.off_sessions, dry.off_episodes), (1, 2));
         assert!(!base.exists());
 

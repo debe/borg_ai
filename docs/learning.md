@@ -24,22 +24,30 @@ shared memory for a set of repos and engineers.
 ## Sources of lessons
 
 **Corrections.** Borg records an *episode* when you push back on the agent ("no, use a channel", in any
-language) or reject a tool call with a reason (Codex records no rejected calls). Every prompt you type after
-the agent's message is first kept as a *candidate*; at session end `borg learn` judges each session's
+language) or reject a tool call with a reason (Codex records no rejected calls; in Antigravity the reason
+a hook of yours gave for refusing the call, or, for a command you said No to at its permission prompt and
+for a call headless mode auto-denied, your next prompt; a call cancelled after a refusal, a failed call
+or a hook's refusal in the same batch is none, a denial after the batch's refusal (a hook's, an earlier
+recorded denial, or a cancel that was its batch's first end) is none, a denial after a failed call is
+still one, and a permission error in a wording borg has not recorded is no refusal:
+[Antigravity notes](harnesses.md#antigravity-notes)). Every prompt you type after the agent's message is first kept as a *candidate*; at session end `borg learn` judges each session's
 candidates in one model call (correction, task or neither) and keeps the corrections
 (`BORG_CORRECTION_GATE=regex`: only English openers like "no" or "don't", unjudged). It then makes one
 model call per episode and writes a lesson. A new correction on the same point updates the existing
 lesson.
 
 **Answers to the agent's questions.** When the agent asks you (Claude Code `AskUserQuestion`, omp `ask`,
-opencode `question`, Codex `request_user_input`), your answer is an episode too, marked `via: answer`:
+opencode `question`, Codex `request_user_input`; in Antigravity an agent's message that ends in a
+question), your answer is an episode too, marked `via: answer`:
 the questions and their options are what the agent proposed, your picks, typed words and notes the
 correction. The learn call decides whether the answer holds a rule beyond its task; a pick that only
 fits the task is no lesson. Answers are counted apart from corrections.
 
 **Where they come from.** The hooks capture corrections live. Each harness's own transcript is read too:
-at every turn end (Claude Code, omp, Codex: only what the turn added), at session end (all four, opencode
-through its CLI export), and by every `borg learn` for a session left open and idle for a day. One
+at every turn end (Claude Code, omp, Codex, Antigravity: only what the turn added), at session
+end (every harness that has one, opencode through its CLI export), and by every `borg learn` for a session
+left open and idle for a day, in its own collective's store (Antigravity sends no session end, so its
+sessions settle there). One
 dedupe keeps the hook's episode and the transcript's as one. So a correction still arrives when a
 harness stops telling a hook (Claude Code 2.1.312 sends no `PostToolUseFailure` for a rejected tool
 call), and `borg doctor` warns when the transcripts name more than Borg holds
@@ -58,7 +66,8 @@ they are written and how to check them first: [Decision → fix links](configura
 **Review → fix.** Most bugs never reach a commit. A workflow builds, a reviewer finds a problem, and a
 fix step fixes it, all inside one session. `borg review-fix` reads the sub-agent runs of Claude Code
 (workflows, and Agent-tool sub-agents; one a workflow's agent started joins that workflow's run), omp
-(task agents), opencode (subagents) and Codex (spawned agents) at 0 tokens. It finds each reviewer
+(task agents), opencode (subagents) and Codex (spawned agents) at 0 tokens; Antigravity's are not read
+yet. It finds each reviewer
 finding that a later fix step of the same run fixed and no verifier rejected. At session end those
 findings become episodes, and `borg learn` words each as a question for the moment of building. On by
 default; `BORG_REVIEW_FIX=off` turns it off. opencode, the Agent tool and Codex have no structured
@@ -105,8 +114,9 @@ unclear verdict, a remaining consequence, a point that never came up or a placeb
 
 At session end `borg learn --session` first judges every delivery no verdict settled yet, in batches
 of one model call each with the session's work in view (read whole when it fits the judge's budget)
-([Delivery](delivery.md)); a session whose end hook never ran gets the same pass when a later `borg
-learn` settles it as idle. Then every delivered lesson that no correction followed settles as
+([Delivery](delivery.md)); a session whose end hook never ran gets the same pass, in its own
+collective's store, from whichever command settles it as idle (`borg learn`, `borg assimilate --apply`,
+`borg setup`'s import, review→fix), so no idle session settles unjudged. Then every delivered lesson that no correction followed settles as
 `asked_not_corrected`, with the reason when it had no verdict (no model call came after it, the
 judge's tries ran out, the session-end judge's included, a check's slots ran out, or the session-end
 judge's call failed). A session whose lock another pass still holds is not settled until it lets go. That mark is censored: it counts as unknown, never as ignored, and a verdict counts on its own.

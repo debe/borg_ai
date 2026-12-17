@@ -1,22 +1,33 @@
-//! Command hooks merged into a harness's JSON config (Claude Code's settings.json, and any harness with
-//! the same shape: `{"hooks": {<native event>: [{"hooks": [{"type": "command", "command": …}]}]}}`).
+//! Command hooks merged into a harness's JSON config, in one of two shapes ([`Shape`]):
+//! - Claude: `{"hooks": {<native event>: [{"hooks": [{"type": "command", "command": …}]}]}}` (Claude
+//!   Code's settings.json, Codex's hooks.json);
+//! - Grouped: a top-level object of named groups (Antigravity's hooks.json); borg writes its own group
+//!   whole (keeping an engineer's `"enabled": false`), and takes its commands out of every other group,
+//!   whose other hooks stay untouched; a group of borg's name holding someone else's hook is refused.
 //!
-//! Someone else's config is precious: merging keeps every other key and hook as it was (and their
-//! order), re-running changes nothing, and uninstall removes only borg's own commands,
-//! `<…/borg> hook <harness> <event>`, recognised by the binary's name `borg`. A hook an older borg
-//! installed and this one does not (`retired`) goes at install and uninstall alike, so an upgrade
-//! needs nothing but the reinstall it already does. A hook that needs a newer CLI (`since`,
-//! [`Harness::since`]) is written only when the CLI version the hooks are `Hooks::at` meets it, and
-//! taken out when it does not, so a reinstall after a downgrade removes it too.
+//! Someone else's config is precious: merging keeps every other key, group and hook as it was (and
+//! their order), re-running changes nothing, and uninstall removes only borg's own commands,
+//! `<…/borg> hook <harness> <event>`, recognised by the binary's name `borg`, in
+//! whichever list or group they are. A hook an older borg installed and this one does not (`retired`)
+//! goes at install and uninstall alike, so an upgrade needs nothing but the reinstall it already does.
+//! A hook that needs a newer CLI (`since`, [`Harness::since`]) is written only when the CLI version the
+//! hooks are `Hooks::at` meets it, and taken out when it does not, so a reinstall after a downgrade
+//! removes it too. A file that is not shaped as the harness reads it is refused, never rewritten. Every path is
+//! O(file): one parse, one pass over the event lists (of every group) borg's events name, one render.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::version::{self, Version};
-use super::{Harness, Wiring};
+use super::{Harness, Shape, Wiring};
 
-/// One harness's command hooks: its name (in the command) and its event table.
+/// Protocol (Antigravity's hooks.json, antigravity.google/docs/hooks.md): in a grouped file the tool
+/// events take matcher groups (`{"matcher": "", "hooks": [...]}`, `""` matching every tool); every other
+/// event a list of handlers directly.
+const MATCHED: [&str; 2] = ["PreToolUse", "PostToolUse"];
+
+/// One harness's command hooks: its name (in the command), its event table and its file's shape.
 #[derive(Debug, Clone)]
 pub struct Hooks {
     pub harness: &'static str,
@@ -35,6 +46,7 @@ pub struct Hooks {
     cli: Option<Version>,
     /// The config file's name, for messages ("settings.json").
     pub file: String,
+    pub shape: Shape,
 }
 
 fn shell_quote(s: &str) -> String {
@@ -54,12 +66,14 @@ fn unquote(s: &str) -> String {
 }
 
 /// Whether `bin` is named `borg`: that basename is how [`Hooks::recognise`] knows its own hooks.
+#[must_use]
 pub fn named_borg(bin: &Path) -> bool {
     let base = bin.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_default();
     base == "borg" || base == "borg.exe"
 }
 
 /// Serialises like Claude Code does (2-space JSON), keeping the original's trailing newline.
+#[must_use]
 pub fn render(m: Map<String, Value>, original: Option<&str>) -> String {
     let mut s = serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default();
     if original.is_none_or(|o| o.trim().is_empty() || o.ends_with('\n')) {
@@ -68,12 +82,41 @@ pub fn render(m: Map<String, Value>, original: Option<&str>) -> String {
     s
 }
 
+/// One item of an event list as hook entries: a group's `hooks` (Claude, a grouped tool event), else
+/// the item itself (a grouped handler).
+fn entries(item: &Value) -> &[Value] {
+    item.get("hooks").and_then(Value::as_array).map_or(std::slice::from_ref(item), Vec::as_slice)
+}
+
+/// [`entries`], to change them.
+fn entries_mut(item: &mut Value) -> &mut [Value] {
+    if item.get("hooks").is_some_and(Value::is_array) {
+        match item.get_mut("hooks") {
+            Some(Value::Array(h)) => h,
+            _ => &mut [],
+        }
+    } else {
+        std::slice::from_mut(item)
+    }
+}
+
+/// A hook entry's `command`.
+fn command_of(entry: &Value) -> Option<&str> {
+    entry.get("command").and_then(Value::as_str)
+}
+
+/// Whether a grouped file's group is switched off (`"enabled": false`): the harness runs none of it.
+fn switched_off(group: &Map<String, Value>) -> bool {
+    group.get("enabled") == Some(&Value::Bool(false))
+}
+
 impl Hooks {
     /// `h`'s command hooks; None for a harness wired otherwise.
+    #[must_use]
     pub fn of(h: &dyn Harness) -> Option<Hooks> {
-        let Wiring::CommandHooks { events, timeouts, rewake, retired, .. } = h.wiring() else { return None };
+        let Wiring::CommandHooks { events, timeouts, rewake, retired, shape, .. } = h.wiring() else { return None };
         let file = h.target(Path::new(""), &|_| None).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        Some(Hooks { harness: h.name(), events, timeouts, rewake, retired, since: h.since(), cli: None, file })
+        Some(Hooks { harness: h.name(), events, timeouts, rewake, retired, since: h.since(), cli: None, file, shape })
     }
 
     /// These hooks for a CLI at version `cli` (None: unknown).
@@ -94,18 +137,27 @@ impl Hooks {
         version::meets(self.cli, self.gate(ev))
     }
 
+    /// borg's command for canonical `event`: `<bin> hook <harness> <event>`.
+    #[must_use]
     pub fn command(&self, bin: &Path, event: &str) -> String {
         format!("{} hook {} {event}", shell_quote(&bin.display().to_string()), self.harness)
     }
 
     /// `(binary, canonical event)` if this hook command is one borg installs or once installed:
     /// `<…/borg> hook <harness> <event>`.
+    #[must_use]
     pub fn recognise(&self, cmd: &str) -> Option<(PathBuf, &'static str)> {
+        let cmd = cmd.trim();
         self.events.iter().chain(self.retired).find_map(|(_, ev)| {
-            let prog = cmd.trim().strip_suffix(&format!(" hook {} {ev}", self.harness))?;
+            let prog = cmd.strip_suffix(&format!(" hook {} {ev}", self.harness))?;
             let prog = PathBuf::from(unquote(prog));
             named_borg(&prog).then_some((prog, *ev))
         })
+    }
+
+    /// Whether hook entry `e` is borg's for canonical event `ev`.
+    fn is_ours(&self, e: &Value, ev: &str) -> bool {
+        command_of(e).and_then(|c| self.recognise(c)).is_some_and(|(_, x)| x == ev)
     }
 
     /// borg's hook entry for one canonical event.
@@ -118,6 +170,23 @@ impl Hooks {
             e["asyncRewake"] = json!(true);
         }
         e
+    }
+
+    /// The objects event lists are in, as the harness runs them: `hooks` (Claude), or every group of a
+    /// grouped file not switched off (`"enabled": false`).
+    fn containers<'m>(&self, m: &'m Map<String, Value>) -> Vec<&'m Map<String, Value>> {
+        match self.shape {
+            Shape::Grouped(_) => m.values().filter_map(Value::as_object).filter(|g| !switched_off(g)).collect(),
+            Shape::Claude => m.get("hooks").and_then(Value::as_object).into_iter().collect(),
+        }
+    }
+
+    /// Whether borg's own group is there and switched off (`"enabled": false`, Antigravity's `/hooks`):
+    /// it runs nothing then, and install keeps it off. False for any other shape.
+    #[must_use]
+    pub fn switched_off(&self, text: Option<&str>) -> bool {
+        let Shape::Grouped(group) = self.shape else { return false };
+        self.parse(text).ok().and_then(|m| m.get(group).and_then(Value::as_object).map(switched_off)).unwrap_or(false)
     }
 
     /// The config's top-level object; an empty or missing config is an empty one.
@@ -136,26 +205,44 @@ impl Hooks {
         }
     }
 
-    /// Removes borg's hook entries for `ev` from one event's groups; a group left empty by that goes too.
-    fn remove_borg(&self, groups: &mut Vec<Value>, ev: &str) -> usize {
+    /// Removes borg's hook entries for `ev` from one event's list; a group left empty by that goes too.
+    fn remove_borg(&self, list: &mut Vec<Value>, ev: &str) -> usize {
         let mut removed = 0;
-        groups.retain_mut(|g| {
-            let Some(hooks) = g.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+        list.retain_mut(|g| {
+            let Some(hooks) = g.get_mut("hooks").and_then(Value::as_array_mut) else {
+                let mine = self.is_ours(g, ev);
+                removed += usize::from(mine);
+                return !mine;
+            };
             let n = hooks.len();
-            hooks.retain(|h| h.get("command").and_then(Value::as_str).and_then(|c| self.recognise(c)).is_none_or(|(_, e)| e != ev));
+            hooks.retain(|h| !self.is_ours(h, ev));
             removed += n - hooks.len();
             !(hooks.is_empty() && n > 0)
         });
         removed
     }
 
-    /// borg's (first) hook entry for `ev` among one event's groups.
-    fn slot_of<'a>(&self, groups: &'a mut [Value], ev: &str) -> Option<&'a mut Value> {
-        groups
-            .iter_mut()
-            .filter_map(|g| g.get_mut("hooks").and_then(Value::as_array_mut))
-            .flatten()
-            .find(|h| h.get("command").and_then(Value::as_str).and_then(|c| self.recognise(c)).is_some_and(|(_, e)| e == ev))
+    /// borg's (first) hook entry for `ev` in one event's list.
+    fn slot_of<'a>(&self, list: &'a mut [Value], ev: &str) -> Option<&'a mut Value> {
+        list.iter_mut().flat_map(entries_mut).find(|h| self.is_ours(h, ev))
+    }
+
+    /// Merges `want`, borg's entry for `ev`, into one event's list: already there, nothing; a stale one
+    /// (another binary, timeout) is replaced where it stands, so no other hook changes position (Codex
+    /// keys its trust by a hook's index); none yet, or duplicates: exactly one, after everything else,
+    /// in a group of its own.
+    fn merge(&self, list: &mut Vec<Value>, ev: &str, want: Value) {
+        let ours: Vec<&Value> = list.iter().flat_map(entries).filter(|h| self.is_ours(h, ev)).collect();
+        let (one, same) = (ours.len() == 1, ours.first().is_some_and(|o| **o == want));
+        if one && same {
+            return;
+        }
+        if one && let Some(slot) = self.slot_of(list, ev) {
+            *slot = want;
+            return;
+        }
+        self.remove_borg(list, ev);
+        list.push(json!({"hooks": [want]}));
     }
 
     /// The config with borg's hooks merged in (`Ok(None)`: already exactly so).
@@ -165,70 +252,109 @@ impl Hooks {
     ///
     /// # Errors
     ///
-    /// `bin` not named `borg`, or a config that is no JSON object or whose `hooks` are not shaped as
-    /// the harness reads them.
+    /// `bin` not named `borg`, or a config that is no JSON object or whose hooks are not shaped as the
+    /// harness reads them.
     pub fn install(&self, text: Option<&str>, bin: &Path) -> Result<Option<String>, WiringError> {
         if !named_borg(bin) {
             return Err(WiringError::NotNamedBorg { bin: bin.to_path_buf() });
         }
         let mut m = self.parse(text)?;
         let orig = m.clone();
-        let hooks = m.entry("hooks").or_insert_with(|| json!({}));
-        let Some(hooks) = hooks.as_object_mut() else { return Err(WiringError::HooksNotObject { file: self.file.clone() }) };
-        for (event, ev) in self.events {
-            if self.wants(ev) {
-                self.merge_event(hooks, event, ev, bin)?;
-            } else {
-                // A CLI too old for it, or of an unknown version: never written, and taken out.
-                self.remove_event(hooks, event, ev);
-            }
+        match self.shape {
+            Shape::Grouped(group) => self.install_group(&mut m, group, bin)?,
+            Shape::Claude => self.install_lists(&mut m, bin)?,
         }
-        self.remove_retired(hooks);
         Ok((m != orig).then(|| render(m, text)))
     }
 
-    /// Exactly one borg hook for canonical event `ev` under native `event`, running `bin`.
-    fn merge_event(&self, hooks: &mut Map<String, Value>, event: &'static str, ev: &str, bin: &Path) -> Result<(), WiringError> {
-        let want = self.entry(bin, ev);
-        let groups = hooks.entry(event).or_insert_with(|| json!([]));
-        let Some(groups) = groups.as_array_mut() else { return Err(WiringError::EventNotArray { file: self.file.clone(), event }) };
-        let ours: Vec<Value> = groups
-            .iter()
-            .flat_map(|g| g.get("hooks").and_then(Value::as_array).cloned().unwrap_or_default())
-            .filter(|h| h.get("command").and_then(Value::as_str).and_then(|c| self.recognise(c)).is_some_and(|(_, e)| e == ev))
-            .collect();
-        if ours == [want.clone()] {
-            return Ok(()); // already wired to this binary, with this timeout
+    /// Claude: borg's entry merged into each native event's list of `hooks`.
+    fn install_lists(&self, m: &mut Map<String, Value>, bin: &Path) -> Result<(), WiringError> {
+        let hooks = m.entry("hooks").or_insert_with(|| json!({}));
+        let Some(hooks) = hooks.as_object_mut() else { return Err(WiringError::HooksNotObject { file: self.file.clone() }) };
+        for (event, ev) in self.events {
+            if !self.wants(ev) {
+                // A CLI too old for it, or of an unknown version: never written, and taken out.
+                self.remove_event(hooks, event, ev);
+                continue;
+            }
+            let list = hooks.entry(*event).or_insert_with(|| json!([]));
+            let Some(list) = list.as_array_mut() else { return Err(WiringError::EventNotArray { file: self.file.clone(), event }) };
+            self.merge(list, ev, self.entry(bin, ev));
         }
-        // A stale binary or timeout: replaced where it stands, so no other hook changes position (Codex
-        // keys its trust by a hook's index).
-        if let Some(slot) = (ours.len() == 1).then(|| self.slot_of(groups, ev)).flatten() {
-            *slot = want;
-            return Ok(());
-        }
-        self.remove_borg(groups, ev); // none yet, or duplicates: exactly one, after everything else
-        groups.push(json!({"hooks": [want]}));
+        self.remove_retired(hooks);
         Ok(())
     }
 
-    /// Removes borg's hooks for canonical event `ev` under native `event`; an event list they alone
-    /// filled goes with them. How many went.
+    /// Whether every hook entry of `group` is borg's (any event of its table, retired ones too).
+    fn all_ours(&self, group: &Map<String, Value>) -> bool {
+        group.values().filter_map(Value::as_array).flatten().flat_map(entries).all(|e| command_of(e).and_then(|c| self.recognise(c)).is_some())
+    }
+
+    /// Grouped: borg's commands out of every group but `skip` (a group they alone filled goes with
+    /// them; a hand-wired copy would run each event twice). How many went.
+    fn strip_groups(&self, m: &mut Map<String, Value>, skip: Option<&str>) -> usize {
+        let mut removed = 0;
+        let mut emptied = Vec::new();
+        for (name, g) in m.iter_mut().filter(|(name, _)| Some(name.as_str()) != skip) {
+            let Some(g) = g.as_object_mut() else { continue };
+            let n: usize = self.events.iter().chain(self.retired).map(|(event, ev)| self.remove_event(g, event, ev)).sum();
+            if n > 0 && !g.values().any(Value::is_array) {
+                emptied.push(name.clone());
+            }
+            removed += n;
+        }
+        for name in emptied {
+            m.shift_remove(&name);
+        }
+        removed
+    }
+
+    /// Grouped: borg's own group written whole, where it stands (or last), switched off still if the
+    /// engineer switched it off; borg's commands out of every other group, their other hooks untouched.
+    /// A group of borg's name that holds someone else's hook is refused, never overwritten.
+    fn install_group(&self, m: &mut Map<String, Value>, group: &'static str, bin: &Path) -> Result<(), WiringError> {
+        let off = match m.get(group) {
+            None => false,
+            Some(Value::Object(g)) if self.all_ours(g) => switched_off(g),
+            Some(Value::Object(_)) => return Err(WiringError::GroupNotOurs { file: self.file.clone(), group }),
+            Some(_) => return Err(WiringError::GroupNotObject { file: self.file.clone(), group }),
+        };
+        self.strip_groups(m, Some(group));
+        let mut built = Map::new();
+        if off {
+            built.insert("enabled".into(), Value::Bool(false));
+        }
+        // A CLI too old for an event's hook, or of an unknown version: not in the group (built whole).
+        for (event, ev) in self.events.iter().filter(|(_, ev)| self.wants(ev)) {
+            let e = self.entry(bin, ev);
+            let item = if MATCHED.contains(event) { json!({"matcher": "", "hooks": [e]}) } else { e };
+            if let Some(list) = built.entry(*event).or_insert_with(|| json!([])).as_array_mut() {
+                list.push(item);
+            }
+        }
+        m.insert(group.to_string(), Value::Object(built));
+        Ok(())
+    }
+
+    /// Removes borg's entries for `ev` from native event `event`'s list; a list they alone filled goes
+    /// with them. How many went.
     fn remove_event(&self, hooks: &mut Map<String, Value>, event: &str, ev: &str) -> usize {
-        let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else { return 0 };
-        let n = self.remove_borg(groups, ev);
-        if n > 0 && groups.is_empty() {
+        let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) else { return 0 };
+        let n = self.remove_borg(list, ev);
+        if n > 0 && list.is_empty() {
             hooks.shift_remove(event);
         }
         n
     }
 
-    /// Removes borg's retired hooks ([`Hooks::remove_event`]). How many went.
+    /// Removes borg's retired hooks. How many went.
     fn remove_retired(&self, hooks: &mut Map<String, Value>) -> usize {
         self.retired.iter().map(|(event, ev)| self.remove_event(hooks, event, ev)).sum()
     }
 
     /// The config without borg's hooks (`Ok(None)`: there were none; `Ok(Some(None))`: nothing else
-    /// was in it, so the file goes). An event list or `hooks` object that only borg filled goes with them.
+    /// was in it, so the file goes). An event list, group or `hooks` object that only borg filled goes
+    /// with them; a grouped file's hooks of someone else stay, in borg's group too.
     ///
     /// # Errors
     ///
@@ -238,50 +364,50 @@ impl Hooks {
             return Ok(None);
         }
         let mut m = self.parse(text)?;
-        let Some(hooks) = m.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(None) };
-        let mut removed: usize = self.events.iter().map(|(event, ev)| self.remove_event(hooks, event, ev)).sum();
-        removed += self.remove_retired(hooks);
+        let removed = match self.shape {
+            Shape::Grouped(_) => self.strip_groups(&mut m, None),
+            Shape::Claude => self.uninstall_lists(&mut m),
+        };
         if removed == 0 {
             return Ok(None);
-        }
-        if hooks.is_empty() {
-            m.shift_remove("hooks");
         }
         Ok(Some((!m.is_empty()).then(|| render(m, text))))
     }
 
-    /// Which canonical events the config sends to borg, and to which binary.
+    /// Claude: borg's entries out of `hooks`, which goes when nothing else is left in it.
+    fn uninstall_lists(&self, m: &mut Map<String, Value>) -> usize {
+        let Some(hooks) = m.get_mut("hooks").and_then(Value::as_object_mut) else { return 0 };
+        let removed: usize = self.events.iter().chain(self.retired).map(|(event, ev)| self.remove_event(hooks, event, ev)).sum();
+        if removed > 0 && hooks.is_empty() {
+            m.shift_remove("hooks");
+        }
+        removed
+    }
+
+    /// borg's hook commands under native `event`, each as `(canonical event, binary)`.
+    fn ours_under<'m>(&'m self, lists: &'m Map<String, Value>, event: &str) -> impl Iterator<Item = (&'static str, PathBuf)> + 'm {
+        let list = lists.get(event).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        list.iter().flat_map(entries).filter_map(|h| command_of(h).and_then(|c| self.recognise(c))).map(|(bin, ev)| (ev, bin))
+    }
+
+    /// Which canonical events the config sends to borg, and to which binary (in any group, grouped).
+    #[must_use]
     pub fn wired(&self, text: Option<&str>) -> Vec<(&'static str, PathBuf)> {
         let Ok(m) = self.parse(text) else { return Vec::new() };
-        let mut out = Vec::new();
         // Each native event once: two canonical events may share one (Claude Code's Stop: stop, wait).
         let mut natives: Vec<&str> = self.events.iter().map(|(e, _)| *e).collect();
         natives.dedup();
-        for event in natives {
-            for g in m.get("hooks").and_then(|h| h.get(event)).and_then(Value::as_array).into_iter().flatten() {
-                for h in g.get("hooks").and_then(Value::as_array).into_iter().flatten() {
-                    if let Some((bin, ev)) = h.get("command").and_then(Value::as_str).and_then(|c| self.recognise(c)) {
-                        out.push((ev, bin));
-                    }
-                }
-            }
-        }
-        out
+        let containers = self.containers(&m);
+        natives.into_iter().flat_map(|event| containers.iter().flat_map(move |c| self.ours_under(c, event))).collect()
     }
 
     /// The retired events the config still sends to borg, in table order.
+    #[must_use]
     pub fn leftover(&self, text: Option<&str>) -> Vec<&'static str> {
         let Ok(m) = self.parse(text) else { return Vec::new() };
-        let ours = |event: &str, ev: &str| {
-            m.get("hooks").and_then(|h| h.get(event)).and_then(Value::as_array).into_iter().flatten().any(|g| {
-                g.get("hooks")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .any(|h| h.get("command").and_then(Value::as_str).and_then(|c| self.recognise(c)).is_some_and(|(_, e)| e == ev))
-            })
-        };
-        self.retired.iter().filter(|(event, ev)| ours(event, ev)).map(|(_, ev)| *ev).collect()
+        let containers = self.containers(&m);
+        let sent = |event: &str, ev: &str| containers.iter().any(|c| self.ours_under(c, event).any(|(e, _)| e == ev));
+        self.retired.iter().filter(|(event, ev)| sent(event, ev)).map(|(_, ev)| *ev).collect()
     }
 
     /// The canonical events missing from `wired` that belong in the config for this CLI
@@ -320,6 +446,10 @@ pub enum WiringError {
     HooksNotObject { file: String },
     #[error("{file}: hooks.{event} is not an array")]
     EventNotArray { file: String, event: &'static str },
+    #[error("{file}: \"{group}\" is not an object")]
+    GroupNotObject { file: String, group: &'static str },
+    #[error("{file}: group \"{group}\" holds hooks that are not borg's; rename that group, then install again (nothing was changed)")]
+    GroupNotOurs { file: String, group: &'static str },
 }
 
 #[cfg(test)]
@@ -430,6 +560,89 @@ mod tests {
         }
         assert_eq!(k(new).unmet(&k(new).wired(Some(&with))), Vec::<(&str, Version)>::new());
         assert_eq!((k(None).gate("end"), k(None).gate("stop")), (Some(Version::new(2, 1, 152)), None));
+    }
+
+    /// Antigravity's file: borg owns its group alone. Install writes it whole where it stands, every
+    /// other group (a second one with a PreToolUse of its own) and top-level key kept; a stale borg group
+    /// (another binary, switched off) is replaced; uninstall takes the group out and nothing else.
+    #[test]
+    fn a_grouped_file_gets_borgs_group_whole_and_keeps_every_other_group() {
+        let k = Hooks::of(&crate::harness::antigravity::Antigravity).unwrap();
+        let theirs = json!({
+            "safety-gate": {"enabled": false, "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "./safety.sh"}]}]},
+            "reminder": {"PreInvocation": [{"type": "command", "command": "./reminder.sh"}]}
+        });
+        let text = serde_json::to_string_pretty(&theirs).unwrap();
+        let installed = k.install(Some(&text), Path::new("/b/borg")).unwrap().unwrap();
+        let v: Value = serde_json::from_str(&installed).unwrap();
+        assert_eq!((&v["safety-gate"], &v["reminder"]), (&theirs["safety-gate"], &theirs["reminder"]), "{v}");
+        assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["safety-gate", "reminder", "borg"]);
+        let entry = |ev: &str, t: u64| json!({"type": "command", "command": format!("/b/borg hook antigravity {ev}"), "timeout": t});
+        assert_eq!(v["borg"]["PreToolUse"], json!([{"matcher": "", "hooks": [entry("pre_tool", 10)]}]), "a tool event takes a matcher group");
+        assert_eq!(v["borg"]["PostToolUse"], json!([{"matcher": "", "hooks": [entry("post_tool", 30)]}]));
+        assert_eq!(v["borg"]["SessionStart"], json!([entry("start", 10)]), "the others a list of handlers");
+        assert_eq!((&v["borg"]["PreInvocation"], &v["borg"]["Stop"]), (&json!([entry("prompt", 30)]), &json!([entry("stop", 90)])));
+        assert_eq!(k.missing(&k.wired(Some(&installed))), Vec::<&str>::new());
+        assert_eq!(k.install(Some(&installed), Path::new("/b/borg")).unwrap(), None, "then nothing to do");
+        // A stale group: another binary. Replaced whole, where it stands.
+        let stale = installed.replace("/b/borg", "/old/borg");
+        assert_eq!(k.install(Some(&stale), Path::new("/b/borg")).unwrap().as_deref(), Some(installed.as_str()), "replaced whole, in its place");
+        // Switched off by the engineer (/hooks): not wired while off, and install keeps it off.
+        let mut off = v.clone();
+        off["borg"]["enabled"] = json!(false);
+        let off = serde_json::to_string_pretty(&off).unwrap();
+        assert!(k.switched_off(Some(&off)) && !k.switched_off(Some(&installed)));
+        assert_eq!(k.wired(Some(&off)), Vec::new(), "a group switched off runs nothing");
+        let kept = k.install(Some(&off.replace("/b/borg", "/old/borg")), Path::new("/b/borg")).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&kept).unwrap(), serde_json::from_str::<Value>(&off).unwrap(), "rebuilt with this binary, still off");
+        assert_eq!(k.install(Some(&off), Path::new("/b/borg")).unwrap(), None, "then nothing to do");
+        let down: Value = serde_json::from_str(&k.uninstall(Some(&installed)).unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(down, theirs, "only borg's group goes");
+        assert_eq!(k.uninstall(Some(&text)).unwrap(), None, "no borg group, nothing to do");
+        let alone = k.install(None, Path::new("/b/borg")).unwrap().unwrap();
+        assert_eq!(k.uninstall(Some(&alone)).unwrap(), Some(None), "nothing else was in it: the file goes");
+        let e = k.install(Some(r#"{"borg": []}"#), Path::new("/b/borg")).unwrap_err();
+        assert_eq!(e.to_string(), r#"hooks.json: "borg" is not an object"#, "never clobbered");
+    }
+
+    /// Antigravity's file, borg's commands outside borg's group (hand-wired with /hooks): install takes
+    /// them out, so no event runs twice, and leaves that group's other hooks; uninstall takes them out
+    /// too; `wired` sees them; a group of borg's name with someone else's hook is refused.
+    #[test]
+    fn a_grouped_file_finds_borgs_commands_in_any_group() {
+        let k = Hooks::of(&crate::harness::antigravity::Antigravity).unwrap();
+        let mine = json!({
+            "mine": {"Stop": [{"type": "command", "command": "/b/borg hook antigravity stop"}, {"type": "command", "command": "./notify.sh"}]},
+            "only": {"PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": "/b/borg hook antigravity pre_tool"}]}]}
+        });
+        assert_eq!(k.wired(Some(&mine.to_string())).len(), 2, "recognised by command, in whichever group");
+        let v: Value = serde_json::from_str(&k.install(Some(&mine.to_string()), Path::new("/b/borg")).unwrap().unwrap()).unwrap();
+        assert_eq!(v["mine"], json!({"Stop": [{"type": "command", "command": "./notify.sh"}]}), "their hook stays: {v}");
+        assert!(v.get("only").is_none(), "a group borg's command alone filled goes: {v}");
+        let all: Vec<_> = k.wired(Some(&v.to_string())).into_iter().map(|(e, _)| e).collect();
+        assert_eq!(all, ["start", "prompt", "pre_tool", "post_tool", "stop"], "each event once");
+        let down: Value = serde_json::from_str(&k.uninstall(Some(&mine.to_string())).unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(down, json!({"mine": {"Stop": [{"type": "command", "command": "./notify.sh"}]}}));
+        let foreign = json!({"borg": {"Stop": [{"type": "command", "command": "./theirs.sh"}]}});
+        let e = k.install(Some(&foreign.to_string()), Path::new("/b/borg")).unwrap_err();
+        assert!(matches!(e, WiringError::GroupNotOurs { .. }), "{e}");
+        let down: Value = serde_json::from_str(&k.uninstall(Some(&v.to_string())).unwrap().unwrap().unwrap()).unwrap();
+        assert!(down.get("borg").is_none() && down["mine"]["Stop"][0]["command"] == "./notify.sh", "{down}");
+    }
+
+    /// The engineer-style Claude settings: a foreign PreToolUse guard and someone's Stop group are kept
+    /// in place by install and uninstall alike (the shape every existing harness has).
+    #[test]
+    fn a_claude_shaped_file_keeps_a_foreign_guard_in_place() {
+        let k = Hooks::of(&crate::harness::claude::Claude).unwrap();
+        let guard = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/bin/python3 /home/dev/guard.py", "timeout": 10}]});
+        let theirs = json!({"model": "m", "hooks": {"PreToolUse": [guard.clone()]}});
+        let installed = k.install(Some(&theirs.to_string()), Path::new("/b/borg")).unwrap().unwrap();
+        let v: Value = serde_json::from_str(&installed).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"][0], guard);
+        assert_eq!(v["hooks"]["PreToolUse"][1], json!({"hooks": [{"type": "command", "command": "/b/borg hook claude pre_tool"}]}));
+        let down: Value = serde_json::from_str(&k.uninstall(Some(&installed)).unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(down, theirs);
     }
 
     /// Each refusal keeps its text, and nothing is merged: a binary not named borg, a config that is

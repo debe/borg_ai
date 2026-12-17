@@ -1,6 +1,7 @@
 //! One config file as it is and as it would be ([`Change`]), its diff, and writing it: a timestamped
-//! backup first, then an atomic replace that keeps the file's permissions. `borg install` (`install.rs`,
-//! `install/skill.rs`) and `borg mesh join` write every file through here.
+//! backup first, then an atomic replace that keeps the file's permissions, and only onto the file the
+//! plan saw ([`Changed`]). `borg install` (`install.rs`, `install/writes.rs`), `borg setup` and `borg
+//! mesh join` write every file through here.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,35 @@ pub struct Change {
     /// skill file removed because it was this borg's own (`install/skill.rs`), whose backup would keep
     /// the skill's directory from ever being removed.
     pub backup: bool,
+}
+
+/// A plan's note: a file it leaves alone and why, or a step the harness itself asks of the engineer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// The file, or the directory of files, the note is about; None for a note about the harness.
+    pub about: Option<PathBuf>,
+    /// The note, whole (it names its file).
+    pub text: String,
+}
+
+impl Note {
+    /// A note about the file or directory `about`.
+    #[must_use]
+    pub fn on(about: &Path, text: String) -> Self {
+        Note { about: Some(about.to_path_buf()), text }
+    }
+
+    /// Whether the note is about `path`: the file itself, or a directory holding it (path components).
+    #[must_use]
+    pub fn is_about(&self, path: &Path) -> bool {
+        self.about.as_deref().is_some_and(|a| path.starts_with(a))
+    }
+}
+
+impl std::fmt::Display for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 /// What a plan does: wire borg in, or take it out.
@@ -91,16 +121,29 @@ fn mode_of(_: &Path) -> Option<u32> {
     None
 }
 
-/// Writes one change: a backup of the existing file first, then an atomic replace. Returns the backup.
-/// The replacement and the backup keep the original's permissions (a 0600 file stays 0600); a file
-/// that did not exist is created 0600.
+/// The file is no longer what its [`Change`] was planned on: someone wrote it since. [`apply`] then
+/// writes nothing, so a plan never lands over an edit it did not see (`install/writes.rs` plans such a
+/// file again instead).
+#[derive(Debug, thiserror::Error)]
+#[error("changed since the plan; nothing was written to it (run again)")]
+pub struct Changed;
+
+/// Writes one change: the file read again first, and written only when it is still what the change
+/// was planned on (else [`Changed`]); a backup of those bytes, then an atomic replace. Returns the
+/// backup. The replacement and the backup keep the original's permissions (a 0600 file stays 0600); a
+/// file that did not exist is created 0600.
 ///
 /// # Errors
-/// The backup or the write failed; the file is then as it was.
+/// The file changed since the plan ([`Changed`], as the error's inner error), or the read, the backup or
+/// the write failed; the file is then as it was.
 pub fn apply(c: &Change, stamp: &str) -> std::io::Result<Option<PathBuf>> {
+    let now = read(&c.path)?;
+    if now != c.before {
+        return Err(std::io::Error::other(Changed));
+    }
     let name = c.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mode = mode_of(&c.path); // follows a symlink: the mode of the file actually read
-    let backup = match &c.before {
+    let backup = match &now {
         Some(b) if c.backup => Some(write_backup(&c.path, &name, stamp, b, mode)?),
         _ => None,
     };

@@ -201,6 +201,8 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/harness/opencode.rs` | `CLI_CAP`, `CHILDREN`, `SESSION_BUDGET` | 30 s, 20, 120 s | A hung opencode CLI, and one session's exports |
 | `borg/src/harness/codex.rs` | `TIMEOUTS` | prompt 30 s, pre_tool 10 s, post_tool 30 s, stop `STOP_TIMEOUT_S`, end 3 s, halted 3 s | A hung borg holding Codex's turn (Codex's own default is 600 s); also protocol once trusted (copied in `adapters/codex/smoke.sh`) |
 | `borg/src/harness/codex.rs` | `LIST_TIMEOUT` | 3 s | `borg doctor` waiting for Codex to list its hooks |
+| `borg/src/harness/antigravity.rs` | `TIMEOUTS` | start 10 s, prompt 30 s, pre_tool 10 s, post_tool 30 s, stop `STOP_TIMEOUT_S` | A hung borg holding Antigravity's turn (its own default is 30 s; a hook past it fails open) |
+| `borg/src/harness/antigravity.rs` | `TAIL_BYTES` | 256 KiB | A long conversation's transcript read whole at every prompt and stop for the drone's last text |
 | opencode adapter | `MAX_ROUNDS` | 1 | The plugin prompting the drone in a loop: questions per engineer prompt |
 | opencode adapter | `LISTEN_MS` | 10 s | The plugin's own `borg listen --session` call |
 | opencode adapter | `MAX_DEPTH` | 32 parents | A cycle of parent session ids, or a chain deeper than opencode builds, spinning `root` |
@@ -222,7 +224,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/listen.rs` | `STOP_SLACK_MS` | 30 s | A killed stop's mark never expiring (`stop_ms`) |
 | `borg/src/listen.rs` | `LOG_MAX` | 64 KiB | A detached waiter's log |
 | `borg/src/listen.rs` | `LOCK_TRIES`, `LOCK_RETRY` | 10 tries, 5 ms apart | A lock held by a probe at a waiter's start |
-| `borg/src/listen.rs` | `ANCESTRY` | 16 processes | The walk up `/proc` from a command to its harness |
+| `borg/src/procs.rs` | `ANCESTRY` | 16 processes | The walk up `/proc` from a command to its harness |
 
 ### Mesh
 

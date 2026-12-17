@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use super::InstallError;
-use super::change::{Action, Change, read};
+use super::change::{Action, Change, Note, read};
 use crate::harness::{Harness, Level};
 
 /// The skill's files, relative to its directory, and their content.
@@ -51,13 +51,11 @@ fn retired(dir: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Where `h` loads the `borg` skill from: `skills/borg` in its config directory, the one holding its hook
-/// config or its adapter's directory (Claude Code, codex-cli 0.154.0, omp 17.3.5, opencode.ai/docs/skills);
-/// `home` and `var` as for `Harness::target`. None for the hidden harness, which loads none. Derived from
-/// the wiring, never the name: a harness that loads skills elsewhere needs a `Harness` method of its own.
+/// Where `h` loads the `borg` skill from (`Harness::skill_dir` of its config, by default `skills/borg`
+/// in its config directory); `home` and `var` as for `Harness::target`. None for the hidden harness,
+/// which loads none.
 pub fn dir(h: &dyn Harness, home: &Path, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    let up = 1 + usize::from(!h.wiring().adapter().is_empty());
-    let dir = h.target(home, var).ancestors().nth(up)?.join("skills/borg");
+    let dir = h.skill_dir(&h.target(home, var))?;
     (!h.hidden()).then_some(dir)
 }
 
@@ -96,10 +94,10 @@ fn current(dir: &Path) -> Result<Vec<Option<String>>, InstallError> {
 ///
 /// # Errors
 /// A skill file that exists but cannot be read: nothing is planned, as for any config.
-pub fn plan(action: Action, dir: Option<&Path>) -> Result<(Vec<Change>, Vec<String>), InstallError> {
+pub fn plan(action: Action, dir: Option<&Path>) -> Result<(Vec<Change>, Vec<Note>), InstallError> {
     let Some(dir) = dir else { return Ok((Vec::new(), Vec::new())) };
     if linked(dir) {
-        return Ok((Vec::new(), vec![format!("{}: left alone, a symlink (yours); the borg skill is not managed there", dir.display())]));
+        return Ok((Vec::new(), vec![Note::on(dir, format!("{}: left alone, a symlink (yours); the borg skill is not managed there", dir.display()))]));
     }
     let befores = current(dir)?;
     let mut changes = Vec::new();
@@ -110,14 +108,20 @@ pub fn plan(action: Action, dir: Option<&Path>) -> Result<(Vec<Change>, Vec<Stri
         match action {
             Action::Install if !ours => changes.push(Change { path, before, after: Some((*text).to_string()), through_links: false, backup: true }),
             Action::Uninstall if ours => changes.push(Change { path, before, after: None, through_links: false, backup: false }),
-            Action::Uninstall if before.is_some() => foreign.push(path.display().to_string()),
+            Action::Uninstall if before.is_some() => foreign.push(path),
             _ => {}
         }
     }
     for (path, text) in retired(dir) {
         changes.push(Change { path, before: Some(text), after: None, through_links: false, backup: false });
     }
-    let notes = foreign.into_iter().map(|p| format!("{p}: left alone, its content is not this borg's skill (yours, or an older borg's)")).collect();
+    let notes = foreign
+        .into_iter()
+        .map(|p| {
+            let text = format!("{}: left alone, its content is not this borg's skill (yours, or an older borg's)", p.display());
+            Note { about: Some(p), text }
+        })
+        .collect();
     Ok((changes, notes))
 }
 
@@ -188,7 +192,7 @@ mod tests {
         d
     }
 
-    fn run(action: Action, dir: &Path, stamp: &str) -> (usize, Vec<String>) {
+    fn run(action: Action, dir: &Path, stamp: &str) -> (usize, Vec<Note>) {
         let (changes, notes) = plan(action, Some(dir)).unwrap();
         for c in &changes {
             apply(c, stamp).unwrap();
@@ -203,8 +207,10 @@ mod tests {
         for h in crate::harness::visible() {
             let d = dir(h, home, &|_| None).unwrap();
             assert!(d.starts_with(home) && d.ends_with("skills/borg"), "{}", d.display());
-            // Its config-dir variable moves the skill along with the config.
-            assert_eq!(dir(h, home, &|_| Some(PathBuf::from("/v"))).unwrap(), Path::new("/v/skills/borg"), "{}", h.name());
+            // Its config-dir variable moves the skill along with the config (Antigravity's config has none).
+            let moved = |_: &str| Some(PathBuf::from("/v"));
+            let want = if h.target(home, &moved) == h.target(home, &|_| None) { d.clone() } else { PathBuf::from("/v/skills/borg") };
+            assert_eq!(dir(h, home, &moved).unwrap(), want, "{}", h.name());
         }
         assert!(crate::harness::ALL.iter().filter(|h| h.hidden()).all(|h| dir(*h, home, &|_| None).is_none()));
     }

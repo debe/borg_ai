@@ -2263,25 +2263,29 @@ pub fn is_node_key(s: &str) -> bool {
 
 /// The session whose shell runs this command, with its harness: the session variables set here
 /// (harness `env_sessions`) and the local drone of a harness whose shell names its pid instead (harness
-/// `env_pids`: opencode). A harness started
-/// in another's shell inherits the outer one's: the candidate whose hook touched its presence last is
-/// the caller (the outer one waits in the tool call that started it). `Ok(None)`: no session (a
-/// terminal).
+/// `env_pids`: opencode). A harness started in another's shell inherits the outer one's: the candidate
+/// whose harness process runs nearest this command is the caller (harness `innermost`, over procs.rs
+/// `ancestry`), when every candidate's harness is among the ancestors; otherwise (a harness whose
+/// process has another name) the one whose hook touched its presence last (the outer one waits in the
+/// tool call that started it). `Ok(None)`: no session (a terminal).
 ///
 /// # Errors
-/// More than one candidate and no presence here to tell them apart.
+/// More than one candidate and nothing here to tell them apart.
 pub(crate) fn caller(drones: &[top::Drone]) -> Result<Option<(String, &'static str)>, MsgError> {
-    pick(harness::env_sessions(), &harness::env_pids(), drones)
+    pick(harness::env_sessions(), &harness::env_pids(), drones, crate::procs::ancestry)
 }
 
-/// `caller` given the session variables `c` and the harness pids `pids`.
+/// `caller` given the session variables `c`, the harness pids `pids` and this process's ancestors'
+/// command names (`chain`, read only when several candidates need telling apart).
 ///
 /// # Errors
-/// `MsgError::Callers` with the candidates: more than one and none has a hook record here.
+/// `MsgError::Callers` with the candidates: more than one, no ancestor is one's harness, and none has
+/// a hook record here.
 pub(crate) fn pick(
     mut c: Vec<(String, &'static str)>,
     pids: &[(u32, &'static str)],
     drones: &[top::Drone],
+    chain: impl FnOnce() -> Vec<String>,
 ) -> Result<Option<(String, &'static str)>, MsgError> {
     for &(pid, h) in pids {
         let own = drones.iter().filter(|d| d.node.is_empty() && d.p.harness == h && d.p.pid == Some(pid)).max_by_key(|d| d.p.ms);
@@ -2291,6 +2295,9 @@ pub(crate) fn pick(
     }
     if c.len() < 2 {
         return Ok(c.pop());
+    }
+    if let Some(inner) = harness::innermost(&c, &chain()) {
+        return Ok(Some(inner.clone()));
     }
     let touched = |s: &str| drones.iter().filter(|d| d.node.is_empty() && d.p.session == s).map(|d| d.p.ms).max();
     let best = c.iter().filter_map(|(s, _)| touched(s)).max();
@@ -4260,19 +4267,43 @@ mod tests {
     fn a_nested_shell_speaks_for_the_inner_session() {
         let vars = || vec![("c1".to_string(), "claude"), ("o1".to_string(), "omp")];
         let ds = [drone("c1", "claude", None, 100), drone("o1", "omp", None, 200), drone("oc1", "opencode", Some(42), 300)];
-        assert_eq!(pick(vars(), &[], &ds), Ok(Some(("o1".into(), "omp"))), "omp inside Claude Code");
+        assert_eq!(pick(vars(), &[], &ds, Vec::new), Ok(Some(("o1".into(), "omp"))), "omp inside Claude Code");
         let outer_omp = [drone("c1", "claude", None, 200), drone("o1", "omp", None, 100)];
-        assert_eq!(pick(vars(), &[], &outer_omp), Ok(Some(("c1".into(), "claude"))), "Claude Code inside omp");
-        assert_eq!(pick(vec![("c1".into(), "claude")], &[(42, "opencode")], &ds), Ok(Some(("oc1".into(), "opencode"))), "opencode inside Claude Code");
-        assert_eq!(pick(Vec::new(), &[(42, "opencode")], &ds), Ok(Some(("oc1".into(), "opencode"))), "opencode alone");
-        assert_eq!(pick(Vec::new(), &[(7, "opencode")], &ds), Ok(None), "another opencode process: a terminal");
-        let none = pick(vars(), &[], &[]).unwrap_err();
+        assert_eq!(pick(vars(), &[], &outer_omp, Vec::new), Ok(Some(("c1".into(), "claude"))), "Claude Code inside omp");
+        assert_eq!(
+            pick(vec![("c1".into(), "claude")], &[(42, "opencode")], &ds, Vec::new),
+            Ok(Some(("oc1".into(), "opencode"))),
+            "opencode inside Claude Code"
+        );
+        assert_eq!(pick(Vec::new(), &[(42, "opencode")], &ds, Vec::new), Ok(Some(("oc1".into(), "opencode"))), "opencode alone");
+        assert_eq!(pick(Vec::new(), &[(7, "opencode")], &ds, Vec::new), Ok(None), "another opencode process: a terminal");
+        let none = pick(vars(), &[], &[], Vec::new).unwrap_err();
         assert!(matches!(&none, MsgError::Callers(c) if c.len() == 2), "nothing tells them apart: --from");
         assert!(
             none.to_string().starts_with("this shell names ") && none.to_string().ends_with(" sessions and none has a hook record here: pass --from <session>"),
             "{none}"
         );
-        assert_eq!(pick(vec![("c1".into(), "claude")], &[], &[]), Ok(Some(("c1".into(), "claude"))));
+        assert_eq!(pick(vec![("c1".into(), "claude")], &[], &[], || panic!("one candidate: no walk")), Ok(Some(("c1".into(), "claude"))));
+    }
+
+    /// Antigravity started from a Claude Code session's shell, the outer session's hook the latest here
+    /// (it went on working while Antigravity had run no hook yet): the last touch would name the outer
+    /// session, the harness process nearest the command (`agy`, its CLI) names the inner one.
+    #[test]
+    fn the_nearest_harness_process_tells_nested_sessions_apart() {
+        let vars = || vec![("c1".to_string(), "claude"), ("a1".to_string(), "antigravity")];
+        let ds = [drone("c1", "claude", None, 300), drone("a1", "antigravity", None, 100)];
+        let chain = || ["bash", "agy", "bash", "claude"].map(String::from).to_vec();
+        assert_eq!(pick(vars(), &[], &ds, chain), Ok(Some(("a1".into(), "antigravity"))));
+        assert_eq!(pick(vars(), &[], &[], chain), Ok(Some(("a1".into(), "antigravity"))), "no presence needed");
+        assert_eq!(pick(vars(), &[], &ds, Vec::new), Ok(Some(("c1".into(), "claude"))), "no harness process: the last touch, as before");
+        // The inner harness shows under another name (a wrapper running it): only the outer harness is
+        // an ancestor, which proves nothing, so the last touch decides, the inner session's here.
+        let inner_last = [drone("c1", "claude", None, 100), drone("a1", "antigravity", None, 300)];
+        let unseen = || ["bash", "node", "zsh", "claude"].map(String::from).to_vec();
+        assert_eq!(pick(vars(), &[], &inner_last, unseen), Ok(Some(("a1".into(), "antigravity"))), "inconclusive walk: the last touch");
+        let inner = || ["bash", "claude", "bash", "agy"].map(String::from).to_vec();
+        assert_eq!(pick(vars(), &[], &inner_last, inner), Ok(Some(("c1".into(), "claude"))), "Claude Code inside Antigravity: the walk");
     }
 
     /// Lines at the edges of what a message line can be, built from well-formed ones.

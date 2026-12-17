@@ -3,6 +3,34 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.16.0 (unreleased)
+
+### Added
+
+- Antigravity (App, CLI `agy`, IDE): `borg install antigravity` wires borg's own group in
+  `~/.gemini/config/hooks.json`; lessons and messages arrive at a turn's first model call, and the
+  transcripts' prompts, refusals (a hook's with its reason, your No at the permission prompt with your
+  next prompt as the reason) and answers are learned, also by `borg assimilate --antigravity`.
+  [Details](https://github.com/debe/borg_ai/blob/main/docs/harnesses.md#antigravity-notes)
+
+### Fixed
+
+- `borg tell`, `ask`, `inbox` and `listen` in a harness started inside another's shell take the inner
+  session when every candidate's harness process is found above the shell, else the one whose hooks ran
+  last.
+- A panic in `borg hook` exits 0 with nothing on stderr, and the harness still gets its empty answer.
+- `borg install --apply`, `uninstall --apply`, `update` and `setup` plan each file again right before
+  writing it (a file written in between is refused), and say when what was written differs from the
+  plan shown or why it was left alone.
+- On install, a harness whose config or adapter could not be written gets none of its other files.
+- Every command that settles idle sessions (`borg learn`, `borg assimilate --apply`, `borg setup`'s
+  import, review→fix) gives them the session-end judge first, each in its own collective's store, for
+  every harness: one more model call per idle session of a named collective with a delivery open.
+
+### Upgrading
+
+- `borg install antigravity --apply` wires the new harness.
+
 ## 0.15.2 (2026-12-17)
 
 ### Changed

@@ -423,7 +423,182 @@ fn other_area() -> String {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var("BORG_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/borg"))
+    ENTERED.with_borrow(|e| e.as_ref().map(|e| e.home.clone())).unwrap_or_else(env_home)
+}
+
+/// The store the environment names: `BORG_HOME`, else `~/.local/share/borg`.
+fn env_home() -> PathBuf {
+    std::env::var("BORG_HOME").map_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share/borg"), PathBuf::from)
+}
+
+/// A store as [`in_store`] enters it on one thread: its home and its sessions' state directory.
+#[derive(Clone, Debug)]
+pub(crate) struct Entered {
+    home: PathBuf,
+    state: PathBuf,
+}
+
+thread_local! {
+    /// The store this thread entered ([`enter`]); None: the environment's. Per thread, never the
+    /// process's environment: entering a store changes nothing another thread reads.
+    static ENTERED: std::cell::RefCell<Option<Entered>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The store this thread entered, for the threads a step in it starts ([`enter`]).
+pub(crate) fn entered() -> Option<Entered> {
+    ENTERED.with_borrow(Clone::clone)
+}
+
+/// The state directory of the store this thread entered (hook.rs `state_file` reads it before
+/// `BORG_STATE`); None outside one.
+pub(crate) fn entered_state() -> Option<PathBuf> {
+    ENTERED.with_borrow(|e| e.as_ref().map(|e| e.state.clone()))
+}
+
+/// Enters the store `store` on this thread (None: the environment's) until the returned guard drops:
+/// [`home`] and hook.rs `state_file` read it. The thread's earlier store is back then, a panic
+/// included. For a thread that a step in a store starts ([`entered`]).
+#[must_use = "the store is left when the guard drops"]
+pub(crate) fn enter(store: Option<Entered>) -> Left {
+    Left(ENTERED.replace(store))
+}
+
+/// Puts the thread's earlier store back when dropped ([`enter`]).
+pub(crate) struct Left(Option<Entered>);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        ENTERED.set(self.0.take());
+    }
+}
+
+/// The state directory of the store `home`: `BORG_STATE` when it names a directory of its own (set,
+/// and not the environment's store's `state/`, which is what a hook derives, hook.rs `enter`, and a
+/// `borg learn` it starts inherits), else `home/state`. Where every session of the store keeps its state
+/// files, whichever store the environment names.
+pub(crate) fn state_of(home: &Path) -> PathBuf {
+    std::env::var_os("BORG_STATE").filter(|s| !s.is_empty() && Path::new(s) != env_home().join("state")).map_or_else(|| home.join("state"), PathBuf::from)
+}
+
+/// `f` on this thread in the store `home` entered ([`enter`]): [`home`] is it and hook.rs `state_file`
+/// is in its state directory ([`state_of`]), whichever store the environment names. The environment
+/// itself is never changed: another thread, and a process `f` starts, still read the one it names.
+pub(crate) fn in_store<T>(home: &Path, f: impl FnOnce() -> T) -> T {
+    let _left = enter(Some(Entered { home: home.to_path_buf(), state: state_of(home) }));
+    f()
+}
+
+/// The session-end judge (hook.rs `judge_session`) of `session` in the store `home` ([`in_store`], the
+/// judge's workers included): its lessons, its state files and its outcome log. How many lessons it
+/// judged.
+#[must_use]
+pub fn judge_in(home: &Path, session: &str) -> usize {
+    in_store(home, || crate::hook::judge_session(session))
+}
+
+/// The stores of `cfg` under the root store `root` (the root and each collective's) whose settle
+/// (`learn_unlocked`) may have a session to settle at `now` ([`may_settle`]): those a `borg learn`
+/// learns too, wherever it runs, so an idle session of a harness with no end event (Antigravity) gets
+/// its session-end judge in its own store without waiting for a learn of that store.
+/// O(stores) stats and reads of each store's settle mark, plus each outcome log's records appended since
+/// its store's last settle.
+#[must_use]
+pub fn idle_stores(cfg: Option<&crate::collective::Config>, root: &Path, now: i64) -> Vec<PathBuf> {
+    let collectives = cfg.into_iter().flat_map(|c| &c.collectives).map(|c| crate::collective::store(root, &c.name));
+    std::iter::once(root.to_path_buf()).chain(collectives).filter(|home| may_settle(home, now)).collect()
+}
+
+/// Whether the settle of the store `home` may have a session to settle at `now`, cheapest first: by its
+/// last settle's mark ([`SettleMark`]) when the outcome log is as it was then, or only grew; else by the
+/// settle's own idle test without what only a learn knows (its pending episodes, a held lock), which
+/// reads the log whole. The mark's due time is a lower bound and a new record can only bring it
+/// forward ([`tail_due`]), so a store left out has nothing to settle yet.
+fn may_settle(home: &Path, now: i64) -> bool {
+    let path = outcome::path_beside(&home.join("lessons.jsonl"));
+    let Some(log) = LogMark::of(&path) else { return false };
+    match SettleMark::read(home) {
+        Some(m) if log == m.log => m.due <= now,
+        Some(m) if log.len > m.log.len => m.due <= now || tail_due(&path, m.log.len) <= now,
+        _ => {
+            let state = state_of(home);
+            let outcomes = outcome::read(&path);
+            outcome::idle_sessions(&outcomes, &HashMap::new(), now).into_iter().any(|s| !open(&crate::hook::state_file_in(&state, s), now))
+        }
+    }
+}
+
+/// The earliest a record of the outcome log `path` past its first `from` bytes can make a session idle:
+/// the time of a record that opens one (`outcome::opens`: an ask, a placebo's delivery) plus
+/// `outcome::IDLE_MS`, the soonest of them; `i64::MAX` for none (a settle's own records, verdicts and
+/// ends open nothing). One streaming pass over those lines, only `kind`, `route` and `ms` decoded,
+/// borrowed.
+fn tail_due(path: &Path, from: u64) -> i64 {
+    use std::io::{BufRead as _, Seek as _};
+    #[derive(Deserialize)]
+    struct Opener<'a> {
+        #[serde(borrow, default)]
+        kind: Cow<'a, str>,
+        #[serde(borrow, default)]
+        route: Cow<'a, str>,
+        #[serde(default)]
+        ms: i64,
+    }
+    let Ok(mut f) = std::fs::File::open(path) else { return i64::MAX };
+    if f.seek(std::io::SeekFrom::Start(from)).is_err() {
+        return i64::MIN;
+    }
+    let mut due = i64::MAX;
+    for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        if let Ok(r) = serde_json::from_str::<Opener>(&line)
+            && outcome::opens(&r.kind, &r.route)
+        {
+            due = due.min(r.ms.saturating_add(outcome::IDLE_MS));
+        }
+    }
+    due
+}
+
+/// An outcome log's length and modification time (ms): unchanged when both are, grown when longer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogMark {
+    len: u64,
+    modified: i64,
+}
+
+impl LogMark {
+    /// The log at `path` as it is now; None without one.
+    fn of(path: &Path) -> Option<Self> {
+        let m = std::fs::metadata(path).ok()?;
+        let modified =
+            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        Some(LogMark { len: m.len(), modified })
+    }
+}
+
+/// Protocol: the file beside a store's outcome log where its settle (`learn_unlocked`) leaves its mark.
+const SETTLE_MARK: &str = "outcomes.settle";
+
+/// What a store's last settle knew: its outcome log as it read it ([`LogMark`], before the settle's own
+/// records), and the earliest time its settle may next have a session to settle from those records
+/// (`i64::MAX`: none open). One line, `<len> <modified> <due>`.
+#[derive(Debug, PartialEq, Eq)]
+struct SettleMark {
+    log: LogMark,
+    due: i64,
+}
+
+impl SettleMark {
+    fn read(home: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(home.join(SETTLE_MARK)).ok()?;
+        let mut f = text.split_whitespace().map(str::parse::<i64>);
+        let (len, modified, due) = (f.next()?.ok()?, f.next()?.ok()?, f.next()?.ok()?);
+        Some(SettleMark { log: LogMark { len: u64::try_from(len).ok()?, modified }, due })
+    }
+
+    /// Written whole; a reader that finds it torn or missing tests the log itself ([`may_settle`]).
+    fn write(&self, home: &Path) {
+        let _ = std::fs::write(home.join(SETTLE_MARK), format!("{} {} {}\n", self.log.len, self.log.modified, self.due));
+    }
 }
 
 pub(crate) fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
@@ -1139,17 +1314,23 @@ fn credit_regrets(regrets: &[Episode], library: &[Lesson], outcomes: &mut Vec<ou
     }
 }
 
-/// The state file of `session` in the store `home`: under `BORG_STATE`, else `home/state`.
+/// The state file of `session` in the store `home` ([`state_of`]), the one its hooks and its judge
+/// ([`judge_in`]) write.
 fn ctx_path(home: &Path, session: &str) -> PathBuf {
-    let state = std::env::var_os("BORG_STATE").map_or_else(|| home.join("state"), PathBuf::from);
-    state.join(format!("{}.ctx", crate::notes::safe(session)))
+    crate::hook::state_file_in(&state_of(home), session)
 }
 
 /// Whether the session whose state file is `ctx` is still open at `now`: the file changed within
 /// `outcome::IDLE_MS` (every prompt and touch appends to it). No file: not open.
 fn open(ctx: &Path, now: i64) -> bool {
+    quiet_at(ctx) > now
+}
+
+/// When the session whose state file is `ctx` is no longer [`open`]: `outcome::IDLE_MS` after the file
+/// last changed; `i64::MIN` without one.
+fn quiet_at(ctx: &Path) -> i64 {
     let ms = std::fs::metadata(ctx).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
-    ms.is_some_and(|ms| ms > now - outcome::IDLE_MS)
+    ms.map_or(i64::MIN, |ms| ms.saturating_add(outcome::IDLE_MS))
 }
 
 /// The sessions besides `session` whose waiting episodes (not in `done` nor `skipped`) a run with
@@ -1298,6 +1479,8 @@ fn learn_unlocked(
 ) -> (usize, usize, usize) {
     let (ep_path, lessons_path) = (home.join("episodes.jsonl"), home.join("lessons.jsonl"));
     let outcomes_path = outcome::path_beside(&lessons_path);
+    // The log as read (before any record of this run's): what the settle's mark covers (`SettleMark`).
+    let read_log = LogMark::of(&outcomes_path);
     let mut outcomes = if track { outcome::read(&outcomes_path) } else { Vec::new() };
     // The merge targets: this engineer's personal lessons (reach.rs) and the team's, no tombstone. Done:
     // every episode either file holds, tombstones included, and every erased one (forget.rs).
@@ -1323,7 +1506,7 @@ fn learn_unlocked(
         episodes.iter().filter(|e| !done.contains(&e.id) && !skipped.contains(&e.id) && routes.elsewhere(e).is_some()).map(|e| e.id.clone()).collect();
     skipped.extend(held_here);
     let regrets: Vec<Episode> = episodes.iter().filter(|e| e.kind == regret::KIND && e.regret.is_some()).cloned().collect();
-    let state = std::env::var_os("BORG_STATE").map_or_else(|| home.join("state"), std::path::PathBuf::from);
+    let state = state_of(home);
     let ctx = |s: &str| ctx_path(home, s);
     // A veto is learned at the end of any session (veto.rs): a terminal veto may name one already ended.
     // So is a quiet session's episode (`quiet`): one that never sends its end would keep it waiting.
@@ -1506,26 +1689,27 @@ fn learn_unlocked(
         if let Some(s) = session.filter(|s| !ended.iter().any(|x| x == s) && !pending.contains(*s)) {
             ended.push(s.to_string());
         }
+        let mut held = HashSet::new();
         for s in &ended {
-            // The job files a detached check of the hooks' session left (its process gone, or older than
-            // a check may take): no later stop comes to remove them (check_async.rs `sweep`).
-            if home == self::home().as_path() && ctx(s) == crate::hook::state_file(s) {
-                crate::check_async::sweep(s);
-            }
+            // The job files a detached check of the session left (its process gone, or older than a check
+            // may take): no later stop comes to remove them (check_async.rs `sweep`).
+            in_store(home, || crate::check_async::sweep(s));
             // A session whose lock another process holds is still being judged (a session-end pass of a
             // resumed session, hook.rs `judge_session`, or a stop): settled once it lets go,
             // never under it, where a verdict would come after its settle.
             if crate::live::lock_state(&ctx(s), now_ms(), crate::live::stale_ms(), crate::live::alive) == crate::live::Lock::Held {
+                held.insert(s.as_str());
                 continue;
             }
             // Its settle's time: after a verdict the session-end judge gives here.
             let mut at = now;
-            // An idle session's end hook never ran: the session-end judge (hook.rs `judge_session`) gives
-            // its open deliveries their last verdict here, before its tests are credited and the rest is
-            // settled, as `borg learn --session` does for the session that ended (main.rs `learn_cmd`).
-            // It writes to the hooks' store and reads their state file, so only for those; what it
+            // An idle session's end hook never ran: the session-end judge gives its open deliveries their
+            // last verdict here, in this store (`judge_in`: its lessons, its state files, its outcome log),
+            // before its tests are credited and the rest is settled, as `borg learn --session` does for the
+            // session that ended (main.rs `learn_cmd`). So whichever command settles it (`borg learn`,
+            // `borg assimilate --apply`, `borg setup`'s import, review→fix), it is judged first; what it
             // judged it marks (`END_JUDGED`), so never twice.
-            if Some(s.as_str()) != session && home == self::home().as_path() && ctx(s) == crate::hook::state_file(s) && crate::hook::judge_session(s) > 0 {
+            if Some(s.as_str()) != session && judge_in(home, s) > 0 {
                 outcomes = outcome::read(&outcomes_path);
                 at = at.max(now_ms());
             }
@@ -1545,6 +1729,17 @@ fn learn_unlocked(
                 let _ = outcome::append(&outcomes_path, &o);
                 outcomes.push(o);
             }
+        }
+        // When this settle may next have a session to settle (`idle_stores` reads it): the soonest an open
+        // session is idle by the log and its state file quiet (a pending one's episodes are learned by
+        // then, `quiet`, or failed and are retried then); a held one at the next learn.
+        if let Some(log) = read_log {
+            let due = outcome::open_sessions(&outcomes, &last_episode)
+                .into_iter()
+                .map(|(s, idle_at)| if held.contains(s) { now } else { idle_at.max(quiet_at(&ctx(s))) })
+                .min()
+                .unwrap_or(i64::MAX);
+            SettleMark { log, due }.write(home);
         }
         // The hooks' belief snapshot folded afresh, once per learn: it read the log whole anyway, and
         // this catches an edit inside a log that no checkpoint sees (facts.rs).
@@ -2536,6 +2731,47 @@ mod tests {
         // A day after its last line, it ended.
         learn_in(&home, None, &fake_ask, true, now + outcome::IDLE_MS + 60_000);
         assert_eq!(results(&home), [(outcome::NOT_CORRECTED.into(), "s1".into(), "A".into())]);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Which stores a `borg learn` learns for their idle sessions (`idle_stores`) comes from each store's
+    /// last settle: its log as it read it and when a session may next be due, its state file's quiet
+    /// included, so a session idle by the log but still open is not learned at every session end; a
+    /// record appended since brings it forward, a rewritten log is tested whole.
+    #[test]
+    fn a_store_is_learned_for_its_idle_sessions_only_when_its_last_settle_says_one_may_be_due() {
+        let home = temp_home("settle-mark");
+        let may = |now: i64| may_settle(&home, now);
+        assert!(!may(i64::MAX), "no outcome log: nothing to settle");
+        asked(&home, "s1", 10, &["A"]);
+        assert!(!may(9 + outcome::IDLE_MS) && may(10 + outcome::IDLE_MS), "no mark: the log itself");
+        // s1's state file is fresh: idle by the log, still open. The settle leaves it, and its mark says
+        // when its state file is quiet.
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::write(home.join("state/s1.ctx"), "working\n").unwrap();
+        let now = now_ms();
+        learn_in(&home, None, &fake_ask, true, now);
+        assert!(results(&home).is_empty());
+        let mark = SettleMark::read(&home).unwrap();
+        assert!(mark.due >= now + outcome::IDLE_MS - 60_000, "due once its state file is quiet: {mark:?}");
+        assert!(!may(now) && !may(now + outcome::IDLE_MS - 120_000), "not at every learn while it works");
+        assert!(may(mark.due));
+        // The mark alone decides while the log is unchanged: a mark that says none is due holds.
+        SettleMark { log: mark.log, due: i64::MAX }.write(&home);
+        assert!(!may(i64::MAX - 1));
+        // A record appended since brings it forward: an old ask of another session.
+        asked(&home, "s2", 20, &["B"]);
+        assert!(may(20 + outcome::IDLE_MS) && !may(19 + outcome::IDLE_MS));
+        // Settled: nothing open, nothing due.
+        std::fs::remove_file(home.join("state/s1.ctx")).unwrap();
+        learn_in(&home, None, &fake_ask, true, now + 2 * outcome::IDLE_MS);
+        assert_eq!(results(&home).len(), 2);
+        assert_eq!(SettleMark::read(&home).map(|m| m.due), Some(i64::MAX));
+        assert!(!may(i64::MAX - 1));
+        // A log rewritten shorter (an erase) is tested whole.
+        std::fs::write(home.join("outcomes.jsonl"), "").unwrap();
+        asked(&home, "s3", 30, &["C"]);
+        assert!(may(30 + outcome::IDLE_MS));
         let _ = std::fs::remove_dir_all(home);
     }
 

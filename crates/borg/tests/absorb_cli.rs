@@ -1,6 +1,6 @@
 //! An absorbed lesson (absorb.rs) is delivered on no path and no harness, and `borg memory` exports,
-//! absorbs and releases through the binary. Every harness of `harness::ALL` (the simulated one with early
-//! delivery on) runs the same scenario through `borg hook <harness> <event>`: a control session before
+//! absorbs and releases through the binary. Every harness of `harness::ALL` that answers canonically
+//! (the simulated one with early delivery on) runs the same scenario through `borg hook <harness> <event>`: a control session before
 //! the absorb shows each path delivering the lesson (early at the prompt where the harness takes it, the
 //! stop's block), then the same paths after `borg memory absorb` deliver it
 //! nowhere, though the fake model still grades it as applying, while the constraint ratified from it
@@ -15,7 +15,7 @@ mod common;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use borg::harness::{self, sim};
+use borg::harness::{self, Harness, Shape, Wiring, sim};
 use common::{borg_as, context, prompts, setup};
 use serde_json::{Value, json};
 
@@ -98,9 +98,16 @@ fn env(h: &str, early: bool) -> Vec<(&'static str, &'static str)> {
     env
 }
 
+/// Whether `h` answers in the canonical (Claude-shaped) JSON this scenario reads: an adapter's harness
+/// or a Claude-shaped file's. A grouped harness (Antigravity) translates the answer (`Harness::answer`)
+/// and proves that translation in its module's tests.
+fn canonical_answers(h: &dyn Harness) -> bool {
+    !matches!(h.wiring(), Wiring::CommandHooks { shape: Shape::Grouped(_), .. })
+}
+
 #[test]
 fn an_absorbed_lesson_is_delivered_on_no_harness_path() {
-    for &h in harness::ALL {
+    for &h in harness::ALL.iter().filter(|h| canonical_answers(**h)) {
         let name = h.name();
         let root = setup(&format!("absorb-{name}"));
         ratify(&root);

@@ -52,6 +52,7 @@ pub mod pools;
 pub mod predict;
 pub mod prefilter;
 pub mod presence;
+pub(crate) mod procs;
 pub mod protocol;
 pub mod queen;
 pub mod rank;

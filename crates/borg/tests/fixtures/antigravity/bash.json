@@ -1,0 +1,25 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/{{session}}",
+  "conversationId": "{{session}}",
+  "cwd": "{{cwd}}",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "Tidy the budget handling of the Orion net",
+  "modelName": "gemini-3.6-flash-medium",
+  "result": "Command exited with code 0.\n\nCommand output:\n5\r\n",
+  "rootConversationId": "{{session}}",
+  "stepIdx": 10,
+  "toolCall": {
+    "args": {
+      "CommandLine": "python3 -c 'import calc; print(calc.add(2,3))'",
+      "WaitMsBeforeAsync": 5000,
+      "toolSummary": "Run calc.add(2,3) verification"
+    },
+    "id": "call_8157505256544537667",
+    "name": "run_command"
+  },
+  "transcriptPath": "{{transcript}}",
+  "workspacePaths": [
+    "{{cwd}}"
+  ]
+}

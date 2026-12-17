@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::wiring::Hooks;
-use super::{Caps, DroneWake, Harness, Level, Probe, Run, STOP_TIMEOUT_S, SubAgent, Transcript, Wiring};
+use super::{Caps, DroneWake, Harness, Level, Probe, Run, STOP_TIMEOUT_S, Shape, SubAgent, Transcript, Wiring};
 
 /// Codex hook events and the canonical borg events they become. Codex has no failure event (a failed
 /// tool call fires no PostToolUse at all), so denials are not captured. `Interrupt` (an Esc) ends the
@@ -83,7 +83,7 @@ impl Harness for Codex {
     }
 
     fn wiring(&self) -> Wiring {
-        Wiring::CommandHooks { events: &EVENTS, timeouts: &TIMEOUTS, rewake: &[], retired: &RETIRED, through_links: true }
+        Wiring::CommandHooks { events: &EVENTS, timeouts: &TIMEOUTS, rewake: &[], retired: &RETIRED, through_links: true, shape: Shape::Claude }
     }
 
     fn target(&self, home: &Path, var: &dyn Fn(&str) -> Option<PathBuf>) -> PathBuf {

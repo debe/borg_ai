@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use borg::harness::{self, Caps, Harness, Transcript, Wiring, sim};
+use borg::harness::{self, Caps, Harness, Shape, Transcript, Wiring, sim};
 use borg::msg::{self, Message, Sender};
 use common::{answer, prompts, setup, state};
 use serde_json::{Value, json};
@@ -44,12 +44,15 @@ impl Profile {
     }
 }
 
-/// Every command-hook harness; the simulated one with no extras, without tool context, with no flag at all
-/// (no context anywhere, no denials, no pid), and with every flag: each flag both on and off.
+/// Every command-hook harness whose file and answers are Claude-shaped (`Shape::Claude`: this scenario
+/// reads `hooks.<native>[].hooks[]` and Claude-shaped answers; a grouped harness, Antigravity, proves
+/// its own translation in its module's tests); the simulated one with no extras,
+/// without tool context, with no flag at all (no context anywhere, no denials, no pid), and with every
+/// flag: each flag both on and off.
 fn profiles() -> Vec<Profile> {
     let mut out = Vec::new();
     for &h in harness::ALL {
-        if !matches!(h.wiring(), Wiring::CommandHooks { .. }) {
+        if !matches!(h.wiring(), Wiring::CommandHooks { shape: Shape::Claude, .. }) {
             continue;
         }
         if h.hidden() {
@@ -586,6 +589,22 @@ fn a_slow_model_never_holds_the_stop_past_its_budget() {
         assert!(called.exists(), "{}: the stop asked the model", p.tag());
         assert_eq!(stop, Value::Null, "{}: the failed call fails open", p.tag());
     }
+}
+
+/// `borg hook` writes the harness's own answer (`Harness::answer`) and exits 0, failing open:
+/// an event it cannot parse, off every collective, answers as "nothing" does for that harness (silence,
+/// or Antigravity's `{}`), exit 0, on every harness, whatever its shape.
+#[test]
+fn every_harness_answers_nothing_its_own_way_and_exits_0_on_an_unparsable_event() {
+    let root = setup("conf-answer");
+    for &h in harness::ALL.iter().filter(|h| !h.hidden()) {
+        for event in ["prompt", "pre_tool", "stop"] {
+            let (out, code) = borg_cli(&root, &["hook", h.name(), event], &[]);
+            let want = h.answer(event, Value::Null).stdout.map(|s| s + "\n").unwrap_or_default();
+            assert_eq!((out, code), (want, 0), "{} {event}", h.name());
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

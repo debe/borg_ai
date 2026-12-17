@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod display;
@@ -57,7 +58,9 @@ pub trait Harness: Sync {
     fn hidden(&self) -> bool {
         false
     }
-    /// The native hook payload as the canonical event. Default: it is one already.
+    /// The native hook payload as the canonical event; [`Value::Null`] for a payload that is no event
+    /// (Antigravity's later `PreInvocation`s of a turn), which the hook leaves unanswered. Default: it
+    /// is one already.
     fn normalise(&self, raw: Value) -> Value {
         raw
     }
@@ -95,6 +98,20 @@ pub trait Harness: Sync {
     /// which every harness's hook or adapter takes.
     fn continue_stop(&self, reason: String, _ev: &Value) -> Value {
         block(reason)
+    }
+    /// Where the harness loads the `borg` skill from, given `target`, the config `borg install` writes
+    /// (install/skill.rs `dir`). Default: `skills/borg` in its config directory, the one holding its hook
+    /// config or its adapter's directory (Claude Code, codex-cli 0.154.0, omp 17.3.5,
+    /// opencode.ai/docs/skills).
+    fn skill_dir(&self, target: &Path) -> Option<PathBuf> {
+        let up = 1 + usize::from(!self.wiring().adapter().is_empty());
+        Some(target.ancestors().nth(up)?.join("skills/borg"))
+    }
+    /// borg's answer `out` at canonical `event` (Claude-shaped, hook.rs; [`Value::Null`]: none) as the
+    /// harness reads it: what `borg hook` writes to stdout (main.rs), which always exits 0 (fail open).
+    /// Default: `out` as one JSON line ([`for_harness`]); nothing for none. O(answer).
+    fn answer(&self, _event: &str, out: Value) -> Answer {
+        if out.is_null() { Answer::default() } else { Answer::json(&for_harness(self.wiring(), out)) }
     }
 }
 
@@ -140,6 +157,34 @@ pub fn continues(out: &Value) -> Option<&str> {
         return None;
     }
     h.get("additionalContext").and_then(Value::as_str)
+}
+
+/// What `borg hook` gives the harness back ([`Harness::answer`]): main.rs writes `stdout` followed by
+/// a newline, and exits 0. Default: silence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    pub stdout: Option<String>,
+}
+
+impl Answer {
+    /// `v` as one JSON line on stdout.
+    #[must_use]
+    pub fn json(v: &Value) -> Answer {
+        Answer { stdout: Some(v.to_string()) }
+    }
+}
+
+/// The answer as a harness wired by `wiring` reads it: `"shown_ids"` (which messages it showed) is for
+/// an adapter, which drops a held wake (listen.rs) once every message it names was shown; a harness that
+/// parses the answer itself (Claude Code, Codex) gets only the keys it defines.
+#[must_use]
+pub fn for_harness(wiring: Wiring, mut out: Value) -> Value {
+    if matches!(wiring, Wiring::CommandHooks { .. })
+        && let Some(o) = out.as_object_mut()
+    {
+        o.shift_remove("shown_ids");
+    }
+    out
 }
 
 /// One sub-agent of a [`Run`], as its transcript shows it.
@@ -344,6 +389,9 @@ pub enum DroneWake {
     /// through the harness's CLI (codex `codex queue --thread`). Its hooks run as children of the harness
     /// process, which sends no pid of its own.
     Queue,
+    /// Nothing can wake an idle session, and borg starts no waiter: messages wait for its next hook that
+    /// shows context (a prompt, with `prompt_context`).
+    None,
 }
 
 /// What folds borg's text on a harness's screen (the declaration lines by [`crate::fold`]'s grammar).
@@ -366,6 +414,19 @@ pub enum Transcript {
     None,
 }
 
+/// The shape of a command-hook config file (harness/wiring.rs merges each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// `{"hooks": {<native>: [{"hooks": [{"type": "command", "command", …}]}]}}` (Claude Code, Codex).
+    Claude,
+    /// A top-level object of named groups, each `{<native>: [...]}` (Antigravity's hooks.json): borg
+    /// writes the group named here whole (keeping an engineer's `"enabled": false`), refuses one of that
+    /// name holding someone else's hook, and recognises its commands in any group: install takes them out
+    /// of every other group, uninstall out of all. Tool events take matcher groups (`{"matcher": "",
+    /// "hooks": [...]}`), the others a list of handlers.
+    Grouped(&'static str),
+}
+
 /// How `borg install` wires a harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wiring {
@@ -382,6 +443,8 @@ pub enum Wiring {
         rewake: &'static [&'static str],
         retired: &'static [(&'static str, &'static str)],
         through_links: bool,
+        /// The file's shape.
+        shape: Shape,
     },
     /// A compiled-in adapter copied whole; a symlink is replaced, never written through, and uninstall
     /// removes only a file with exactly this content.
@@ -437,7 +500,7 @@ pub const DEFAULT_STOP_BUDGET: Duration = Duration::from_secs(60);
 pub const TEST_ENV: &str = "BORG_TEST_HARNESS";
 
 /// Every harness, in the order help, status and `all` list them. Adding one is a line here.
-pub static ALL: &[&dyn Harness] = &[&claude::Claude, &omp::Omp, &opencode::Opencode, &codex::Codex, &sim::Sim];
+pub static ALL: &[&dyn Harness] = &[&claude::Claude, &omp::Omp, &opencode::Opencode, &codex::Codex, &antigravity::Antigravity, &sim::Sim];
 
 /// The harness called `name`; a hidden one only under [`TEST_ENV`].
 pub fn by_name(name: &str) -> Option<&'static dyn Harness> {
@@ -450,7 +513,7 @@ pub fn visible() -> impl Iterator<Item = &'static dyn Harness> {
     ALL.iter().copied().filter(|h| !h.hidden())
 }
 
-/// `claude|omp|opencode|codex`: the visible names, for usage lines.
+/// `claude|omp|opencode|codex|antigravity`: the visible names, for usage lines.
 pub fn names(sep: &str) -> String {
     visible().map(|h| h.name()).collect::<Vec<_>>().join(sep)
 }
@@ -482,6 +545,24 @@ pub fn session_vars() -> Vec<(&'static str, &'static str)> {
 pub fn env_sessions() -> Vec<(String, &'static str)> {
     let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     session_vars().into_iter().filter_map(|(k, h)| var(k).map(|v| (v, h))).collect()
+}
+
+/// Of the sessions `cands` this process's environment names (`env_sessions`, with their harnesses), the
+/// one whose harness is the nearest of the ancestor processes `chain` (command names, parent first,
+/// procs.rs `ancestry`): a harness started in another's shell inherits the outer one's variables, and
+/// only its process, which runs nearer this command, tells it is the inner one. A harness runs as a
+/// process whose command name starts with its name, or is its CLI ([`Probe::cli`]). Conclusive only:
+/// None unless every candidate's harness is one of the ancestors, since an inner harness whose process
+/// shows under another name (an interpreter or a wrapper running it) would otherwise lose to the outer
+/// one it runs under; the caller then decides by the last hook touch. O(chain × candidates).
+#[must_use]
+pub fn innermost<'c>(cands: &'c [(String, &'static str)], chain: &[String]) -> Option<&'c (String, &'static str)> {
+    let runs_as = |name: &str, comm: &str| ALL.iter().any(|h| h.name() == name && (comm.starts_with(name) || comm == h.probe().cli));
+    let seen = |name: &str| chain.iter().any(|comm| runs_as(name, comm));
+    if !cands.iter().all(|(_, name)| seen(name)) {
+        return None;
+    }
+    chain.iter().find_map(|comm| cands.iter().find(|(_, name)| runs_as(name, comm)))
 }
 
 /// Every harness pid set in this process's environment (`Caps::pid_env`), each with its harness, in
@@ -567,9 +648,10 @@ mod tests {
             assert_eq!(row(n), (true, true, false, false, Transcript::None, true, true), "{n}");
         }
         assert_eq!(row("codex"), (true, true, false, false, Transcript::None, false, false));
+        assert_eq!(row("antigravity"), (true, false, true, false, Transcript::None, false, false));
         // None: the expert drone keeps inside Claude Code's 60 s, the model call its own limit; omp: its
         // 30 s handler limit less the adapter's margin; opencode and codex: the stop timeout borg sets.
-        let budgets = [("claude", None), ("omp", Some(28)), ("opencode", Some(90)), ("codex", Some(90)), ("sim", None)];
+        let budgets = [("claude", None), ("omp", Some(28)), ("opencode", Some(90)), ("codex", Some(90)), ("antigravity", Some(90)), ("sim", None)];
         let got: Vec<(&str, Option<u64>)> = ALL.iter().map(|h| (h.name(), h.caps().stop_budget.map(|d| d.as_secs()))).collect();
         assert_eq!(got, budgets, "every harness's stop budget");
         let Wiring::CommandHooks { timeouts, rewake, through_links, .. } = by_name("claude").unwrap().wiring() else { panic!("claude has command hooks") };
@@ -582,12 +664,16 @@ mod tests {
                 ("omp", DroneWake::Plugin),
                 ("opencode", DroneWake::Plugin),
                 ("codex", DroneWake::Queue),
+                ("antigravity", DroneWake::None),
                 ("sim", DroneWake::Rewake)
             ]
         );
         // Claude Code's and Codex's own limit; omp and opencode set none: the guard, the strictest of those.
         let chars: Vec<(&str, usize)> = ALL.iter().map(|h| (h.name(), h.caps().context_chars())).collect();
-        assert_eq!(chars, [("claude", 10_000), ("omp", 10_000), ("opencode", 10_000), ("codex", 10_000), ("sim", 10_000)]);
+        assert_eq!(chars, [("claude", 10_000), ("omp", 10_000), ("opencode", 10_000), ("codex", 10_000), ("antigravity", 10_000), ("sim", 10_000)]);
+        let shapes: Vec<(&str, Shape)> =
+            ALL.iter().filter_map(|h| if let Wiring::CommandHooks { shape, .. } = h.wiring() { Some((h.name(), shape)) } else { None }).collect();
+        assert_eq!(shapes, [("claude", Shape::Claude), ("codex", Shape::Claude), ("antigravity", Shape::Grouped("borg")), ("sim", Shape::Claude)]);
         // Claude Code folds through borg's display hook, omp and opencode through their adapters; only
         // opencode's questions ask for the fenced declaration block its code-block renderer needs.
         let folds: Vec<(&str, AnswerFold, bool)> = ALL.iter().map(|h| (h.name(), h.caps().answer_fold, h.caps().declaration_fence)).collect();
@@ -598,6 +684,7 @@ mod tests {
                 ("omp", AnswerFold::Adapter, false),
                 ("opencode", AnswerFold::Adapter, true),
                 ("codex", AnswerFold::None, false),
+                ("antigravity", AnswerFold::None, false),
                 ("sim", AnswerFold::None, false)
             ]
         );
@@ -720,11 +807,62 @@ mod tests {
             assert_eq!(by_name(h.name()).map(|x| x.name()), Some(h.name()));
         }
         assert_eq!(ALL.iter().filter(|h| ALL.iter().filter(|x| x.name() == h.name()).count() > 1).count(), 0);
-        assert_eq!(names("|"), "claude|omp|opencode|codex");
+        assert_eq!(names("|"), "claude|omp|opencode|codex|antigravity");
         assert!(ALL.iter().any(|h| h.name() == "sim" && h.hidden()));
         // Known by name only under TEST_ENV (conformance_cli.rs runs `borg` with and without it).
         assert_eq!(by_name("sim").is_some(), std::env::var_os(TEST_ENV).is_some());
         assert!(by_name("nope").is_none());
+    }
+
+    /// The four existing harnesses answer exactly as before `Harness::answer`: the answer's JSON on one
+    /// line (main.rs appends the newline and exits 0); the adapter-only key only for an
+    /// adapter; no answer, no output. Snapshots of every answer kind the core gives (hook.rs, msg.rs,
+    /// steer.rs, listen.rs, `with_budgets`).
+    #[test]
+    fn the_existing_harnesses_answers_are_byte_identical() {
+        let answers = [
+            ("prompt", r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"[borg] lesson"}}"#),
+            (
+                "post_tool",
+                r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"[borg] Message from s1: hi"},"shown_ids":["m0123456789ab"]}"#,
+            ),
+            ("stop", r#"{"decision":"block","reason":"1. Does the drain keep its arc?"}"#),
+            ("pre_tool", r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"[borg] paused"}}"#),
+            ("stop", r#"{"listen":true}"#),
+            ("prompt", r#"{"budgets":{"prompt_ms":5000,"pre_ms":2000,"post_ms":5000,"stop_ms":28000,"end_ms":1500,"tail_chars":4000}}"#),
+        ];
+        for name in ["claude", "codex", "omp", "opencode"] {
+            let h = by_name(name).unwrap();
+            let adapter = matches!(h.wiring(), Wiring::AdapterFile { .. });
+            for (event, line) in answers {
+                let out: Value = serde_json::from_str(line).unwrap();
+                let want = if adapter { line.to_string() } else { line.replace(r#","shown_ids":["m0123456789ab"]"#, "") };
+                assert_eq!(h.answer(event, out), Answer { stdout: Some(want) }, "{name} {event}");
+            }
+            assert_eq!(h.answer("stop", Value::Null), Answer::default(), "{name}: no answer, nothing printed");
+        }
+    }
+
+    /// A harness started in another's shell inherits the outer one's variable: the nearer harness
+    /// process names the session, whatever order the variables come in.
+    #[test]
+    fn the_nearest_harness_process_names_the_session() {
+        let cands = vec![("c1".to_string(), "claude"), ("a1".to_string(), "antigravity")];
+        let reversed: Vec<_> = cands.iter().rev().cloned().collect();
+        let chain = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        // Either order of the session variables: only the walk's order names one.
+        let pick = |names: &[&str]| {
+            let (one, other) = (innermost(&cands, &chain(names)), innermost(&reversed, &chain(names)));
+            assert_eq!(one, other, "{names:?}: the variables' order decides nothing");
+            one.map(|(s, _)| s.as_str())
+        };
+        assert_eq!(pick(&["bash", "agy", "bash", "claude", "tmux: server"]), Some("a1"), "Antigravity (its CLI) inside Claude Code");
+        assert_eq!(pick(&["sh", "claude", "bash", "agy"]), Some("c1"), "Claude Code inside Antigravity");
+        assert_eq!(pick(&["bash", "node", "systemd"]), None, "no harness process: the caller decides");
+        assert_eq!(pick(&["bash", "node", "zsh", "claude"]), None, "the inner harness shows under another name: not conclusive, the last hook touch decides");
+        assert_eq!(pick(&[]), None);
+        let codex = vec![("t1".to_string(), "codex")];
+        assert_eq!(innermost(&codex, &chain(&["codex-linux-x64"])).map(|(s, _)| s.as_str()), Some("t1"), "a name's prefix");
     }
 
     #[test]

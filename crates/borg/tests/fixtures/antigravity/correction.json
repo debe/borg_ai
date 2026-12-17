@@ -1,0 +1,15 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/{{session}}",
+  "conversationId": "{{session}}",
+  "cwd": "{{cwd}}",
+  "hookEventName": "PreInvocation",
+  "initialNumSteps": 5,
+  "invocationNum": 0,
+  "lastUserInput": "No, never drain the budget place with a reset arc; use an explicit consumer",
+  "modelName": "gemini-3.6-flash-medium",
+  "rootConversationId": "{{session}}",
+  "transcriptPath": "{{transcript}}",
+  "workspacePaths": [
+    "{{cwd}}"
+  ]
+}

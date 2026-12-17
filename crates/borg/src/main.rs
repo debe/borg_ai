@@ -168,17 +168,23 @@ fn learn_cmd(rest: &[&str]) {
             }
             homes.extend(borg::sweep::idle(cfg.as_ref(), &root, learn::now_ms()));
         }
+        // Every store whose settle may have an idle session to settle, wherever this learn runs (by hand,
+        // or from any collective's session end): its idle sessions get the session-end judge there
+        // (learn.rs `idle_stores`).
+        homes.extend(learn::idle_stores(cfg.as_ref(), &root, learn::now_ms()));
         others = homes.into_iter().filter(|h| *h != learn::home()).collect();
     }
     // The ended session's deliveries no verdict settled: one judge call with the whole session in view
-    // (hook.rs `judge_session`), before learning settles the rest and credits its tests.
+    // (hook.rs `judge_session`), in its store (learn.rs `judge_in`), before learning settles the rest
+    // and credits its tests. Each idle session a store's settle settles is judged there the same way.
+    let here = learn::home();
     if let Some(s) = session {
-        borg::hook::judge_session(s);
+        let _ = learn::judge_in(&here, s);
     }
     for home in &others {
         learn_store(home, session);
     }
-    let (new, merged, waiting) = learn_store(&learn::home(), session);
+    let (new, merged, waiting) = learn_store(&here, session);
     println!("{new} new lessons, {merged} merged into existing ones");
     if waiting > 0 {
         eprintln!("borg learn: {waiting} episodes still pending (the model gave no answer, or an erase came during the call), re-run `borg learn` later");
@@ -277,6 +283,20 @@ fn debug_cmd(args: &[&str]) {
     }
 }
 
+/// `borg hook <harness> <event>`: the answer written to stdout as one line, as the harness reads it
+/// (hook.rs `main`, `Harness::answer`). Fails open, exit 0: a panic in `respond` gives the harness its
+/// own empty answer (hook.rs `read_back`: Antigravity's `{}`, nothing elsewhere), a panic anywhere else
+/// answers nothing, each with its message kept off stderr (the harness's to read), and a closed pipe is
+/// ignored.
+fn hook_cmd(name: &str, event: &str) {
+    use std::io::Write as _;
+    std::panic::set_hook(Box::new(|_| {}));
+    let answer = std::panic::catch_unwind(|| borg::hook::main(name, event)).unwrap_or_default();
+    if let Some(out) = &answer.stdout {
+        let _ = writeln!(std::io::stdout(), "{out}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -303,7 +323,7 @@ fn main() {
     }
     match args.as_slice() {
         // The harness's event on stdin (hook.rs); an unknown harness fails open, like any hook error.
-        ["hook", name, event] => borg::hook::main(name, event),
+        ["hook", name, event] => hook_cmd(name, event),
         ["collective", rest @ ..] => collective_cmd(rest),
         // The mesh is its own binary (crates/borg-mesh): the networking stack stays out of the hook.
         ["mesh", rest @ ..] => exec("mesh", rest),

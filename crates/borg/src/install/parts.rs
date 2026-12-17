@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::harness::version::{self, Version};
 use crate::harness::{AdapterPart, Harness, Level};
 
-use super::change::{Action, Change, read};
+use super::change::{Action, Change, Note, read};
 use super::{InstallError, Targets, gate};
 
 /// `h`'s adapter parts where they go under `t`, beside its adapter.
@@ -24,13 +24,13 @@ pub(super) fn placed(t: &Targets, h: &dyn Harness) -> Vec<(PathBuf, &'static Ada
 /// The change a file borg copies whole (an adapter, an adapter part) at `path` needs, from `before`:
 /// None for none; on uninstall only a file with exactly this `source` goes (anything else is left with
 /// a note). Backed up either way.
-pub(super) fn copied(action: Action, path: PathBuf, before: Option<String>, source: &str, notes: &mut Vec<String>) -> Option<Change> {
+pub(super) fn copied(action: Action, path: PathBuf, before: Option<String>, source: &str, notes: &mut Vec<Note>) -> Option<Change> {
     let after = match (action, before.as_deref()) {
         (Action::Install, b) if b == Some(source) => return None,
         (Action::Install, _) => Some(source.to_string()),
         (Action::Uninstall, Some(b)) if b == source => None,
         (Action::Uninstall, Some(_)) => {
-            notes.push(format!("{}: left alone, its content is not this borg's (yours, or an older borg's)", path.display()));
+            notes.push(Note::on(&path, format!("{}: left alone, its content is not this borg's (yours, or an older borg's)", path.display())));
             return None;
         }
         (Action::Uninstall, None) => return None,
@@ -42,7 +42,7 @@ pub(super) fn copied(action: Action, path: PathBuf, before: Option<String>, sour
 /// install only): a part the CLI loads is copied in; one it does not (older, or of an unknown version)
 /// is taken out as on uninstall. A part's removal is not backed up: borg recreates it exactly, as the
 /// skill's files.
-pub(super) fn plan(action: Action, h: &dyn Harness, t: &Targets, cli: Option<Version>, notes: &mut Vec<String>) -> Result<Vec<Change>, InstallError> {
+pub(super) fn plan(action: Action, h: &dyn Harness, t: &Targets, cli: Option<Version>, notes: &mut Vec<Note>) -> Result<Vec<Change>, InstallError> {
     let mut out = Vec::new();
     for (path, part) in placed(t, h) {
         let before = read(&path).map_err(|source| InstallError::Read { path: path.clone(), source })?;

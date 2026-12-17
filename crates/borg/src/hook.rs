@@ -22,8 +22,10 @@ use crate::harness::{self, Harness};
 use crate::learn::learning;
 use crate::{collective, conscience, learn, live, outcome, predict, prefilter};
 
+/// `session`'s state file: in the state directory of the store this thread entered (learn.rs
+/// `judge_in`), else `BORG_STATE`'s, else `/tmp/borg`.
 pub(crate) fn state_file(session: &str) -> PathBuf {
-    let dir = std::env::var_os("BORG_STATE").map_or_else(|| PathBuf::from("/tmp/borg"), PathBuf::from);
+    let dir = learn::entered_state().or_else(|| std::env::var_os("BORG_STATE").map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("/tmp/borg"));
     let _ = std::fs::create_dir_all(&dir);
     state_file_in(&dir, session)
 }
@@ -1045,8 +1047,10 @@ fn judge_line(call: usize, pending: &[predict::Pending], resolved: &[predict::Ju
     )
 }
 
-/// The session-end judge (0.7.6), run by `borg learn --session` before it learns (main.rs `learn_cmd`):
-/// every delivery of `session` (any channel) whose latest delivery no verdict settled yet (none came, or
+/// The session-end judge (0.7.6), run by `borg learn --session` before it learns (main.rs `learn_cmd`),
+/// and for an idle session by the settle that settles it, whichever command learns (learn.rs
+/// `learn_unlocked`), each in the session's own store (learn.rs `judge_in`, which this pass and its
+/// workers read through [`state_file`] and `learn::home`): every delivery of `session` (any channel) whose latest delivery no verdict settled yet (none came, or
 /// only unclear, consequence_remains or missing ones, its tries spent or not) is judged, beside as much of
 /// the session's work as the prompt's budget leaves (`end_budget`, `session_sources`, `within`). The
 /// lessons go in batches by delivery order, each prompt within the budget (`batches`), each batch its
@@ -1099,7 +1103,8 @@ pub fn judge_session(session: &str) -> usize {
     let state = std::fs::read_to_string(&ctx).unwrap_or_default();
     let (all, withheld) = loaded(session);
     let judged = judged(&all, withheld);
-    let last = crate::notes::proposal(&crate::notes::state_dir(), session);
+    let dir = ctx.parent().unwrap_or(std::path::Path::new("."));
+    let last = crate::notes::proposal(dir, session);
     let check = crate::select::check_id(session, "end", learn::now_ms(), std::process::id());
     let judging = pending(session, &state, &judged, &last, When::End, &check);
     let pend = &judging.pending;
@@ -1108,7 +1113,7 @@ pub fn judge_session(session: &str) -> usize {
     }
     let label = judge_model(&model);
     // The store's judge cost lines are beside the session's: its .cost file is in the same directory.
-    let budget = end_budget(ctx.parent().unwrap_or(std::path::Path::new(".")), &label, &check);
+    let budget = end_budget(dir, &label, &check);
     let cut = Cut::from_env();
     let looked = Looked::new(&home, &ctx, session, pend, budget.chars, read_after, &state);
     let groups = batches(pend, budget.chars);
@@ -1124,11 +1129,15 @@ pub fn judge_session(session: &str) -> usize {
     // Each batch as sent (its lessons an erase took left out) and its call; None: not asked.
     type Sent<'p, 'c> = (usize, Cow<'p, [predict::Pending<'c>]>, Option<Batch>);
     let (tx, rx) = std::sync::mpsc::channel::<Sent>();
+    // The store this pass runs in (learn.rs `judge_in`): each worker reads the session's files there too.
+    let store = learn::entered();
     std::thread::scope(|s| {
         for _ in 0..crate::runner::JOBS.min(n) {
-            let tx = tx.clone();
+            let (tx, store) = (tx.clone(), store.clone());
             let (groups, next, failures, answers, lost, guard, looked, model) = (&groups, &next, &failures, &answers, &lost, &guard, &looked, &model);
             s.spawn(move || {
+                // In the pass's store (learn.rs `judge_in`), as the pass itself.
+                let _in_store = learn::enter(store);
                 while !lost.load(Ordering::SeqCst) && (answers.load(Ordering::SeqCst) > 0 || failures.load(Ordering::SeqCst) < crate::runner::MAX_FAILURES) {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(range) = groups.get(i) else { break };
@@ -2329,7 +2338,7 @@ fn free_context(h: &dyn Harness, hook_event: &str, session: &str, input: &Value,
 /// `free_context` plus `extra` (a queen question) last.
 /// The answer names the detached checks' asks it delivered in `"shown_ids"` (`lesson_wake_id`), as it
 /// names the messages it shows (msg.rs `deliver`): an adapter drops a wake it holds for them
-/// (listen.rs), and `for_harness` strips the key where no adapter reads it.
+/// (listen.rs), and `harness::for_harness` strips the key where no adapter reads it.
 fn free_context_with(h: &dyn Harness, hook_event: &str, session: &str, input: &Value, text: &str, extra: Option<String>) -> Option<Value> {
     let so_far = SoFar::new(h, input);
     let parts: Vec<String> =
@@ -3956,13 +3965,36 @@ fn stop_ask(h: &dyn Harness, session: &str, input: &Value, mut lessons: Vec<&con
 
 /// `borg hook <harness> <event>`, the event on stdin: routes the repo to its collective (an off repo
 /// leaves no trace), records presence, then answers through steering, the experts and [`dispatch`],
-/// with the messages from other sessions (msg.rs).
-/// An unknown harness, like any failure here, lets the drone continue untouched.
-pub fn main(name: &str, event: &str) {
-    let Some(h) = harness::by_name(name) else { return };
+/// with the messages from other sessions (msg.rs). The answer is what the harness reads back
+/// (`Harness::answer`), which main.rs writes to stdout.
+/// An unknown harness, like any failure here, lets the drone continue untouched: silence, exit 0. A
+/// panic on the way is no answer, as the harness reads none (`read_back`: Antigravity's `{}`); main.rs
+/// keeps its message off stderr.
+#[must_use]
+pub fn main(name: &str, event: &str) -> harness::Answer {
+    let Some(h) = harness::by_name(name) else { return harness::Answer::default() };
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
-    let mut input = h.normalise(serde_json::from_str(&raw).unwrap_or(Value::Null));
+    read_back(h, event, || respond(h, event, &raw))
+}
+
+/// What `h` reads back for `event` from `respond`'s answer: a panic in it is no answer, which `h`
+/// answers as it answers nothing (Antigravity's `{}`, silence elsewhere).
+fn read_back(h: &dyn Harness, event: &str, respond: impl FnOnce() -> Option<Value>) -> harness::Answer {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(respond)).ok().flatten();
+    h.answer(event, out.unwrap_or(Value::Null))
+}
+
+/// [`main`]'s answer to the native payload `raw` of `h`'s `event`, as the core gives it (Claude-shaped);
+/// None: no answer.
+fn respond(h: &dyn Harness, event: &str, raw: &str) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let given = !parsed.is_null();
+    let mut input = h.normalise(parsed);
+    // A payload the harness says is no event (Antigravity's later model calls of a turn): no answer.
+    if given && input.is_null() {
+        return None;
+    }
     // A pid only from a harness that sends its own: presence reads a gone one as an ended drone.
     if !h.caps().sends_pid
         && let Some(m) = input.as_object_mut()
@@ -3972,12 +4004,11 @@ pub fn main(name: &str, event: &str) {
     // Which mind is this repo part of? Decided before anything is read or written: an off repo
     // (or a broken config) leaves no trace at all.
     let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
-    let cfg = collective::load();
-    let route = match &cfg {
+    let route = match collective::load() {
         Ok(cfg) => collective::route(cfg.as_ref(), cwd, &learn::home()),
         Err(_) => collective::Route::Off,
     };
-    let collective::Route::Collective { home, name, .. } = route else { return };
+    let collective::Route::Collective { home, name, .. } = route else { return None };
     // A hook never hangs: its writes that meet an erase wait at most this in all, then are skipped
     // (fence.rs). The waiter it execs into sets the same again (listen.rs `main`): once its wait is
     // spent, a write of it that meets an erase is skipped at once.
@@ -3985,7 +4016,7 @@ pub fn main(name: &str, event: &str) {
     // Claude Code's background Stop hook: becomes the session's waiter (listen.rs `Rewake`), or exits.
     if event == "wait" {
         crate::listen::rewake(&home, input.get("session_id").and_then(Value::as_str).unwrap_or_default(), cwd);
-        return;
+        return None;
     }
     // SAFETY: single-threaded at this point; everything below (and the background `borg learn` it
     // spawns) inherits the collective's own store and scratch state.
@@ -3997,6 +4028,14 @@ pub fn main(name: &str, event: &str) {
             std::env::set_var("BORG_STATE", home.join("state"));
         }
     }
+    answered(h, event, &input, &home, &name)
+}
+
+/// The answer to canonical `event` of `h` in the collective [`respond`] routed it to and entered
+/// (`home`, `name`): presence, then steering, the experts and [`dispatch`], the hand-off notice and the
+/// messages.
+fn answered(h: &dyn Harness, event: &str, input: &Value, home: &Path, name: &str) -> Option<Value> {
+    let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
     // Who is working where (presence.rs, for `borg top`): one small atomic write per hook.
     let now = learn::now_ms();
     let session = input.get("session_id").and_then(Value::as_str).unwrap_or("unknown");
@@ -4004,49 +4043,47 @@ pub fn main(name: &str, event: &str) {
     // a prompt, a tool call's start or end, a halted turn and the end. With steering's and the fences' stats
     // below, an idle tool call costs three failed stats: the opt-in is per session, the admissions and the
     // fences are per store.
-    crate::listen::auto_opt_in(&home, h, event, session, &input, now);
-    crate::listen::touch(&home, event, session, now);
+    crate::listen::auto_opt_in(home, h, event, session, input, now);
+    crate::listen::touch(home, event, session, now);
     // A session's start (a hook of an older install) and a halted turn read and write nothing more.
     if matches!(event, "start" | "halted") {
-        return;
+        return None;
     }
     // Not at pre_tool (every tool call): there only steering reads, once someone steered (steer.rs
     // `active`, the second stat) or a hand-off of this machine was taken (handoff/fence.rs, the third).
     let me = match event {
         "pre_tool" => {
-            if !crate::steer::active(&home) && !crate::handoff::fenced(&home) {
-                return;
+            if !crate::steer::active(home) && !crate::handoff::fenced(home) {
+                return None;
             }
-            crate::presence::read(&home, session)
+            crate::presence::read(home, session)
         }
-        _ => crate::presence::touch(&home, &name, h.name(), event, &input, now),
+        _ => crate::presence::touch(home, name, h.name(), event, input, now),
     };
     // A hand-off operation of this session that was interrupted is finished in the background; at a
     // stop, an open offer of it asks the remote whether it was taken, in the background too.
     match event {
-        "prompt" => crate::handoff::resume_interrupted(&home, session, cwd),
-        "stop" => crate::handoff::at_stop(&home, session, cwd),
+        "prompt" => crate::handoff::resume_interrupted(home, session, cwd),
+        "stop" => crate::handoff::at_stop(home, session, cwd),
         _ => {}
     }
     // Steering (steer.rs) wraps the answer: a pause refuses tools and lets the stop wait.
     // At a stop, the routed collective's experts join the conscience's block (expert_route.rs).
     let started = me.as_ref().map(|p| p.started);
     // A listening session's stop holds its wakes off until its answer is out (listen.rs).
-    let stopping = crate::listen::stopping(&home, event, session, now);
-    let out = crate::steer::around(&home, event, &input, started, now, || crate::expert_route::checkpoint(h, event, &input, || dispatch(h, event, &input)));
+    let stopping = crate::listen::stopping(home, event, session, now);
+    let out = crate::steer::around(home, event, input, started, now, || crate::expert_route::checkpoint(h, event, input, || dispatch(h, event, input)));
     // A stop that continues the turn, whoever answered it, in the harness's own shape, before anything
     // reads it (harness.rs `continue_stop`).
-    let out = out.map(|o| continued(h, event, &input, o));
+    let out = out.map(|o| continued(h, event, input, o));
     // A listening session's stop starts its waiter, or asks for it (listen.rs).
-    let out = crate::listen::after_stop(&home, h, stopping.as_ref(), &input, out);
+    let out = crate::listen::after_stop(home, h, stopping.as_ref(), input, out);
     // An adapter that asked learns its wait budgets from the answer (harness.rs `Budgets`).
-    let out = harness::with_budgets(h, &input, out);
+    let out = harness::with_budgets(h, input, out);
     // A hand-off waiting for this clone (handoff/), once per session, ahead of the messages' share.
-    let out = if event == "prompt" { crate::handoff::notice(&home, h.caps(), &input, me.as_ref(), out) } else { out };
+    let out = if event == "prompt" { crate::handoff::notice(home, h.caps(), input, me.as_ref(), out) } else { out };
     // Messages from other sessions (msg.rs) join a prompt's or tool call's context, each once.
-    if let Some(out) = crate::msg::deliver(&home, h.caps(), event, &input, started, now, out) {
-        println!("{}", for_harness(h, out));
-    }
+    crate::msg::deliver(home, h.caps(), event, input, started, now, out)
 }
 
 /// A stop answer `out` that continues the turn ([`harness::continues`]) as `h` answers one
@@ -4057,18 +4094,6 @@ fn continued(h: &dyn Harness, event: &str, input: &Value, out: Value) -> Value {
     let text = (event == "stop").then(|| harness::continues(&out)).flatten().map(str::to_string);
     let Some(text) = text else { return out };
     h.continue_stop(text, input)
-}
-
-/// The answer as `h` reads it: `"shown_ids"` (which messages it showed) is for an adapter, which drops a
-/// held wake (listen.rs) once every message it names was shown; a harness that parses the answer itself
-/// (Claude Code, Codex) gets only the keys it defines.
-fn for_harness(h: &dyn Harness, mut out: Value) -> Value {
-    if matches!(h.wiring(), harness::Wiring::CommandHooks { .. })
-        && let Some(o) = out.as_object_mut()
-    {
-        o.shift_remove("shown_ids");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -4100,6 +4125,16 @@ mod tests {
             assert_eq!(continued(harness::by_name("claude").unwrap(), "stop", &input, ends.clone()), ends);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A panic while answering is no answer: Antigravity still reads its one JSON object (`{}`), any
+    /// other harness silence, as for an event borg has nothing to say to.
+    #[test]
+    fn a_panic_while_answering_is_answered_as_no_answer() {
+        let panics = || -> Option<Value> { panic!("a bug on the way") };
+        let ag = harness::by_name("antigravity").unwrap();
+        assert_eq!(read_back(ag, "stop", panics).stdout.as_deref(), Some("{}"));
+        assert_eq!(read_back(harness::by_name("claude").unwrap(), "stop", panics), harness::Answer::default());
     }
 
     /// The shortlist without vectors: `ranked`'s top `SHORTLIST` (vectors.rs `extended` with none).
@@ -5259,12 +5294,12 @@ mod tests {
     #[test]
     fn only_an_adapter_reads_which_messages_an_answer_showed() {
         let out = json!({"hookSpecificOutput": {"additionalContext": "[borg] Message from s1: hi"}, "shown_ids": ["m0123456789ab"]});
+        let printed = |name: &str| harness::by_name(name).unwrap().answer("post_tool", out.clone()).stdout.map(|s| serde_json::from_str::<Value>(&s).unwrap());
         for name in ["claude", "codex"] {
-            let h = harness::by_name(name).unwrap();
-            assert_eq!(for_harness(h, out.clone()), json!({"hookSpecificOutput": out["hookSpecificOutput"]}), "{name}");
+            assert_eq!(printed(name), Some(json!({"hookSpecificOutput": out["hookSpecificOutput"]})), "{name}");
         }
         for name in ["omp", "opencode"] {
-            assert_eq!(for_harness(harness::by_name(name).unwrap(), out.clone()), out, "{name}");
+            assert_eq!(printed(name), Some(out.clone()), "{name}");
         }
     }
 }

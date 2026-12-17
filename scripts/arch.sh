@@ -36,7 +36,7 @@ else
 fi
 BEFORE=$W/crates/borg/src
 AFTER=crates/borg/src
-NAMES='claude|omp|opencode|codex|sim'
+NAMES='claude|omp|opencode|codex|antigravity|sim'
 have() { command -v "$1" >/dev/null 2>&1; }
 rows=()
 row() { rows+=("$(printf '%-58s %10s %10s  %s' "$1" "$2" "$3" "$4")"); }
@@ -44,7 +44,7 @@ gate() { # gate NAME VALUE OK-EXPR (awk on v): pass or FAIL
     if awk -v v="$2" "BEGIN { exit !($3) }"; then echo pass; else echo FAIL; fi
 }
 
-VARIANTS='Claude|Omp|Opencode|Codex|Sim'
+VARIANTS='Claude|Omp|Opencode|Codex|Antigravity|Sim'
 # M1: a comparison or match arm on a harness name, or on an enum variant named after a harness (any
 # enum's). The deferred follow-ups (harness_arch.rs `M1_DEFERRED`) are counted apart (m1 DIR deferred).
 m1() {
