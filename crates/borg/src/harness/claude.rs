@@ -1,15 +1,24 @@
 //! Claude Code: native command hooks in `~/.claude/settings.json` (`$CLAUDE_CONFIG_DIR`), each running
 //! `<borg> hook claude <event>`; its events are borg's canonical shape already. The one harness with a
 //! transcript (the readers below), early delivery and the question dialog.
+//!
+//! Two answers depend on the running Claude Code's version, each gate measured on its binaries
+//! (2026-12-16): its `MessageDisplay` hook (`MESSAGE_DISPLAY_SINCE`, `borg hook claude display`,
+//! display.rs) and a stop continued through `additionalContext` (`STOP_CONTEXT_SINCE`). The first is
+//! decided at install from `claude --version`, the second at each stop from the session's transcript
+//! (`transcript_version`: O(1) in the transcript's length, one bounded read of its end, no wait) and
+//! only for a text Claude Code passes whole ([`CONTEXT_CHARS`]).
 
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::Value;
 
+use super::version::{self, Version};
 use super::{Caps, DroneWake, Harness, Probe, Run, STOP_TIMEOUT_S, SubAgent, Transcript, Wiring};
 
 /// Claude Code hook events and the canonical borg events they become.
-pub const EVENTS: [(&str, &str); 7] = [
+pub const EVENTS: [(&str, &str); 8] = [
     ("UserPromptSubmit", "prompt"),
     // Only a paused drone's tool calls are refused here (steer.rs); otherwise a stat and out.
     ("PreToolUse", "pre_tool"),
@@ -20,7 +29,32 @@ pub const EVENTS: [(&str, &str); 7] = [
     // whose exit code 2 starts the next turn with its stderr. One stat for a session that does not listen.
     ("Stop", "wait"),
     ("SessionEnd", "end"),
+    // Each batch of an assistant message's text before it is drawn: the declaration lines fold
+    // (display.rs). Display only; installed from `MESSAGE_DISPLAY_SINCE` on (`SINCE`).
+    ("MessageDisplay", "display"),
 ];
+
+/// Protocol (Claude Code's): the first version with the `MessageDisplay` hook. Measured 2026-12-16 on
+/// its binaries: 2.1.152 and 2.1.350 run it, sending each message's text in batches of whole lines and
+/// drawing the `displayContent` it answers; 2.1.150 does not know the event and opens a blocking
+/// "Settings Warning" dialog at every start for it (the rest of settings.json stays in effect).
+pub(crate) const MESSAGE_DISPLAY_SINCE: Version = Version::new(2, 1, 152);
+
+/// Protocol (Claude Code's): the first version whose Stop hook continues the turn with
+/// `hookSpecificOutput.additionalContext`. Measured 2026-12-16 on its binaries: 2.1.163 continues the
+/// turn once with the text (a dim "Stop hook feedback" row; 2.1.350 a neutral "Stop hook says:" row) and
+/// sends the next stop with `stop_hook_active: true`; 2.1.162 ends the turn and the text is lost. Older
+/// ones get the block, which every version continues (with a red "Stop hook error" row).
+const STOP_CONTEXT_SINCE: Version = Version::new(2, 1, 163);
+
+/// The canonical events whose hook needs a minimum Claude Code ([`Harness::since`]).
+const SINCE: [(&str, Version); 1] = [("display", MESSAGE_DISPLAY_SINCE)];
+
+/// Method: the bytes of a transcript's end read for the running version ([`transcript_version`]). At a
+/// stop its last lines are the turn's own, and Claude Code stamps most of them with its version (user,
+/// assistant, attachment and system lines on 2.1.163 and 2.1.350), so one whole such line in this much
+/// is enough; a turn whose last lines are all longer reads as unknown, and the stop keeps the block.
+const VERSION_TAIL: u64 = 256 * 1024;
 
 /// Protocol (Claude Code's): a hook past its `timeout` is ended with SIGTERM, an `asyncRewake` one too,
 /// silently. Guard: a week, so an idle session's waiter outlives any break; one ended by it waits again
@@ -40,8 +74,10 @@ pub const RETIRED: [(&str, &str); 1] = [("SessionStart", "start")];
 
 /// Protocol (Claude Code's): an `additionalContext` (or `systemMessage`, or plain stdout) longer than
 /// this is saved to a file, and the model gets a preview and the file's path instead of the text.
-/// Claude Code 2.1.312's bundle, read 2026-10-28: the hook-output threshold `1e4`, characters, `<=` kept
-/// whole.
+/// Claude Code 2.1.312's bundle, read 2026-10-28: the hook-output threshold `1e4`, `<=` kept whole,
+/// compared with a JavaScript string's `length`: UTF-16 code units, so an astral character (most emoji)
+/// counts two. `continue_stop` counts in that unit; the context budgets (`Caps::context_chars`) count
+/// chars, the same for text without astral characters.
 pub const CONTEXT_CHARS: usize = 10_000;
 
 pub struct Claude;
@@ -68,11 +104,35 @@ impl Harness for Claude {
             session_env: Some("CLAUDE_CODE_SESSION_ID"),
             pid_env: None,
             drone_wake: DroneWake::Rewake,
+            // `borg hook claude display`, its `MessageDisplay` hook (2.1.152 and later).
+            answer_fold: super::AnswerFold::DisplayHook,
+            declaration_fence: false,
         }
     }
 
     fn wiring(&self) -> Wiring {
         Wiring::CommandHooks { events: &EVENTS, timeouts: &TIMEOUTS, rewake: &["wait"], retired: &RETIRED, through_links: true }
+    }
+
+    fn since(&self) -> &'static [(&'static str, Version)] {
+        &SINCE
+    }
+
+    /// From `STOP_CONTEXT_SINCE` on (the version the session's transcript names, `transcript_version`):
+    /// the Stop's `additionalContext`, a neutral row instead of a red error, the same one round. Only for
+    /// a `reason` of at most [`CONTEXT_CHARS`] UTF-16 code units, as Claude Code measures it: a longer
+    /// one would reach the model as a preview and a file path, so it keeps the block, which passes it
+    /// whole. Before that version, or when the transcript names none, the block too. O(min(reason,
+    /// `CONTEXT_CHARS`)) for its count, then one bounded read.
+    fn continue_stop(&self, reason: String, ev: &Value) -> Value {
+        if reason.encode_utf16().nth(CONTEXT_CHARS).is_some() {
+            return super::block(reason);
+        }
+        let running = super::transcript(self.caps(), ev).and_then(|t| transcript_version(Path::new(t)));
+        if version::meets(running, Some(STOP_CONTEXT_SINCE)) {
+            return serde_json::json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": reason}});
+        }
+        super::block(reason)
     }
 
     fn target(&self, home: &Path, var: &dyn Fn(&str) -> Option<PathBuf>) -> PathBuf {
@@ -317,6 +377,43 @@ pub fn session_texts(transcript: &Path, cap: usize) -> String {
     format!("…{}", all.chars().skip(n - cap).collect::<String>())
 }
 
+/// The Claude Code version that writes `transcript` now: the `version` of its newest line that names
+/// one, of any type (user, assistant, attachment, system: each written by the running Claude Code, so a
+/// resumed session's newest lines name the version that resumed it). Read once from the last
+/// [`VERSION_TAIL`] bytes only, newest line first ([`named_version`]); never waited for. That newest
+/// line alone decides: None for a version [`Version::parse`] does not take (never an older line's
+/// instead), for no line naming one in the tail (a new session's first stop can come before Claude Code
+/// wrote its turn's lines), and for an unreadable file. The caller then keeps the older behaviour, which
+/// continues the turn as well. O(`VERSION_TAIL`) at most, whatever the transcript's length.
+fn transcript_version(transcript: &Path) -> Option<Version> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(transcript).ok()?;
+    let from = f.metadata().ok()?.len().saturating_sub(VERSION_TAIL);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    f.take(VERSION_TAIL).read_to_end(&mut buf).ok()?;
+    let mut lines = buf.split(|b| *b == b'\n');
+    // A read that starts inside the file starts inside a line: that piece is not a line.
+    if from > 0 {
+        lines.next();
+    }
+    let raw = lines.rev().find_map(named_version)?;
+    // Borrowed: a version is plain digits and dots, so one with an escape is no version (unknown) too.
+    serde_json::from_str::<&str>(raw.get()).ok().and_then(Version::parse)
+}
+
+/// The `version` a line names (a field that is not null), raw: any JSON type, so a version of the wrong
+/// type still decides (as unknown) and never makes the line unreadable. None for a line that names
+/// none, and for one that is not JSON. O(line), the other fields skipped unread.
+fn named_version(line: &[u8]) -> Option<&serde_json::value::RawValue> {
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        #[serde(borrow)]
+        version: Option<&'a serde_json::value::RawValue>,
+    }
+    serde_json::from_slice::<Entry>(line).ok()?.version
+}
+
 /// `last_assistant_text`, whole.
 pub fn last_assistant_full(transcript: &Path) -> String {
     let text = std::fs::read_to_string(transcript).unwrap_or_default();
@@ -515,6 +612,109 @@ mod tests {
         let f = &runs[1].agents[0];
         assert_eq!((f.prompt.as_str(), f.work.as_str()), ("review the net diff", ""), "the call is the parent's, not the fork's work");
         let _ = std::fs::remove_dir_all(projects);
+    }
+
+    /// A transcript of these entries, one JSON line each, under a test directory of its own.
+    fn transcript_of(name: &str, entries: &[Value]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("borg-claude-version-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("t.jsonl");
+        std::fs::write(&t, entries.iter().map(|e| e.to_string() + "\n").collect::<String>()).unwrap();
+        t
+    }
+
+    fn line(kind: &str, version: &Value) -> Value {
+        serde_json::json!({"type": kind, "version": version, "message": {"content": [{"type": "text", "text": "a \"quoted\" word"}]}})
+    }
+
+    /// The newest line that names a version, of any type, names the running version, and it alone
+    /// decides; lines that name none (Claude Code's `mode`, `last-prompt`, …) are passed over.
+    #[test]
+    fn the_running_version_is_the_newest_line_that_names_one() {
+        let v = |s: &str| serde_json::json!(s);
+        let unversioned = [serde_json::json!({"type": "last-prompt"}), serde_json::json!({"type": "mode", "mode": "auto"})];
+        let at = |name: &str, newest: Value| transcript_of(name, &[&[line("user", &v("2.1.150")), newest][..], &unversioned].concat());
+        assert_eq!(transcript_version(&at("resumed", line("assistant", &v("2.1.163")))), Some(Version::new(2, 1, 163)), "a resumed session's own");
+        assert_eq!(transcript_version(&at("user", line("user", &v("2.1.350")))), Some(Version::new(2, 1, 350)));
+        let summary = serde_json::json!({"type": "system", "subtype": "stop_hook_summary", "version": "2.1.350"});
+        assert_eq!(transcript_version(&at("system", summary)), Some(Version::new(2, 1, 350)), "any type that names one");
+        for (name, newest) in [("beta", line("assistant", &v("2.1.163-beta.1"))), ("number", line("assistant", &serde_json::json!(2.1)))] {
+            assert_eq!(transcript_version(&at(name, newest)), None, "{name}: never the older line's version instead");
+        }
+        for (name, newest) in [("none", serde_json::json!({"type": "assistant", "message": {}})), ("null", line("assistant", &Value::Null))] {
+            assert_eq!(transcript_version(&at(name, newest)), Some(Version::new(2, 1, 150)), "{name}: names none, passed over");
+        }
+        let garbage = transcript_of("garbage", &[line("user", &v("2.1.350"))]);
+        std::fs::write(&garbage, format!("{}\n{{\"version\": \"9.9.9\"\n", line("user", &v("2.1.350")))).unwrap();
+        assert_eq!(transcript_version(&garbage), Some(Version::new(2, 1, 350)), "a line cut short is no line");
+        assert_eq!(transcript_version(&transcript_of("unversioned", &unversioned)), None);
+        assert_eq!(transcript_version(Path::new("/nonexistent/t.jsonl")), None);
+        // Read from the end only: an old line far back is never reached, a line cut by the read is no line.
+        let mut far = vec![line("assistant", &v("2.1.350"))];
+        far.extend((0..3000).map(|i| serde_json::json!({"type": "progress", "pad": "x".repeat(100), "i": i})));
+        assert_eq!(transcript_version(&transcript_of("far", &far)), None, "past the tail");
+        let long = line("assistant", &v("2.1.350"));
+        let mut huge = long.clone();
+        huge["message"]["content"][0]["text"] = Value::String("y".repeat(usize::try_from(VERSION_TAIL).unwrap()));
+        assert_eq!(transcript_version(&transcript_of("cut", &[long, huge])), None, "its newest line does not fit: unknown");
+    }
+
+    /// A new session's first stop can come before Claude Code wrote the turn's lines (2.1.163, measured:
+    /// the transcript held only these): the version is unknown at once, nothing waits for it, and the
+    /// stop still continues the turn, through the block.
+    #[test]
+    fn a_first_stop_before_the_turns_lines_continues_through_the_block() {
+        let first = [
+            serde_json::json!({"type": "mode", "mode": "default"}),
+            serde_json::json!({"type": "permission-mode", "permissionMode": "default"}),
+            serde_json::json!({"type": "file-history-snapshot", "snapshot": {}}),
+        ];
+        let t = transcript_of("first", &first);
+        assert_eq!(transcript_version(&t), None);
+        let ev = serde_json::json!({"session_id": "s", "hook_event_name": "Stop", "transcript_path": t});
+        assert_eq!(Claude.continue_stop("q".into(), &ev), super::super::block("q".into()));
+    }
+
+    /// From 2.1.163 on the stop continues through the Stop's additionalContext, before it (and with no
+    /// version to go by) through the block; either is the turn's one round, the text whole.
+    #[test]
+    fn a_stop_continues_through_additional_context_from_2_1_163_and_a_block_before() {
+        let ev = |t: &Path| serde_json::json!({"session_id": "s", "hook_event_name": "Stop", "transcript_path": t});
+        let at = |name: &str, s: &str| transcript_of(name, &[line("user", &serde_json::json!(s)), line("assistant", &serde_json::json!(s))]);
+        let context = serde_json::json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "the questions"}});
+        let block = serde_json::json!({"decision": "block", "reason": "the questions"});
+        for (s, want) in [("2.1.163", &context), ("2.1.350", &context), ("2.1.162", &block), ("2.1.152", &block), ("2.0.99", &block)] {
+            let out = Claude.continue_stop("the questions".into(), &ev(&at(s, s)));
+            assert_eq!(&out, want, "{s}");
+            assert_eq!(super::super::continues(&out), Some("the questions"), "{s}: one round either way");
+        }
+        for ev in [serde_json::json!({"session_id": "s"}), serde_json::json!({"transcript_path": ""}), ev(Path::new("/nonexistent/t.jsonl"))] {
+            assert_eq!(Claude.continue_stop("q".into(), &ev), super::super::block("q".into()), "{ev}: no version to go by");
+        }
+    }
+
+    /// Claude Code passes an `additionalContext` of at most `CONTEXT_CHARS` UTF-16 code units whole (its
+    /// JavaScript `length`) and saves a longer one to a file: a longer continuation keeps the block,
+    /// counted in code units, not bytes or chars. An astral character counts two, on either side of the
+    /// limit.
+    #[test]
+    fn a_continuation_past_what_claude_code_passes_whole_keeps_the_block() {
+        let t = transcript_of("long", &[line("assistant", &serde_json::json!("2.1.350"))]);
+        let ev = serde_json::json!({"session_id": "s", "hook_event_name": "Stop", "transcript_path": t});
+        let quiet = |r: &str| Claude.continue_stop(r.to_string(), &ev)["hookSpecificOutput"]["additionalContext"] == r;
+        let blocked = |r: &str| Claude.continue_stop(r.to_string(), &ev) == super::super::block(r.to_string());
+        let emoji = "\u{1F600}";
+        let cases = [
+            ("ä".repeat(CONTEXT_CHARS), true, "at the limit in BMP chars of two bytes"),
+            (format!("{}a", "ä".repeat(CONTEXT_CHARS)), false, "one past it"),
+            (format!("{}{emoji}", "a".repeat(CONTEXT_CHARS - 2)), true, "an emoji ends exactly at the limit"),
+            (format!("{}{emoji}", "a".repeat(CONTEXT_CHARS - 1)), false, "an emoji's second unit is one past it"),
+            (emoji.repeat(CONTEXT_CHARS / 2), true, "half the limit in emoji is the limit"),
+            (format!("{}a", emoji.repeat(CONTEXT_CHARS / 2)), false, "one past it, in chars far below it"),
+        ];
+        for (reason, whole, why) in &cases {
+            assert_eq!((quiet(reason), blocked(reason)), (*whole, !*whole), "{why}: {} units", reason.encode_utf16().count());
+        }
     }
 
     #[test]

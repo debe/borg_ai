@@ -8,7 +8,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import plugin from "./borg.ts"
@@ -99,7 +99,11 @@ test("the plugin speaks borg's canonical event", async () => {
   assert.match(fail.error, /want to proceed with this tool use.*the user said:\nuse git clean instead/s)
   assert.deepEqual(stop, { session_id: SESSION, cwd: "/work/repo", pid, last_assistant_message: PLAN, stop_hook_active: false, ...ASK })
   assert.deepEqual(end, { session_id: SESSION, cwd: "/work/repo", pid, ...ASK })
-  assert.deepEqual(prompts, [{ path: { id: SESSION }, body: { parts: [{ type: "text", text: "Q?", ...marked } ] } }])
+  // The TUI draws the ignored row, the model reads the synthetic part: both marked, for the echo.
+  assert.deepEqual(prompts, [{ path: { id: SESSION }, body: { parts: [
+    { type: "text", text: "borg: a note on your last turn", ignored: true, ...marked },
+    { type: "text", text: "Q?", synthetic: true, ...marked },
+  ] } }])
 })
 
 test("a paused drone's tool call is refused with borg's reason; anything else lets it run", async () => {
@@ -276,11 +280,18 @@ test("real borg: conscience asks once per session, corrections and rejections be
   await hooks["chat.message"]!({ sessionID: SESSION }, userMessage("Fix the relay race in relay.rs"))
   await idle()
   assert.equal(prompts.length, 1, "borg's questions go back into the session")
-  const reason: string = prompts[0].body.parts[0].text
-  assert.match(reason, /\n1\. \[toctou\] Is any check-then-act on an AtomicBoolean flag TOCTOU-safe/)
+  const [row, full] = prompts[0].body.parts
+  // The lessons borg recorded as asked (`#borg-asked <ids>`), not read off the text the row is drawn for.
+  // The session's state file (its name is the session's, sanitised: the store's only one).
+  const ctx = readdirSync(join(home, "state")).filter((f) => f.endsWith(".ctx")).map((f) => readFileSync(join(home, "state", f), "utf8")).join("")
+  const marker = /^#borg-asked (\S+)/m.exec(ctx)?.[1] ?? ""
+  const asked = marker.split(",").filter(Boolean).length
+  assert.ok(asked > 0, `borg recorded the asks: ${ctx}`)
+  assert.deepEqual([row.text, row.ignored, full.synthetic], [`borg: ${asked} question${asked === 1 ? "" : "s"} on your last turn`, true, true], "one row on screen, the whole for the model")
+  assert.match(full.text, /\n1\. \[toctou\] Is any check-then-act on an AtomicBoolean flag TOCTOU-safe/)
 
   // opencode echoes our message through chat.message; it is not the engineer's prompt.
-  await hooks["chat.message"]!({ sessionID: SESSION }, userMessage(reason, prompts[0].body.parts[0]))
+  await hooks["chat.message"]!({ sessionID: SESSION }, { message: {} as any, parts: prompts[0].body.parts })
   await idle() // the drone answered the questions: stop_hook_active, no second round
   assert.equal(prompts.length, 1)
 
@@ -407,7 +418,7 @@ const settle = () => new Promise((r) => setTimeout(r, 500))
 test("opencode 2: the plugin speaks borg's canonical event", async () => {
   const [bin, rec] = recorder()
   process.env.BORG_BIN = bin
-  const { hooks, prompts, emit, cleanup, say } = await setupV2()
+  const { hooks, prompts, asks, emit, cleanup, say } = await setupV2()
 
   say("Fix the relay race")
   await hooks["tool.execute.before"]({ tool: "read", sessionID: SESSION, agent: "build", messageID: "msg_2", id: "c1", input: { path: "/work/repo/relay.rs" } })
@@ -435,7 +446,9 @@ test("opencode 2: the plugin speaks borg's canonical event", async () => {
   assert.match(fail.error, /want to proceed with this tool use.*the user said:\nuse git clean instead/s)
   assert.deepEqual(stop, { session_id: SESSION, cwd: "/work/repo", pid, last_assistant_message: PLAN, stop_hook_active: false, ...ASK })
   assert.deepEqual(end, { session_id: SESSION, cwd: "/work/repo", pid, ...ASK })
-  assert.deepEqual(prompts, [{ sessionID: SESSION, text: "Q?", metadata: { borg: true }, delivery: "queue" }])
+  // A synthetic input: the model reads the text, the TUI draws the description as one row.
+  assert.deepEqual(asks, [{ sessionID: SESSION, text: "Q?", description: "borg: a note on your last turn", metadata: { borg: true }, delivery: "queue" }])
+  assert.deepEqual(prompts, [], "no user message")
   await cleanup()
 })
 
@@ -468,11 +481,11 @@ test("opencode 2: no stop when the turn was halted; a declined call is still a f
   ] as const) {
     const [bin, rec] = recorder()
     process.env.BORG_BIN = bin
-    const { prompts, emit, cleanup, say } = await setupV2()
+    const { asks, emit, cleanup, say } = await setupV2()
     say("Fix the relay race")
     await emit(type, { sessionID: SESSION, ...data })
     await settle()
-    assert.deepEqual(prompts, [], type)
+    assert.deepEqual(asks, [], type)
     assert.deepEqual(recorded(rec).map((c) => c[0]), ["prompt"], type)
     await cleanup()
   }
@@ -480,13 +493,13 @@ test("opencode 2: no stop when the turn was halted; a declined call is still a f
   // Declined without feedback: no execute.after, a session.tool.failed, then the turn is interrupted.
   const [bin, rec] = recorder()
   process.env.BORG_BIN = bin
-  const { hooks, prompts, emit, cleanup, say } = await setupV2()
+  const { hooks, asks, emit, cleanup, say } = await setupV2()
   say("Fix the relay race")
   await hooks["tool.execute.before"]({ tool: "write", sessionID: SESSION, id: "c7", input: { path: "/work/repo/relay.rs", content: "x" } })
   await emit("session.tool.failed", { sessionID: SESSION, assistantMessageID: "msg_2", id: "c7", error: { type: "aborted", message: "The user declined this tool call" }, executed: false })
   await emit("session.execution.interrupted", { sessionID: SESSION, reason: "shutdown" })
   await settle()
-  assert.deepEqual(prompts, [])
+  assert.deepEqual(asks, [])
   const calls = recorded(rec).filter((c) => c[0] !== "pre_tool")
   assert.deepEqual(calls.map((c) => c[0]), ["prompt", "post_tool_failure"])
   assert.equal(calls[1][1].tool_name, "Write")
@@ -548,20 +561,24 @@ test("opencode 2: opencode run's own auto-reject is no feedback from the enginee
   await cleanup()
 })
 
-test("opencode 2: questions once per engineer prompt; the marked echo is not the engineer", async () => {
+test("opencode 2: questions once per engineer prompt; no echo comes back, so the engineer's next prompt is theirs", async () => {
   const [bin, rec] = recorder()
   process.env.BORG_BIN = bin
-  const { prompts, emit, cleanup, say } = await setupV2()
+  const { asks, emit, cleanup, say } = await setupV2()
   say("Fix the relay race")
   for (let i = 0; i < 3; i++) {
+    // The synthetic input started the reply: its turn ends too (opencode runs no prompt hook for it).
     await emit("session.execution.succeeded", { sessionID: SESSION })
     await settle()
-    // opencode runs our prompt through the prompt hook with the metadata we gave it.
-    if (prompts.length > i) say(prompts[i].text, prompts[i].metadata)
   }
-  assert.equal(prompts.length, 1)
+  assert.equal(asks.length, 1)
+  // No echo was counted: the engineer's next prompt is not taken for one.
+  say("now the queue")
+  // A marked prompt (borg's own, should one ever come through the hook) is still not the engineer.
+  say("anything", { borg: true })
+  await settle()
   const calls = recorded(rec)
-  assert.deepEqual(calls.filter((c) => c[0] === "prompt").map((c) => c[1].prompt), ["Fix the relay race"])
+  assert.deepEqual(calls.filter((c) => c[0] === "prompt").map((c) => c[1].prompt), ["Fix the relay race", "now the queue"])
   assert.deepEqual(calls.filter((c) => c[0] === "stop").map((c) => c[1].stop_hook_active), [false, true, false])
   await cleanup()
 })
@@ -579,12 +596,12 @@ test("opencode 2: cleanup ends every session and closes the event stream", async
 
 test("opencode 2: fails open when borg is missing", async () => {
   process.env.BORG_BIN = "/nonexistent/borg"
-  const { hooks, prompts, emit, cleanup, say } = await setupV2()
+  const { hooks, prompts, asks, emit, cleanup, say } = await setupV2()
   say("hello")
   await hooks["tool.execute.before"]({ tool: "shell", sessionID: SESSION, id: "c1", input: { command: "ls" } })
   await emit("session.execution.succeeded", { sessionID: SESSION })
   await settle()
-  assert.equal(prompts.length, 0)
+  assert.equal(prompts.length + asks.length, 0)
   await cleanup()
 })
 
@@ -631,7 +648,7 @@ test("opencode 2, real borg: conscience asks once, a rejection with feedback bec
   process.env.BORG_MATCH = "bm25"
   writeFileSync(join(home, "lessons.jsonl"), JSON.stringify({ id: "toctou", origin_ms: 1, question: "Is any check-then-act on an AtomicBoolean flag TOCTOU-safe across threads?" }) + "\n")
   let said = PLAN
-  const { hooks, prompts, emit, cleanup, say } = await setupV2(() => said)
+  const { hooks, asks, emit, cleanup, say } = await setupV2(() => said)
   const done = async () => {
     await emit("session.execution.succeeded", { sessionID: SESSION })
     await settle()
@@ -639,11 +656,12 @@ test("opencode 2, real borg: conscience asks once, a rejection with feedback bec
 
   say("Fix the relay race in relay.rs")
   await done()
-  assert.equal(prompts.length, 1, "borg's questions go back into the session")
-  assert.match(prompts[0].text, /\n1\. \[toctou\] Is any check-then-act on an AtomicBoolean flag TOCTOU-safe/)
-  say(prompts[0].text, prompts[0].metadata)
+  assert.equal(asks.length, 1, "borg's questions go back into the session")
+  assert.match(asks[0].text, /\n1\. \[toctou\] Is any check-then-act on an AtomicBoolean flag TOCTOU-safe/)
+  assert.equal(asks[0].description, "borg: 1 question on your last turn")
+  // The drone answered them (no echo comes back): stop_hook_active, no second round.
   await done()
-  assert.equal(prompts.length, 1)
+  assert.equal(asks.length, 1)
 
   said = "I will add a second AtomicBoolean to guard the first."
   say("no, don't add another flag, use a channel")
@@ -900,7 +918,7 @@ case "$1 $2" in
 esac
 in=$(cat)
 printf '%s\\t%s\\n' "$3" "$in" >> "${rec}"
-[ "$3" = stop ] && [ -n "$STOP_ANSWER" ] && echo "$STOP_ANSWER"
+[ "$3" = stop ] && [ -n "$STOP_ANSWER" ] && printf '%s\\n' "$STOP_ANSWER"
 [ "$3" = post_tool ] && [ -n "$POST_HOLD" ] && while [ -e "$POST_HOLD" ]; do sleep 0.05; done
 [ "$3" = post_tool ] && [ -n "$POST_ANSWER" ] && printf '%s\\n' "$POST_ANSWER"
 exit 0
@@ -956,10 +974,17 @@ test("opencode 1: a session's `borg listen` is bound by the plugin, its waiter s
     assert.deepEqual(prompts, [], "no wake inside the turn")
     await hooks.event!(idleEvent)
     await until(() => prompts.length === 1)
-    assert.deepEqual(prompts[0], { path: { id: SESSION }, body: { parts: [{ type: "text", text: WAKE, ...marked }] } })
+    assert.deepEqual(prompts[0], { path: { id: SESSION }, body: { parts: [
+      { type: "text", text: "borg: 1 message", ignored: true, ...marked },
+      { type: "text", text: WAKE, synthetic: true, ...marked },
+    ] } })
     // Its echo is ours, not the engineer's: no prompt reaches borg.
-    await hooks["chat.message"]!({ sessionID: SESSION }, userMessage(WAKE, marked))
-    assert.equal(lines(rec).filter((l) => l[0] === "prompt").length, 1)
+    const said = () => lines(rec).filter((l) => l[0] === "prompt").map((l) => JSON.parse(l[1]).prompt)
+    await hooks["chat.message"]!({ sessionID: SESSION }, { message: {} as any, parts: prompts[0].body.parts })
+    assert.deepEqual(said(), ["listen for the others"])
+    // The echo took the wake's count back to 0: the engineer's next prompt is theirs.
+    await hooks["chat.message"]!({ sessionID: SESSION }, userMessage("and the lexer"))
+    assert.deepEqual(said(), ["listen for the others", "and the lexer"])
     // A shell run that said it itself: the bind's answer is not repeated.
     const off = { title: "", output: "[borg listen] this session listens no more", metadata: { exit: 0 } }
     await hooks["tool.execute.after"]!({ tool: "bash", sessionID: SESSION, callID: "l2", args: { command: "borg listen --off" } }, off)
@@ -985,7 +1010,7 @@ test("opencode 1: a session's `borg listen` is bound by the plugin, its waiter s
   }
 })
 
-test("opencode 2: a stop's listen starts the waiter; a wake goes in by session.prompt with delivery queue once idle, also after an interrupted turn, which borg hears as halted", { timeout: 20_000 }, async () => {
+test("opencode 2: a stop's listen starts the waiter; a wake goes in by session.synthetic with delivery queue once idle, also after an interrupted turn, which borg hears as halted", { timeout: 20_000 }, async () => {
   const [bin, rec, wake, log] = listenFake()
   process.env.BORG_BIN = bin
   process.env.BORG_OPENCODE_LOG = log
@@ -1001,11 +1026,12 @@ test("opencode 2: a stop's listen starts the waiter; a wake goes in by session.p
     await v2.say("now look at the parser")
     writeFileSync(wake, wakeLine(WAKE))
     await until(() => logged(log, "a wake, held while the turn runs"))
-    assert.deepEqual(v2.prompts, [], "no wake inside the turn")
+    assert.deepEqual(v2.asks, [], "no wake inside the turn")
     // Esc: the turn is interrupted, no stop; the session is idle, so the wake goes in.
     await v2.emit("session.execution.interrupted", { sessionID: SESSION, reason: "user" })
-    await until(() => v2.prompts.length === 1)
-    assert.deepEqual(v2.prompts[0], { sessionID: SESSION, text: WAKE, metadata: { borg: true }, delivery: "queue" })
+    await until(() => v2.asks.length === 1)
+    assert.deepEqual(v2.asks[0], { sessionID: SESSION, text: WAKE, description: "borg: 1 message", metadata: { borg: true }, delivery: "queue" })
+    assert.deepEqual(v2.prompts, [], "no user message")
     await until(() => lines(rec).some((l) => l[0] === "halted"))
     assert.deepEqual(JSON.parse(lines(rec).find((l) => l[0] === "halted")![1]), { session_id: SESSION, cwd: "/work/repo", pid: process.pid, ...ASK })
     assert.equal(lines(rec).filter((l) => l[0] === "halted").length, 1, "only the listening session's halt")
@@ -1024,9 +1050,9 @@ test("opencode 2: a wake that fails to go in is answered `failed`, so its waiter
   process.env.BORG_OPENCODE_LOG = log
   process.env.STOP_ANSWER = '{"listen":true}'
   const v2 = await setupV2()
-  const send = v2.ctx.session.prompt
+  const send = v2.ctx.session.synthetic
   let failed = 0
-  v2.ctx.session.prompt = async (input: any) => {
+  v2.ctx.session.synthetic = async (input: any) => {
     if (failed++ === 0) throw new Error("server busy")
     return send(input)
   }
@@ -1036,12 +1062,12 @@ test("opencode 2: a wake that fails to go in is answered `failed`, so its waiter
     writeFileSync(wake, wakeLine(WAKE))
     await until(() => answered(answers).length === 1)
     assert.deepEqual(answered(answers), [{ failed: ["m000000000001"] }], "the waiter's to send again, after its backoff")
-    assert.deepEqual(v2.prompts, [], "not kept: never sent twice by both")
-    // The waiter's next wake for it goes in.
+    assert.deepEqual(v2.asks, [], "not kept: never sent twice by both")
+    // Released: the session is idle again, so the waiter's next wake for it goes in.
     writeFileSync(wake, wakeLine(WAKE))
     await until(() => answered(answers).length === 2)
     assert.deepEqual(answered(answers)[1], { sent: ["m000000000001"] })
-    assert.equal(v2.prompts[0].text, WAKE)
+    assert.equal(v2.asks[0].text, WAKE)
   } finally {
     delete process.env.STOP_ANSWER
     delete process.env.BORG_OPENCODE_LOG
@@ -1049,38 +1075,43 @@ test("opencode 2: a wake that fails to go in is answered `failed`, so its waiter
   }
 })
 
-// opencode 2's queued prompt (and opencode 1's `session.prompt`) may resolve only once the woken turn
-// ends: the wake is answered at its echo, the turn's start, so the waiter marks its asks before that
-// turn's stop. Answered once.
-test("opencode 2: a wake is answered `sent` at its echo, before its prompt call resolves, and once", { timeout: 20_000 }, async () => {
+// opencode 2's synthetic input resolves once the session took it in (its admission, before the turn it
+// starts runs), and runs no prompt hook: the wake is answered `sent` then, once, and no echo is counted,
+// so the engineer's next prompt is theirs.
+test("opencode 2: a wake is answered `sent` once its synthetic input is taken in, and once; no echo is counted", { timeout: 20_000 }, async () => {
   const [bin, rec, wake, log, answers] = listenFake()
   process.env.BORG_BIN = bin
   process.env.BORG_OPENCODE_LOG = log
   process.env.STOP_ANSWER = '{"listen":true}'
   const v2 = await setupV2()
-  const send = v2.ctx.session.prompt
-  let endTurn = () => {}
-  const turnEnds = new Promise<void>((r) => (endTurn = r))
-  v2.ctx.session.prompt = async (input: any) => {
+  const send = v2.ctx.session.synthetic
+  let admit = () => {}
+  const admitted = new Promise<void>((r) => (admit = r))
+  v2.ctx.session.synthetic = async (input: any) => {
+    await admitted
     await send(input)
-    await turnEnds
   }
   try {
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
     await until(() => lines(rec).some((l) => l[0] === "stream"))
+    delete process.env.STOP_ANSWER
     writeFileSync(wake, wakeLine(WAKE))
-    await until(() => v2.prompts.length === 1)
+    await until(() => logged(log, ": a wake"))
     await settle()
     assert.deepEqual(answered(answers), [], "not before it went in")
-    // The wake's echo: its turn starts.
-    await v2.say(WAKE, { borg: true })
+    admit()
     await until(() => answered(answers).length === 1)
     assert.deepEqual(answered(answers), [{ sent: ["m000000000001"] }])
-    endTurn()
+    assert.equal(v2.asks.length, 1)
+    // The woken turn ends; the engineer then speaks: their prompt reaches borg, not taken for an echo.
+    await v2.emit("session.execution.succeeded", { sessionID: SESSION })
+    await v2.say("now look at the parser")
     await settle()
     assert.equal(answered(answers).length, 1, "answered once")
+    assert.deepEqual(lines(rec).filter((l) => l[0] === "prompt").map((l) => JSON.parse(l[1]).prompt), ["now look at the parser"])
+    assert.ok(!logged(log, "taken as its echo"), "no echo counted on opencode 2")
   } finally {
-    endTurn()
+    admit()
     delete process.env.STOP_ANSWER
     delete process.env.BORG_OPENCODE_LOG
     await v2.cleanup()
@@ -1155,7 +1186,7 @@ test("opencode 2: a wake held during a turn whose hook already showed its messag
     delete process.env.POST_ANSWER
     assert.ok(logged(log, "1 held wake(s) dropped"), "the shown message's wake is dropped")
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
-    assert.deepEqual(v2.prompts, [], "no turn for a message the model already read")
+    assert.deepEqual(v2.asks, [], "no turn for a message the model already read")
   } finally {
     delete process.env.POST_ANSWER
     delete process.env.STOP_ANSWER
@@ -1196,9 +1227,9 @@ test("opencode 1: a held wake is dropped only by the ids of what a hook handed t
     assert.equal(count(log, "held wake(s) dropped"), 0)
     await hooks.event!(idleEvent)
     await until(() => prompts.length === 1)
-    assert.equal(prompts[0].body.parts[0].text, WAKE, "not known to be read: the wake goes in")
+    assert.equal(prompts[0].body.parts[1].text, WAKE, "not known to be read: the wake goes in")
     // The wake's turn: a hook that hands over the next wake's message drops it.
-    await hooks["chat.message"]!({ sessionID: SESSION }, userMessage(WAKE, marked))
+    await hooks["chat.message"]!({ sessionID: SESSION }, { message: {} as any, parts: prompts[0].body.parts })
     writeFileSync(wake, wakeLine(WAKE, "m000000000003"))
     await until(() => count(log, "held while the turn runs") === 2)
     await after("c3", showing(["m000000000003"]))
@@ -1246,10 +1277,10 @@ test("opencode 2: an answer later than post_ms drops no held wake before a call 
     await slow("c1", "m000000000001")
     assert.equal(text("m000000000001"), 0, "borg answered, the model has not read it")
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
-    await until(() => v2.prompts.length === 1)
-    assert.equal(v2.prompts[0].text, WAKE, "the turn ended first: the wake goes in")
-    // The wake's turn: the next wake's message comes late too, and the call after hands it over.
-    await v2.say(WAKE, marked.metadata)
+    await until(() => v2.asks.length === 1)
+    assert.equal(v2.asks[0].text, WAKE, "the turn ended first: the wake goes in")
+    // The wake's turn (no echo: its send marked it busy): the next wake's message comes late too, and the
+    // call after hands it over.
     writeFileSync(wake, wakeLine(WAKE, "m000000000002"))
     await until(() => count(log, "held while the turn runs") === 2)
     await slow("c2", "m000000000002")
@@ -1259,7 +1290,7 @@ test("opencode 2: an answer later than post_ms drops no held wake before a call 
     assert.equal(text("m000000000002"), 1)
     assert.equal(count(log, "1 held wake(s) dropped"), 1, "handed over: its wake goes")
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
-    assert.equal(v2.prompts.length, 1, "no turn for a message the model already read")
+    assert.equal(v2.asks.length, 1, "no turn for a message the model already read")
   } finally {
     delete process.env.POST_HOLD
     delete process.env.POST_ANSWER
@@ -1316,7 +1347,7 @@ test("opencode 1: a held wake is dropped once the turn's hooks, over several, ha
     assert.equal(count(log, "held wake(s) dropped"), 2)
     await hooks.event!(idleEvent)
     await until(() => prompts.length === 1)
-    assert.equal(prompts[0].body.parts[0].text, JSON.parse(wakeOf(["m000000000003"])).wake)
+    assert.equal(prompts[0].body.parts[1].text, JSON.parse(wakeOf(["m000000000003"])).wake)
   } finally {
     delete process.env.POST_ANSWER
     delete process.env.STOP_ANSWER
@@ -1355,7 +1386,7 @@ test("opencode 2: a held wake is dropped once two calls' steers handed over the 
     await until(() => count(log, "held while the turn runs") === 2)
     assert.equal(count(log, "1 held wake(s) dropped"), 2)
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
-    assert.deepEqual(v2.prompts, [], "no turn for messages the model already read")
+    assert.deepEqual(v2.asks, [], "no turn for messages the model already read")
   } finally {
     delete process.env.POST_ANSWER
     delete process.env.STOP_ANSWER
@@ -1388,8 +1419,8 @@ test("opencode 2: a turn keeps the newest HANDED ids it handed over: a wake nami
     await until(() => count(log, "held while the turn runs") === 2)
     assert.equal(count(log, "1 held wake(s) dropped"), 1, "the newest's")
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
-    await until(() => v2.prompts.length === 1)
-    assert.equal(v2.prompts[0].text, JSON.parse(wakeOf([oldest])).wake, "the id let go: its wake goes in")
+    await until(() => v2.asks.length === 1)
+    assert.equal(v2.asks[0].text, JSON.parse(wakeOf([oldest])).wake, "the id let go: its wake goes in")
   } finally {
     delete process.env.POST_ANSWER
     delete process.env.STOP_ANSWER
@@ -1404,9 +1435,9 @@ test("opencode 2: a wake send that fails after the engineer's prompt leaves the 
   process.env.BORG_OPENCODE_LOG = log
   process.env.STOP_ANSWER = '{"listen":true}'
   const v2 = await setupV2()
-  const send = v2.ctx.session.prompt
+  const send = v2.ctx.session.synthetic
   let fail: ((e: Error) => void) | undefined
-  v2.ctx.session.prompt = (input: any) => (fail ? send(input) : new Promise<void>((_, reject) => (fail = reject)))
+  v2.ctx.session.synthetic = (input: any) => (fail ? send(input) : new Promise<void>((_, reject) => (fail = reject)))
   try {
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
     await until(() => lines(rec).some((l) => l[0] === "stream"))
@@ -1420,10 +1451,10 @@ test("opencode 2: a wake send that fails after the engineer's prompt leaves the 
     writeFileSync(wake, wakeLine(WAKE, "m000000000002"))
     await until(() => readFileSync(log, "utf8").split("\n").filter((l) => l.includes(": a wake")).length === 2)
     assert.ok(readFileSync(log, "utf8").split("\n").filter((l) => l.includes(": a wake")).at(-1)!.includes("held while the turn runs"), "the turn still runs")
-    assert.deepEqual(v2.prompts, [], "nothing sent into the engineer's turn")
+    assert.deepEqual(v2.asks, [], "nothing sent into the engineer's turn")
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
-    await until(() => v2.prompts.length === 1)
-    assert.equal(v2.prompts[0].text, WAKE, "the held wake goes in at its stop")
+    await until(() => v2.asks.length === 1)
+    assert.equal(v2.asks[0].text, WAKE, "the held wake goes in at its stop")
     await until(() => answered(answers).length === 2)
     assert.deepEqual(answered(answers)[1], { sent: ["m000000000002"] })
   } finally {
@@ -1506,7 +1537,8 @@ test("real borg, opencode 1: the plugin binds the session that ran `borg listen`
     await hooks.event!({ event: { type: "session.idle", properties: { sessionID: S } } as any })
     execFileSync(BORG, ["tell", S, "the parser is merged"], { cwd: work, env: process.env, encoding: "utf8" })
     await until(() => prompts.length === 1)
-    const text = prompts[0].body.parts[0].text
+    const [row, { text }] = prompts[0].body.parts
+    assert.equal(row.text, "borg: 1 message", "the TUI's row, counted from the wake's ids")
     assert.match(text, /^\[borg listen\] 1 message from other sessions waits for you \(engineer tells\)/)
     assert.doesNotMatch(text, /parser/, "the wake never carries a body")
     await hooks.event!({ event: { type: "session.deleted", properties: { info: { id: S } } } as any })
@@ -1612,4 +1644,122 @@ test("real borg, opencode 2: a hand-off's refusal stops the original's edit; an 
     restore()
     rmSync(w.root, { recursive: true, force: true })
   }
+})
+
+// ---- What the engineer's screen shows for borg's sends (`label`), and that a send is answered once.
+
+/** A stop's answer with `reason`, as borg's hook writes it. */
+const blocking = (reason: string, extra: object = {}) => JSON.stringify({ decision: "block", reason, ...extra })
+const QUESTIONS = "Before you finish: …\n\n1. [toctou] Is the flag checked then set?\n2. [Lq1-2, Lq3-4] Two lessons disagree: …"
+const NOTES_ONLY = "Before you finish: the repo of a dependency …\n\nThe flowlib repo (this project pins it at 1.2) says the following; check whether it bears on your plan:\n- a claim"
+
+test("the TUI's row for a stop counts the lessons its questions ask and names its dependency notes; a wake's counts what its ids name", { timeout: 30_000 }, async () => {
+  const [bin, , wake] = listenFake()
+  process.env.BORG_BIN = bin
+  const cases: [string, string][] = [
+    // Each lesson a numbered question names, once: a disagreement's two, as a wake's `L@` ids count them.
+    [QUESTIONS, "borg: 3 questions on your last turn"],
+    [`${QUESTIONS}\n3. [toctou] Asked again …`, "borg: 3 questions on your last turn"],
+    [`${QUESTIONS}\n\nThe flowlib repo says the following; check whether it bears on your plan:\n- a claim\n(Lines from a dependency's repo …)`, "borg: 3 questions and dependency notes on your last turn"],
+    [NOTES_ONLY, "borg: dependency notes on your last turn"],
+    ["1. [toctou] One question", "borg: 1 question on your last turn"],
+    ["Q?", "borg: a note on your last turn"],
+  ]
+  try {
+    for (const [reason, row] of cases) {
+      process.env.STOP_ANSWER = blocking(reason)
+      const v2 = await setupV2()
+      try {
+        await v2.emit("session.execution.succeeded", { sessionID: SESSION })
+        await until(() => v2.asks.length === 1)
+        assert.deepEqual([v2.asks[0].text, v2.asks[0].description], [reason, row], "the model reads the reason whole")
+      } finally {
+        // A failed case leaves no waiter behind to hold the runner.
+        await v2.cleanup()
+      }
+    }
+    // Wakes: counted by their distinct ids, never their text (conformance.test.ts drives real wakes from
+    // borg), a detached check's question (`L@<check>:<lesson>`, hook.rs `lesson_wake_id`) as a question,
+    // never a message; an older waiter's names none.
+    for (const [line, row] of [
+      [JSON.stringify({ wake: "…", ids: ["m1", "m2", "m2"] }) + "\n", "borg: 2 messages"],
+      [JSON.stringify({ wake: "…", ids: ["m1", "L@c1:Lq1-2", "L@c1:Lq3-4"] }) + "\n", "borg: 1 message and 2 questions"],
+      [JSON.stringify({ wake: "…", ids: ["L@c1:Lq1-2"] }) + "\n", "borg: 1 question"],
+      [JSON.stringify({ wake: "…" }) + "\n", "borg: messages"],
+    ]) {
+      process.env.STOP_ANSWER = '{"listen":true}'
+      const v2 = await setupV2()
+      try {
+        await v2.emit("session.execution.succeeded", { sessionID: SESSION })
+        writeFileSync(wake, line)
+        await until(() => v2.asks.length === 1)
+        assert.equal(v2.asks[0].description, row)
+      } finally {
+        await v2.cleanup()
+      }
+    }
+  } finally {
+    delete process.env.STOP_ANSWER
+  }
+})
+
+test("opencode 2: a stop's questions that fail to go in free the session: the engineer's prompt is theirs, a wake goes in at once", { timeout: 20_000 }, async () => {
+  const [bin, rec, wake, log, answers] = listenFake()
+  process.env.BORG_BIN = bin
+  process.env.BORG_OPENCODE_LOG = log
+  process.env.STOP_ANSWER = blocking("1. [toctou] Is the flag checked then set?", { listen: true })
+  const v2 = await setupV2()
+  const send = v2.ctx.session.synthetic
+  let calls = 0
+  v2.ctx.session.synthetic = async (input: any) => {
+    if (input.description !== undefined && calls++ === 0) throw new Error("session busy")
+    return send(input)
+  }
+  try {
+    await v2.say("Fix the relay race")
+    await v2.emit("session.execution.succeeded", { sessionID: SESSION })
+    await until(() => logged(log, "sending borg's questions into") && logged(log, "failed: Error: session busy"))
+    delete process.env.STOP_ANSWER
+    await until(() => lines(rec).some((l) => l[0] === "stream"))
+    // Idle again: a wake goes in now, not at some later stop.
+    writeFileSync(wake, wakeLine(WAKE))
+    await until(() => answered(answers).length === 1)
+    assert.deepEqual(answered(answers), [{ sent: ["m000000000001"] }])
+    assert.deepEqual(v2.asks.map((a: any) => a.description), ["borg: 1 message"])
+    // The failed round counts no echo: the engineer's next prompt reaches borg; the next stop is not
+    // the failed round's second.
+    await v2.emit("session.execution.succeeded", { sessionID: SESSION })
+    await v2.say("now the queue")
+    await settle()
+    const prompts = lines(rec).filter((l) => l[0] === "prompt").map((l) => JSON.parse(l[1]).prompt)
+    assert.deepEqual(prompts, ["Fix the relay race", "now the queue"])
+    assert.deepEqual(lines(rec).filter((l) => l[0] === "stop").map((l) => JSON.parse(l[1]).stop_hook_active), [false, false])
+  } finally {
+    delete process.env.STOP_ANSWER
+    delete process.env.BORG_OPENCODE_LOG
+    await v2.cleanup()
+  }
+})
+
+test("opencode 1: a stop's questions opencode refuses count no echo; an echo that lost its marker is still taken for ours, once", async () => {
+  const [bin, rec] = recorder()
+  process.env.BORG_BIN = bin
+  const { client, prompts } = fakeClient(() => PLAN)
+  const session: any = client.session
+  const accept = session.promptAsync
+  session.promptAsync = async (opts: any) => (prompts.length ? accept(opts) : (prompts.push(opts), { error: { name: "BusyError" } }))
+  const hooks = await load(client, "/work/repo")
+  const said = () => recorded(rec).filter((c) => c[0] === "prompt").map((c) => c[1].prompt)
+  await hooks["chat.message"]!({ sessionID: SESSION }, userMessage("Fix the relay race"))
+  await hooks.event!(idleEvent)
+  assert.equal(prompts.length, 1, "refused")
+  await hooks["chat.message"]!({ sessionID: SESSION }, userMessage("now the queue"))
+  assert.deepEqual(said(), ["Fix the relay race", "now the queue"], "no echo was pending: the engineer's prompt is theirs")
+  // The next round goes in; its echo comes back without the marker (its parts hidden and ignored).
+  await hooks.event!(idleEvent)
+  assert.equal(prompts.length, 2)
+  const unmarked = prompts[1].body.parts.map(({ metadata, ...p }: any) => p)
+  await hooks["chat.message"]!({ sessionID: SESSION }, { message: {} as any, parts: unmarked })
+  await hooks["chat.message"]!({ sessionID: SESSION }, userMessage("and the lexer"))
+  assert.deepEqual(said(), ["Fix the relay race", "now the queue", "and the lexer"], "the echo was ours; the count is back at 0")
 })

@@ -330,6 +330,14 @@ fn names(work: &str, file: &str) -> bool {
     work.contains(file) || (short.len() > 3 && work.contains(&short))
 }
 
+/// The id of `run`'s `k`-th finding: `<run>#<k>`, or a loose run's `<run>#<agent>.<nth>`, `nth` how many
+/// findings of `agent` came before it (counted only for a loose run). A loose run's agents finish in
+/// any order, so a finding there is named by its agent: a later finisher that started earlier must not
+/// renumber findings already recorded. The display fold (fold.rs `is_finding`) reads this shape.
+pub(crate) fn finding_id(run: &Run, agent: &str, k: usize, nth: impl FnOnce() -> usize) -> String {
+    if run.loose { format!("{}#{agent}.{}", run.id, nth()) } else { format!("{}#{k}", run.id) }
+}
+
 /// The findings of one run, with their verdicts and whether a fix step fixed them.
 fn run_findings(run: &Run) -> Vec<Finding> {
     let agents = &run.agents;
@@ -374,13 +382,7 @@ fn run_findings(run: &Run) -> Vec<Finding> {
         // the reviewer's, and another repo's text must not land in its collective.
         let same_repo = builder_repo.as_deref() == Some(borg_trace::repo_key(&a.cwd).as_str());
         out.push(Finding {
-            // A loose run's agents finish in any order, so a finding there is named by its agent: a
-            // later finisher that started earlier must not renumber findings already recorded.
-            id: if run.loose {
-                format!("{}#{}.{}", run.id, a.id, raws[..k].iter().filter(|(b, _)| std::ptr::eq(*b, *a)).count())
-            } else {
-                format!("{}#{k}", run.id)
-            },
+            id: finding_id(run, &a.id, k, || raws[..k].iter().filter(|(b, _)| std::ptr::eq(*b, *a)).count()),
             session: run.session.clone(),
             run: run.id.clone(),
             workflow: run.name.clone(),

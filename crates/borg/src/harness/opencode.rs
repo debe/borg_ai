@@ -1,7 +1,10 @@
 //! opencode 1.x and 2.x: the TS plugin `adapters/opencode/borg.ts`, compiled in and copied to
 //! `~/.config/opencode/plugins/borg.ts` (`$OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode`). The plugin
 //! translates both ways, sends opencode's pid, emulates the stop's second round and gives borg the
-//! stop's budget (`BUDGETS`, which borg's first answer tells it).
+//! stop's budget (`BUDGETS`, which borg's first answer tells it). Beside it, the TUI plugin `TUI`
+//! (`adapters/opencode/tui/tui.tsx`) as `plugins/borg-tui/tui.tsx`, which folds the declaration block
+//! (`Caps::declaration_fence`): installed only for an opencode at `TUI_SINCE` or later, as
+//! `opencode --version` answers at install (an unknown version gets none).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -11,9 +14,21 @@ use serde_json::Value;
 
 use crate::runner;
 
-use super::{Budgets, CONTEXT_GUARD, Caps, DroneWake, Harness, Probe, Run, STOP_TIMEOUT_S, SubAgent, Transcript, Wiring};
+use super::version::Version;
+use super::{AdapterPart, Budgets, CONTEXT_GUARD, Caps, DroneWake, Harness, Probe, Run, STOP_TIMEOUT_S, SubAgent, Transcript, Wiring};
 
 pub const ADAPTER: &str = include_str!("../../assets/adapters/opencode/borg.ts");
+/// The TUI plugin, installed as the directory `plugins/borg-tui/` (`Harness::adapter_parts`).
+pub const TUI: &str = include_str!("../../assets/adapters/opencode/tui/tui.tsx");
+
+/// Protocol (opencode's): the first release whose `registerCodeBlockRenderer` hands a renderer the
+/// block's text (`block.text`, which `TUI` reads; opencode's CHANGELOG at v2.4.0: renderers get an
+/// `OpenTUI` block instead of a Markdown token); loaded live on 2.5.1. An older opencode does not get
+/// the plugin, so no plugin-load error can reach its screen.
+pub(crate) const TUI_SINCE: Version = Version::new(2, 4, 0);
+
+/// The TUI plugin as an adapter part, from [`TUI_SINCE`] on.
+const PARTS: [AdapterPart; 1] = [AdapterPart { path: "borg-tui/tui.tsx", source: TUI, since: Some(TUI_SINCE) }];
 
 /// What the plugin waits for each of borg's answers. opencode limits no plugin hook, so each is a guard
 /// against a hung borg holding the engineer's turn: a prompt waits 5 s and a tool result 2 s for borg's
@@ -55,11 +70,21 @@ impl Harness for Opencode {
             session_env: None,
             pid_env: Some("OPENCODE_PID"),
             drone_wake: DroneWake::Plugin,
+            // The plugin's labelled sends, and on 2.x (2.4.0 and later) the TUI plugin's `borg` code-block
+            // renderer, which needs the declaration lines in a fenced block.
+            answer_fold: super::AnswerFold::Adapter,
+            declaration_fence: true,
         }
     }
 
     fn wiring(&self) -> Wiring {
         Wiring::AdapterFile { source: ADAPTER }
+    }
+
+    /// opencode 2 finds a TUI plugin in a directory of `plugins/` by its `tui` entry; its server finds no
+    /// server part there and loads nothing from it (2.5.1).
+    fn adapter_parts(&self) -> &'static [AdapterPart] {
+        &PARTS
     }
 
     fn budgets(&self) -> Option<Budgets> {
@@ -72,7 +97,7 @@ impl Harness for Opencode {
     }
 
     fn probe(&self) -> Probe {
-        Probe { cli: "opencode", tested: " (adapter tested with 1.18.32, 1.19.0, 2.0.23 and 2.0.29)" }
+        Probe { cli: "opencode", tested: " (adapter tested with 1.18.32, 1.19.0, 2.0.23, 2.0.29 and 2.5.1)" }
     }
 
     /// Each session's subagents, through opencode's CLI (read-only, as `borg assimilate` reads it), and

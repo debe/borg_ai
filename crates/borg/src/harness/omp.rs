@@ -2,13 +2,19 @@
 //! `~/.omp/agent/extensions/borg.ts` (`$PI_CODING_AGENT_DIR/extensions`). The adapter translates omp's
 //! events into borg's canonical ones and back, sends omp's pid, and gives borg the stop's budget
 //! (`BUDGETS`, which borg's first answer tells it).
+//!
+//! On screen the adapter folds borg's text with omp's renderers (borg.ts "on screen"); two of them draw
+//! only while one of omp's own settings is on (`RENDERER_SETTINGS`), which `borg doctor` asks omp
+//! for: one `omp config get` per setting, O(1) each, cut off at `CONFIG_TIMEOUT`.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Budgets, CONTEXT_GUARD, Caps, DroneWake, Harness, Probe, Run, SubAgent, Transcript, Wiring};
+use super::{Budgets, CONTEXT_GUARD, Caps, DroneWake, Harness, Level, Probe, Run, SubAgent, Transcript, Wiring};
 
 pub const ADAPTER: &str = include_str!("../../assets/adapters/omp/borg.ts");
 
@@ -62,6 +68,10 @@ impl Harness for Omp {
             session_env: Some("PI_SESSION_ID"),
             pid_env: None,
             drone_wake: DroneWake::Plugin,
+            // borg.ts's renderers ("on screen"): the wake card's on every omp, the reply fold and the
+            // refusal row behind omp's own settings (`RENDERER_SETTINGS`, which doctor reports).
+            answer_fold: super::AnswerFold::Adapter,
+            declaration_fence: false,
         }
     }
 
@@ -78,7 +88,15 @@ impl Harness for Omp {
     }
 
     fn probe(&self) -> Probe {
-        Probe { cli: "omp", tested: " (adapter tested with 18.8.5, 18.10.4 and 18.15.0; a tool call's context needs 18.4.4 or newer)" }
+        Probe { cli: "omp", tested: " (adapter tested with 18.8.5, 18.10.4, 18.15.0 and 19.7.0; a tool call's context needs 18.4.4 or newer)" }
+    }
+
+    /// Which of omp's renderer settings are on for the agent dir borg's adapter is installed in (the
+    /// target's `extensions/..`), as omp itself answers `omp config get` there; only once the adapter is
+    /// installed. Notes, never a failure: an off setting is omp's default.
+    fn checks(&self, target: &Path) -> Vec<(Level, String)> {
+        let Some(agent) = target.parent().and_then(Path::parent).filter(|_| target.is_file()) else { return Vec::new() };
+        RENDERER_SETTINGS.iter().map(|s| s.check(setting(Path::new("omp"), agent, s.key, CONFIG_TIMEOUT))).collect()
     }
 
     /// Each session's task agents (`$PI_CODING_AGENT_DIR/sessions`, else `home/.omp/agent/sessions`).
@@ -89,6 +107,111 @@ impl Harness for Omp {
     /// `<sessions>/<slug>/<ts>_<session>.jsonl` ([`session_file`]).
     fn session_log(&self, home: &Path, session: &str, _input: &Value) -> Option<PathBuf> {
         session_file(&sessions(home), session)
+    }
+}
+
+// ---------------------------------------------------------------- renderer settings
+
+/// One of omp's settings an extension's renderer draws behind: off by default, and no extension can
+/// switch it on (omp's settings.ts, `extensionRenderers.*`).
+struct RendererSetting {
+    key: &'static str,
+    /// Protocol (omp's): the first release with the setting and its API, read in omp's source at the tag.
+    since: &'static str,
+    /// What the screen shows while it is on, and while it is off.
+    on: &'static str,
+    off: &'static str,
+}
+
+/// The settings borg.ts's renderers need: the reply fold (`registerAssistantTextRenderer`, v18.14.0)
+/// and the refusal row (`registerTranscriptPresenter`, v18.17.0). The wake card's renderer needs none.
+const RENDERER_SETTINGS: [RendererSetting; 2] = [
+    RendererSetting {
+        key: "extensionRenderers.assistantText",
+        since: "18.14.0",
+        on: "the agent's declaration lines fold into one borg row",
+        off: "the agent's declaration lines show as written",
+    },
+    RendererSetting {
+        key: "extensionRenderers.transcriptPresenters",
+        since: "18.17.0",
+        on: "a tool call borg refused shows as one row",
+        off: "a tool call borg refused shows as omp's full error card",
+    },
+];
+
+/// Guard: how long doctor waits for one `omp config get` (about 0.2 s measured on omp 19.7.0), so a
+/// hung omp never holds `borg doctor`.
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl RendererSetting {
+    /// Doctor's note on what omp answered for this setting.
+    fn check(&self, got: Result<bool, SettingError>) -> (Level, String) {
+        let RendererSetting { key, since, on, off } = self;
+        let note = match got {
+            Ok(true) => format!("omp: {key} is on: {on}"),
+            Ok(false) => format!("omp: {key} is off (omp's default), so {off}; `omp config set {key} true` turns it on (an extension cannot)"),
+            Err(SettingError::Unknown) => format!("omp: this omp has no {key} (omp {since} or newer), so {off}"),
+            Err(e) => format!("omp: could not ask omp for {key} ({e}); {off} unless it is on"),
+        };
+        (Level::Ok, note)
+    }
+}
+
+/// Why omp did not say a setting's value.
+#[derive(Debug, thiserror::Error)]
+enum SettingError {
+    #[error("cannot run omp: {0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("no answer within {ms} ms")]
+    NoAnswer { ms: u128 },
+    /// An omp older than the setting: `Unknown setting: <key>`, exit 1 (omp's config-cli.ts).
+    #[error("this omp has no such setting")]
+    Unknown,
+    #[error("omp config get exited with {0}")]
+    Failed(ExitStatus),
+    #[error("unreadable answer: {0}")]
+    Parse(#[source] serde_json::Error),
+}
+
+/// `omp config get <key> --json`'s answer (`{key, value, type, description}`): its value, the rest skipped.
+#[derive(Deserialize)]
+struct Got {
+    value: bool,
+}
+
+/// The value omp's `cli` gives `key` for the agent dir `agent` (`PI_CODING_AGENT_DIR`), within `within`.
+fn setting(cli: &Path, agent: &Path, key: &str, within: Duration) -> Result<bool, SettingError> {
+    let child = Command::new(cli)
+        .args(["config", "get", key, "--json"])
+        .env("PI_CODING_AGENT_DIR", agent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(SettingError::Spawn)?;
+    let (status, out) = exited(child, within)?;
+    if status.success() {
+        return serde_json::from_slice::<Got>(&out.stdout).map(|g| g.value).map_err(SettingError::Parse);
+    }
+    let unknown = String::from_utf8_lossy(&out.stderr).contains("Unknown setting");
+    Err(if unknown { SettingError::Unknown } else { SettingError::Failed(status) })
+}
+
+/// `child`'s exit and output once it exits within `within` (its few hundred bytes fit the pipes), else
+/// it is killed. Polled every 20 ms.
+fn exited(mut child: Child, within: Duration) -> Result<(ExitStatus, std::process::Output), SettingError> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(SettingError::Spawn)? {
+            return Ok((status, child.wait_with_output().map_err(SettingError::Spawn)?));
+        }
+        if start.elapsed() >= within {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SettingError::NoAnswer { ms: within.as_millis() });
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -273,6 +396,89 @@ fn yielded(calls: Vec<Value>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An executable `omp` stand-in in a new `dir` running `body` (sh); [`ask`] tries a busy one (another
+    /// test's fork holding it open for writing) again.
+    fn fake_omp(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join("omp");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn ask(cli: &Path, agent: &Path, within: Duration) -> Result<bool, SettingError> {
+        for _ in 0..50 {
+            match setting(cli, agent, "extensionRenderers.assistantText", within) {
+                Err(SettingError::Spawn(e)) if e.raw_os_error() == Some(libc::ETXTBSY) => std::thread::sleep(Duration::from_millis(20)),
+                got => return got,
+            }
+        }
+        panic!("the fake stayed busy")
+    }
+
+    #[test]
+    fn doctor_reads_a_renderer_setting_as_omp_answers_it_for_the_installed_agent_dir() {
+        let root = std::env::temp_dir().join(format!("borg-omp-setting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let agent = root.join("agent");
+        // omp 19.7.0's answer, for exactly these arguments and this agent dir.
+        let answer = r#"{"key": "extensionRenderers.assistantText", "value": true, "type": "boolean", "description": "Let extensions change how assistant replies are drawn"}"#;
+        let cli = fake_omp(
+            &root,
+            &format!(
+                "[ \"$*\" = 'config get extensionRenderers.assistantText --json' ] && [ \"$PI_CODING_AGENT_DIR\" = '{}' ] && echo '{answer}' && exit 0\necho '{{\"value\": false}}'",
+                agent.display()
+            ),
+        );
+        assert!(ask(&cli, &agent, CONFIG_TIMEOUT).unwrap(), "the agent dir and the key reach omp");
+        assert!(!ask(&cli, &root, CONFIG_TIMEOUT).unwrap(), "another agent dir, another answer");
+        // An omp older than the setting (omp's config-cli.ts: stderr, exit 1).
+        let old = fake_omp(
+            &root.join("old"),
+            "echo 'Unknown setting: extensionRenderers.assistantText' >&2\necho \"\nRun 'omp config list' to see available keys\" >&2\nexit 1",
+        );
+        assert!(matches!(ask(&old, &agent, CONFIG_TIMEOUT), Err(SettingError::Unknown)));
+        let broken = fake_omp(&root.join("broken"), "echo 'segfault' >&2\nexit 2");
+        assert!(matches!(ask(&broken, &agent, CONFIG_TIMEOUT), Err(SettingError::Failed(_))));
+        let garbled = fake_omp(&root.join("garbled"), "echo '{\"value\": \"yes\"}'");
+        assert!(matches!(ask(&garbled, &agent, CONFIG_TIMEOUT), Err(SettingError::Parse(_))), "a value that is no boolean is no answer");
+        let hung = fake_omp(&root.join("hung"), "exec sleep 30");
+        let t0 = Instant::now();
+        assert!(matches!(ask(&hung, &agent, Duration::from_millis(200)), Err(SettingError::NoAnswer { ms: 200 })));
+        assert!(t0.elapsed() < Duration::from_secs(5), "a hung omp is cut off");
+        assert!(matches!(ask(&root.join("missing/omp"), &agent, CONFIG_TIMEOUT), Err(SettingError::Spawn(_))));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn doctor_notes_each_renderer_setting_never_as_a_failure_and_says_what_the_screen_shows() {
+        let [text, presenter] = &RENDERER_SETTINGS;
+        assert_eq!(
+            text.check(Ok(true)),
+            (Level::Ok, "omp: extensionRenderers.assistantText is on: the agent's declaration lines fold into one borg row".into())
+        );
+        assert_eq!(
+            text.check(Ok(false)).1,
+            "omp: extensionRenderers.assistantText is off (omp's default), so the agent's declaration lines show as written; `omp config set extensionRenderers.assistantText true` turns it on (an extension cannot)"
+        );
+        assert_eq!(
+            presenter.check(Err(SettingError::Unknown)).1,
+            "omp: this omp has no extensionRenderers.transcriptPresenters (omp 18.17.0 or newer), so a tool call borg refused shows as omp's full error card"
+        );
+        let (level, note) = presenter.check(Err(SettingError::NoAnswer { ms: 3000 }));
+        assert_eq!(
+            (level, note.as_str()),
+            (
+                Level::Ok,
+                "omp: could not ask omp for extensionRenderers.transcriptPresenters (no answer within 3000 ms); a tool call borg refused shows as omp's full error card unless it is on"
+            )
+        );
+        // Nothing to say where the adapter is not installed: omp is never asked.
+        let absent = std::env::temp_dir().join(format!("borg-omp-none-{}/extensions/borg.ts", std::process::id()));
+        assert_eq!(Omp.checks(&absent), Vec::<(Level, String)>::new());
+    }
 
     #[test]
     fn a_sessions_task_agents_are_one_run_nested_ones_included() {

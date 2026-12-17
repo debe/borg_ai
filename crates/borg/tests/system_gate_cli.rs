@@ -64,7 +64,11 @@ fn borg(root: &Path, event: &str, input: &Value, env: &[(&str, &str)]) -> String
         .stderr(Stdio::null());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into()
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    // A hook fails open with exit 0, so an empty answer from a crash never passes for "nothing to say".
+    assert!(out.status.success(), "hook claude {event} exited {:?}: {stdout}", out.status);
+    stdout
 }
 
 /// Every lesson id that reached the drone in `session`: early deliveries and Stop questions.
@@ -121,7 +125,7 @@ fn a_orion_repo_still_gets_orion_lessons() {
         "last_assistant_message": "The Beacon and SR3 review summary prompt keeps its budget; the Lumen refinement is untouched."});
     let out = borg(&root, "stop", &stop, &[]);
     let v: Value = serde_json::from_str(out.trim()).unwrap();
-    assert!(v["reason"].as_str().unwrap().contains("SR3 review summary"), "{out}");
+    assert!(borg::harness::continues(&v).is_some_and(|r| r.contains("SR3 review summary")), "{out}");
     let got = delivered(&root, "m1");
     assert!(got.contains(&"Mreset".to_string()) && got.contains(&"Asr3".to_string()), "{got:?}");
     assert!(!got.contains(&"Pref".to_string()), "Lumen is not this repo's system: {got:?}");

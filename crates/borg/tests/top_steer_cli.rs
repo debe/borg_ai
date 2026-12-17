@@ -186,7 +186,7 @@ fn a_pause_holds_until_resumed_and_each_steer_is_shown_once() {
     let (out, _) = borg(&root, &["top", "--json"], "");
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()[0]["drones"][0]["paused"], true);
     let stop = hook(&root, "claude", "stop", ev(json!({"last_assistant_message": "done", "stop_hook_active": false})));
-    assert!(stop.as_ref().is_none_or(|s| s.get("decision").is_none()), "{stop:?}");
+    assert!(stop.as_ref().is_none_or(|s| borg::harness::continues(s).is_none()), "{stop:?}");
     let ctx = context(&hook(&root, "claude", "prompt", ev(json!({"prompt": "status?"}))));
     assert!(ctx.starts_with("[borg] Pause from alice@x") && ctx.contains("role local") && ctx.contains("Note: lunch"), "{ctx}");
     assert!(context(&hook(&root, "claude", "prompt", ev(json!({"prompt": "again?"})))).is_empty(), "once");

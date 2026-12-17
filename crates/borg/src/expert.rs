@@ -774,6 +774,14 @@ fn release_claims(path: &str, releases: &[Release], newer: &[bool], pin: Option<
     out
 }
 
+/// The ids of the claims a changelog's releases make, unpinned: what a drone may declare of them.
+#[cfg(test)]
+pub(crate) fn release_claim_ids(changelog: &str) -> Vec<String> {
+    let releases = parse_releases(changelog);
+    let newer = newer_flags(&releases, None);
+    release_claims("CHANGELOG.md", &releases, &newer, None, "0000000").into_iter().map(|c| c.id).collect()
+}
+
 /// Which releases are newer than the pin. A release that names the pin's line compares versions;
 /// one that does not (e.g. a Rust-only release for a Java pin) is newer iff it is listed above the
 /// newest release at or below the pin (changelogs list newest first). Unreleased sections are never

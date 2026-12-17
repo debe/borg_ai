@@ -8,11 +8,15 @@
 // Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
+
+use common::round;
 
 fn setup(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("borg-memory-cli-{name}-{}", std::process::id()));
@@ -109,7 +113,11 @@ fn borg(root: &Path, args: &[&str], stdin: &str, model: bool, env: &[(&str, &str
     c.envs(env.iter().copied());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into()
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    // Each command here exits 0 (a hook fails open), so an empty answer is one the hook gave, never a crash.
+    assert!(out.status.success(), "{args:?} exited {:?}: {stdout}", out.status);
+    stdout
 }
 
 fn stop(root: &Path, session: &str, active: bool, msg: &str, model: bool, env: &[(&str, &str)]) -> String {
@@ -166,8 +174,8 @@ const PLAN: &str = "Plan: hold the websocket send lock across the await on the d
 fn blocked_and_answered(root: &Path, session: &str, answer_msg: &str) -> Vec<String> {
     answer(root, &["Llock", "Ldrain"], json!([]));
     let out = stop(root, session, false, PLAN, true, &[]);
-    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("no block: {out:?}"));
-    assert!(v["reason"].as_str().unwrap().contains("[Llock]"), "{v}");
+    let reason = round(&out).unwrap_or_else(|| panic!("no round: {out:?}"));
+    assert!(reason.contains("[Llock]"), "{reason}");
     let ids = asked(root, session);
     assert!(ids.contains(&"Llock".to_string()) && ids.contains(&"Ldrain".to_string()), "{ids:?}");
     edit(root, session, "one writer thread drains the delivery queue; no lock held across the await");
@@ -546,8 +554,7 @@ fn the_word_rule_and_a_declaration_alone_write_no_outcome() {
     // words and the drone declares, and still no change or ignore is recorded.
     let root = setup("words");
     let out = stop(&root, "s1", false, PLAN, false, &[]);
-    let v: Value = serde_json::from_str(out.trim()).unwrap();
-    let reason = v["reason"].as_str().unwrap();
+    let reason = round(&out).unwrap_or_else(|| panic!("no round: {out:?}"));
     assert!(reason.contains("[Llock] Is the websocket send lock") && reason.contains("`<id>: applies`"), "{reason}");
     edit(&root, "s1", "one writer thread drains the delivery queue");
     assert_eq!(stop(&root, "s1", true, "Revised: no lock across the await.\nLlock: applies\nLdrain: skip\n", false, &[]).trim(), "");
@@ -566,8 +573,7 @@ fn the_order_questions_are_shown_in_is_stable_per_session_and_varies_across_sess
     let plan = "Plan: websocket send lock, delivery queue writer thread, spec close handshake.";
     let order = |s: &str| {
         let out = stop(&root, s, false, plan, false, &[]);
-        let v: Value = serde_json::from_str(out.trim()).unwrap();
-        let reason = v["reason"].as_str().unwrap().to_string();
+        let reason = round(&out).unwrap_or_else(|| panic!("no round: {out:?}"));
         let mut ids: Vec<(usize, &str)> = ["Llock", "Ldrain", "Lspec"].iter().filter_map(|i| reason.find(&format!("[{i}]")).map(|p| (p, *i))).collect();
         ids.sort();
         ids.into_iter().map(|(_, i)| i.to_string()).collect::<Vec<_>>()
@@ -591,7 +597,7 @@ fn bm25_asks_log_slot_propensities() {
     }
     std::fs::write(root.join("store/collectives/corp/lessons.jsonl"), lessons).unwrap();
     let out = stop(&root, "s1", false, PLAN, false, &[]);
-    assert!(out.contains("block"), "{out}");
+    assert!(round(&out).is_some(), "{out}");
     let a = outcomes(&root).into_iter().find(|o| o["kind"] == "asked").unwrap();
     let p: Vec<f64> = a["p"].as_array().unwrap_or_else(|| panic!("{a}")).iter().map(|x| x.as_f64().unwrap()).collect();
     assert_eq!(p.len(), a["lessons"].as_array().unwrap().len(), "{a}");

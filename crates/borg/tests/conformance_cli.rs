@@ -383,8 +383,11 @@ fn hooks_record_the_turn_block_once_and_end_the_drone() {
         let started = Instant::now();
         let stop = d.step("stop", "stop");
         assert!(started.elapsed() < caps.stop_budget.unwrap_or(harness::DEFAULT_STOP_BUDGET), "{tag}");
-        assert_eq!(stop["decision"], "block", "{tag}: {stop}");
-        assert!(stop["reason"].as_str().unwrap().contains("[Mdrain]"), "{tag}: {stop}");
+        // The turn's round, in whichever shape the harness takes it (harness::continues).
+        let asked = harness::continues(&stop).unwrap_or_else(|| panic!("{tag}: the stop continues the turn: {stop}"));
+        assert!(asked.contains("[Mdrain]"), "{tag}: {stop}");
+        // The fenced answer block only where the harness's screen folds it (Caps::declaration_fence).
+        assert_eq!(asked.contains("```borg"), caps.declaration_fence, "{tag}: {asked}");
         assert_eq!(d.top()["state"], "waiting", "{tag}");
         assert_eq!(d.step("stop", "stop_again"), Value::Null, "{tag}: one round per stop");
 
@@ -418,7 +421,7 @@ fn a_paused_drone_has_its_tools_refused() {
         if caps.tool_context || caps.prompt_context {
             assert!(shown.contains("[borg] Pause from bob@x") && shown.contains("role local") && shown.contains("use the mock db"), "{tag}: {shown}");
         }
-        assert_ne!(d.step("stop", "stop")["decision"], "block", "{tag}: a paused drone's stop is its waiting");
+        assert_eq!(harness::continues(&d.step("stop", "stop")), None, "{tag}: a paused drone's stop is its waiting");
         msg::send(&store, Message::new(msg::Kind::Resume, &from, &d.session, None, now + 1, ""), now + 1).unwrap();
         assert_eq!(d.step("pre_tool", "pre_tool"), Value::Null, "{tag}: resumed");
     }
@@ -442,7 +445,7 @@ fn a_change_is_checked_at_the_turn_end_and_its_hand_over_arrives_on_the_next_cal
         }
         assert!(prompts(&d.root).is_empty(), "{tag}: no model call during the turn");
         let stop = d.step("stop", "stop");
-        assert_ne!(stop["decision"], "block", "{tag}: a 2 does not block: {stop}");
+        assert_eq!(harness::continues(&stop), None, "{tag}: a 2 does not block: {stop}");
         assert_eq!(prompts(&d.root).len(), 1, "{tag}: the stop's one model call");
         assert_eq!(queued(&d.state("queued")), "Mdrain\n", "{tag}: handed over at the next call");
         // Delivered with the next tool call where the harness reads tool context.
@@ -489,7 +492,7 @@ fn a_detached_checks_stop_returns_with_no_block_and_its_ask_arrives_once() {
         d.step("post_tool", "read");
         d.step("post_tool", "edit");
         let stop = d.step("stop", "stop");
-        assert_ne!(stop["decision"], "block", "{tag}: no block: {stop}");
+        assert_eq!(harness::continues(&stop), None, "{tag}: no block: {stop}");
         assert!(d.state("ctx").contains("#borg-checking @"), "{tag}: the turn ends at the stop");
         assert_eq!(d.state("checked"), "", "{tag}: the stop did not wait for the model");
         until(&format!("{tag}: the model call"), || d.root.join("started").exists());

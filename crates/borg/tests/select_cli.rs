@@ -15,7 +15,7 @@ mod common;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use common::{answer, borg, context, prompts, setup, state};
+use common::{answer, borg, context, no_round, prompts, round, setup, state};
 use serde_json::{Value, json};
 
 /// The fake `claude` alone answers: a failed answer must never fall through to another model CLI on
@@ -153,7 +153,7 @@ fn a_stop_block_logs_its_check_on_the_record_and_on_every_marker() {
     let root = setup("select-stop");
     prompt(&root, "s1", PROMPT, &[]);
     answer(&root, &[("Mdrain", 3)]);
-    assert!(stop(&root, "s1", LAST, &[]).contains("block"));
+    assert!(round(&stop(&root, "s1", LAST, &[])).is_some());
     let graded = of(&root, "graded");
     assert_eq!(graded.len(), 1, "{:?}", outcomes(&root));
     let g = &graded[0];
@@ -197,7 +197,7 @@ fn a_check_without_a_three_hands_over_free_at_its_propensity_and_logs_what_did_n
     prompt(&root, "f1", PROMPT, &[]);
     let applies: Vec<(&str, u8)> = long.iter().map(|id| (id.as_str(), 2)).collect();
     answer(&root, &applies);
-    assert!(!stop(&root, "f1", LAST, &[]).contains("block"));
+    assert!(no_round(&stop(&root, "f1", LAST, &[])));
     let g = &of(&root, "graded")[0];
     let check = g["check"].as_str().unwrap().to_string();
     assert_eq!((g["free"].clone(), g["pf"].clone()), (json!(long), json!(vec![1.0; 8])), "{g}");
@@ -234,7 +234,7 @@ fn a_block_under_the_cut_hands_the_rest_over_free_at_the_cuts_propensity() {
     // Attention wins over the default policy (BORG_SELECT any value but fixed, select.rs `precedence`).
     let cut = [("BORG_SELECT", "learned"), ("BORG_STOP_ATTENTION", "on"), ("BORG_STOP_POOL", "all")];
     prompt(&root, "c1", PROMPT, &cut);
-    assert!(stop(&root, "c1", LAST, &cut).contains("block"));
+    assert!(round(&stop(&root, "c1", LAST, &cut)).is_some());
     let g = &of(&root, "graded")[0];
     let check = g["check"].as_str().unwrap().to_string();
     assert_eq!((g["policy"].as_str(), g["free"].clone()), (Some("attention"), json!(["K11"])), "{g}");
@@ -258,14 +258,14 @@ fn a_three_on_a_lesson_handed_over_earlier_is_asked_never_dropped() {
     prompt(&root, "b1", PROMPT, &[]);
     // A 2 at the stop: handed over free at the next prompt.
     answer(&root, &[("Mdrain", 2)]);
-    assert!(!stop(&root, "b1", LAST, &[]).contains("block"));
+    assert!(no_round(&stop(&root, "b1", LAST, &[])));
     assert!(context(&prompt(&root, "b1", "next: the invoices", &[])).contains("explicit consumer"));
     assert!(state(&root, "b1", "ctx").contains("\n#borg-queued Mdrain @"));
     // The drone does not act on it; the next stop grades it 3.
     edit(&root, "b1", "/x/invoices.md", "fix a typo in the heading");
     answer(&root, &[("Mdrain", 3)]);
     let out = stop(&root, "b1", "Fixed the heading.", &[]);
-    assert!(out.contains("block") && out.contains("[Mdrain]"), "the question reaches the drone: {out}");
+    assert!(round(&out).is_some_and(|r| r.contains("[Mdrain]")), "the question reaches the drone: {out}");
     let g = of(&root, "graded").into_iter().next_back().unwrap();
     let check = g["check"].as_str().unwrap().to_string();
     assert_eq!(g["chosen"], json!(["Mdrain"]), "{g}");
@@ -282,7 +282,7 @@ fn a_check_without_applies_and_a_failed_check_are_logged_and_a_failed_judge_leav
     let root = setup("select-zero");
     prompt(&root, "z1", PROMPT, &[]);
     answer(&root, &[]);
-    assert!(!stop(&root, "z1", LAST, &[]).contains("block"));
+    assert!(no_round(&stop(&root, "z1", LAST, &[])));
     let g = &of(&root, "graded")[0];
     assert!(is_check(g["check"].as_str().unwrap()) && lessons(g).is_empty() && g.get("failed").is_none(), "a check without applies: {g}");
     assert!(g["shown"].as_u64().unwrap() > 0, "its pool is logged: {g}");
@@ -290,10 +290,10 @@ fn a_check_without_applies_and_a_failed_check_are_logged_and_a_failed_judge_leav
     // A block, its answer, then a call that fails: nothing asked (fail open), the question stays pending.
     prompt(&root, "z1", PROMPT, &[]);
     answer(&root, &[("Mdrain", 3)]);
-    assert!(stop(&root, "z1", LAST, &[]).contains("block"));
+    assert!(round(&stop(&root, "z1", LAST, &[])).is_some());
     hook(&root, "z1", "stop", json!({"last_assistant_message": "Mdrain: applies.", "stop_hook_active": true}), &[]);
     std::fs::write(root.join("answer.json"), "no answer").unwrap();
-    assert!(!stop(&root, "z1", "Done.", &[]).contains("block"));
+    assert!(no_round(&stop(&root, "z1", "Done.", &[])));
     let failed = of(&root, "graded").into_iter().last().unwrap();
     assert!(failed["failed"] == true && lessons(&failed).is_empty(), "{failed}");
     let ctx = state(&root, "z1", "ctx");
@@ -395,12 +395,12 @@ fn a_lesson_the_session_had_never_goes_free_again_and_the_record_says_so() {
     let root = setup("select-nofree");
     prompt(&root, "n1", PROMPT, &[]);
     answer(&root, &[("Mdrain", 2)]);
-    assert!(!stop(&root, "n1", LAST, &[]).contains("block"));
+    assert!(no_round(&stop(&root, "n1", LAST, &[])));
     assert!(context(&prompt(&root, "n1", "next: the invoices", &[])).contains("explicit consumer"));
     assert!(of(&root, "graded")[0].get("nofree").is_none(), "the first check had nothing to hold back");
     // The drone does not act on it; the next stop grades it again beside a lesson the session never had.
     answer(&root, &[("Mdrain", 2), ("G2", 1)]);
-    assert!(!stop(&root, "n1", "Done with the invoices.", &[]).contains("block"));
+    assert!(no_round(&stop(&root, "n1", "Done with the invoices.", &[])));
     let g = of(&root, "graded").into_iter().last().unwrap();
     assert_eq!(lessons(&g), ["Mdrain", "G2"], "{g}");
     assert_eq!((g["nofree"].clone(), g["free"].clone()), (json!(["Mdrain"]), json!(["G2"])), "{g}");
@@ -424,7 +424,7 @@ fn the_fixed_rules_placebos_make_the_whole_round_trip_and_count_for_nothing() {
     prompt(&root, "f1", PROMPT, &[]);
     let applies: Vec<(&str, u8)> = free.iter().chain(&placebos).map(|id| (id.as_str(), 1)).collect();
     answer(&root, &applies);
-    assert!(!stop(&root, "f1", LAST, &[]).contains("block"));
+    assert!(no_round(&stop(&root, "f1", LAST, &[])));
     let g = &of(&root, "graded")[0];
     let check = g["check"].as_str().unwrap().to_string();
     assert_eq!(
@@ -812,7 +812,7 @@ fn the_evidence_rules_hand_overs_of_lessons_the_fixed_rule_asks_are_never_cut_by
     assert!(state(&root, "e1", "queued").lines().any(|l| l == format!("instead-next {} @{check}", free.join(","))), "{}", state(&root, "e1", "queued"));
 
     // The stop asks the 3 and none of them; the next prompt hands over every one.
-    assert!(out.contains("block") && out.contains("explicit consumer"), "{out}");
+    assert!(round(&out).is_some_and(|r| r.contains("explicit consumer")), "{out}");
     for (i, id) in others.iter().enumerate() {
         assert!(!free.contains(id) || !out.contains(words[i]), "{id} asked at the stop: {out}");
     }

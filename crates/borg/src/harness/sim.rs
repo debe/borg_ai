@@ -42,6 +42,8 @@ pub fn caps_of(list: &str) -> Caps {
         session_env: None,
         pid_env: None,
         drone_wake: DroneWake::Rewake,
+        answer_fold: super::AnswerFold::None,
+        declaration_fence: false,
     }
 }
 

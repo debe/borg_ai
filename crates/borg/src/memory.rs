@@ -670,9 +670,17 @@ pub fn declared(lower: &str, id: &str) -> Option<bool> {
     out
 }
 
+/// What `declared` skips between an id and its word: `]`, a backtick, `*`, `:`, `-`, `–`, whitespace.
+fn declaration_sep(c: char) -> bool {
+    matches!(c, ']' | '`' | '*' | ':' | '-' | '–') || c.is_whitespace()
+}
+
 /// `text` without the drone's declarations of lesson `id` (every `<id>: applies|skip` that `declared`
 /// reads, the id and the word both): the judge's evidence for a question whose declaration it must not
-/// see (hook.rs `stripped`). Other lessons' declarations and the rest of the text stay.
+/// see (hook.rs `stripped`). Other lessons' declarations and the rest of the text stay; a ```` ```borg ````
+/// block the drone wrote them in (opencode's `Caps::declaration_fence`) goes too once nothing but
+/// whitespace is left in it (`without_empty_fences`), so the judge sees no trace of a fence either.
+/// O(text) per occurrence of `id`.
 pub fn strip_declaration(text: &str, id: &str) -> String {
     // ASCII case folding keeps byte offsets, so a match in `lower` is the same span of `text`.
     let (lower, id) = (text.to_ascii_lowercase(), id.to_ascii_lowercase());
@@ -684,8 +692,7 @@ pub fn strip_declaration(text: &str, id: &str) -> String {
     while let Some(i) = lower[from..].find(&id) {
         let start = from + i;
         let at = start + id.len();
-        let gap = lower[at..].len()
-            - lower[at..].trim_start_matches(|c: char| c == ']' || c == '`' || c == '*' || c == ':' || c == '-' || c == '–' || c.is_whitespace()).len();
+        let gap = lower[at..].len() - lower[at..].trim_start_matches(declaration_sep).len();
         let rest = &lower[at + gap..];
         let word = ["applies", "apply", "skip"].iter().find(|w| rest.starts_with(**w)).map_or(0, |w| w.len());
         // A declaration starts its line or follows a separator: the id at the start of a word.
@@ -697,6 +704,42 @@ pub fn strip_declaration(text: &str, id: &str) -> String {
         from = at;
     }
     out.push_str(&text[kept..]);
+    without_empty_fences(out)
+}
+
+/// The opening line of a fenced declaration block, trimmed (conscience.rs `answer_lines`).
+const BORG_FENCE: &str = "```borg";
+
+/// `text` without each ```` ```borg ```` block whose lines between the fence and its closing ```` ``` ````
+/// hold nothing but whitespace: the fence lines and those go, the line end after the closing fence too.
+/// A block still holding anything, or never closed, stays as it is. One pass over the lines, O(text);
+/// `text` comes back unchanged, unallocated, without such a block.
+fn without_empty_fences(text: String) -> String {
+    if !text.contains(BORG_FENCE) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if line.trim() != BORG_FENCE {
+            out.push_str(line);
+            continue;
+        }
+        // The block: blank lines up to the closing fence, else it is kept whole.
+        let mut block = String::from(line);
+        let mut closed = false;
+        for inner in lines.by_ref() {
+            block.push_str(inner);
+            let t = inner.trim();
+            closed = t == "```";
+            if closed || !t.is_empty() {
+                break;
+            }
+        }
+        if !closed {
+            out.push_str(&block);
+        }
+    }
     out
 }
 
@@ -1261,5 +1304,56 @@ mod tests {
         }
         assert!(matches!(read_consequence(&dir.join("missing.json"), 40_000), Err(ConsequenceError::Io { .. })));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// opencode's fenced answers (`Caps::declaration_fence`): `declared` reads them inside the fence, and the
+    /// judge's evidence without them shows no fence once the last is gone; anything else in or around a
+    /// fence stays.
+    #[test]
+    fn a_fenced_declaration_reads_and_strips_and_its_empty_fence_goes() {
+        let said = "Bounded the queue.\n\n```borg\nL1a2b3c4d-17: applies\nq0a1b2c3d: skip\n```\nDone.";
+        let lower = said.to_lowercase();
+        assert_eq!(declared(&lower, "l1a2b3c4d-17"), Some(true));
+        assert_eq!(declared(&lower, "q0a1b2c3d"), Some(false));
+        let one = strip_declaration(said, "L1a2b3c4d-17");
+        assert_eq!(one, "Bounded the queue.\n\n```borg\n\nq0a1b2c3d: skip\n```\nDone.", "the other's declaration keeps its fence");
+        let both = strip_declaration(&one, "q0a1b2c3d");
+        assert_eq!(both, "Bounded the queue.\n\nDone.");
+        assert_eq!(declared(&both.to_lowercase(), "q0a1b2c3d"), None);
+        // CRLF, a last line without its end, and the fence alone.
+        assert_eq!(strip_declaration("ok\r\n```borg\r\nL9z-1: skip\r\n```", "L9z-1"), "ok\r\n");
+        for kept in ["```borg\nnot a declaration\n```\n", "```borg\n\nL9z-1: skip\n", "```rust\nlet skip = 1;\n```\n", "```borg\n- reason left\n```\n"] {
+            assert_eq!(strip_declaration(kept, "Lother-2"), kept, "{kept:?}");
+        }
+        // Text without a fence is what it was (old records read as before).
+        assert_eq!(strip_declaration("Mdrain: applies. Replaced the reset arc.", "Mdrain"), ". Replaced the reset arc.");
+    }
+
+    /// The screen folds (`crate::fold`) and learning read a declaration line alike: on every line the shared
+    /// fixture folds, `declared` reads each of its ids with the fold's verdict, and the judge's stripped
+    /// evidence (`strip_declaration`) no longer declares it.
+    #[test]
+    fn declared_reads_every_line_the_fold_folds_with_the_same_verdict() {
+        use crate::fold::{Verdict, fixture};
+        let mut checked = 0;
+        for case in fixture::cases() {
+            let fixture::Case::Fold { ids, line } = case else { continue };
+            let lower = line.to_lowercase();
+            for (id, v) in &ids {
+                let id = id.to_lowercase();
+                assert_eq!(declared(&lower, &id), Some(*v == Verdict::Applies), "{id} in {line:?}");
+                let stripped = strip_declaration(&line, &id).to_lowercase();
+                assert_eq!(declared(&stripped, &id), None, "{id} still declared in {stripped:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 45, "{checked} ids checked");
+        // The two forms fold.rs's module doc names as read differently.
+        let twice = "L1a2b3c4d-17: skip (L1a2b3c4d-17 applies elsewhere)";
+        assert_eq!(crate::fold::items(twice), Some(vec![("L1a2b3c4d-17", Verdict::Skip)]));
+        assert_eq!(declared(&twice.to_lowercase(), "l1a2b3c4d-17"), Some(true), "the last mention");
+        let far = "L1a2b3c4d-17:              skip";
+        assert_eq!(crate::fold::items(far), Some(vec![("L1a2b3c4d-17", Verdict::Skip)]));
+        assert_eq!(declared(&far.to_lowercase(), "l1a2b3c4d-17"), None, "past declared's 16 characters");
     }
 }

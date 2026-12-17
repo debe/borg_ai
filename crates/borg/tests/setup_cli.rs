@@ -80,3 +80,52 @@ fn setup_without_a_terminal_needs_yes() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
     assert!(std::fs::read_dir(&home).unwrap().next().is_none(), "nothing written");
 }
+
+/// A stand-in `opencode` in `bin` that answers `--version` with `version`.
+#[cfg(unix)]
+fn opencode_at(bin: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = bin.join("opencode");
+    std::fs::write(&p, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// opencode's TUI plugin is borg's own text, as the adapter is: setup's plan names it in one line and
+/// never shows its diff. A setup on an opencode below the plugin's minimum takes this borg's copy out and
+/// its directory with it, as `borg install` does (install/own.rs, the one list both write by); with no
+/// plugin left, a third run changes nothing.
+#[cfg(unix)]
+#[test]
+fn setup_names_an_adapter_part_in_one_line_and_takes_it_out_on_an_older_cli() {
+    let root = tmp("parts");
+    let (home, bin) = (root.join("home"), root.join("bin"));
+    std::fs::create_dir_all(home.join("src")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_borg"), bin.join("borg")).unwrap();
+    let h = home.to_str().unwrap();
+    let args = ["setup", "--home", h, "--yes", "--no-vectors", "--harness", "opencode", "--private", &format!("{h}/src")];
+    let plugins = home.join(".config/opencode/plugins");
+    let tui = plugins.join("borg-tui/tui.tsx");
+
+    opencode_at(&bin, "2.5.1");
+    let out = borg(&args, &bin);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let named: Vec<&str> = text.lines().filter(|l| l.contains("tui.tsx (") && l.contains("lines of borg's own")).collect();
+    assert_eq!(named.len(), 1, "one line for the plugin: {text}");
+    assert!(!text.contains("registerCodeBlockRenderer"), "never its diff: {text}");
+    assert!(tui.is_file() && plugins.join("borg.ts").is_file(), "{text}");
+
+    opencode_at(&bin, "2.3.0");
+    let out = borg(&args, &bin);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains(&format!("opencode: remove {} (borg's own)", tui.display())), "{text}");
+    assert!(!tui.exists() && !tui.parent().unwrap().exists(), "the plugin and its directory went: {text}");
+    assert!(plugins.join("borg.ts").is_file(), "the adapter stays");
+
+    let out = borg(&args, &bin);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("nothing to change") && !text.contains("tui.tsx ("), "{text}");
+    assert!(!tui.parent().unwrap().exists());
+}

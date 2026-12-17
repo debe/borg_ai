@@ -24,6 +24,7 @@ pub(crate) mod expert_route;
 pub mod facets;
 pub mod facts;
 pub mod fence;
+pub(crate) mod fold;
 pub mod follow;
 pub mod forget;
 pub(crate) mod glmm;

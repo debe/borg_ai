@@ -1,6 +1,7 @@
 // borg adapter for opencode, one module for both plugin APIs: opencode 1.x (`server`, written
 // against 1.18.32, verified on 1.19.0) and opencode 2.x (`setup`, written against 2.0.23, verified on
-// 2.0.29).
+// 2.0.29 and 2.5.1). The one-row send (`ask`, `label`) was checked live with a stop's questions on
+// 1.19.0 and 2.5.1, and against the 2.0.23 and 2.0.29 sources.
 //
 // Translates opencode plugin hooks and events into borg's one canonical, Claude-shaped hook event
 // and pipes it to `borg hook opencode <event>`:
@@ -15,11 +16,14 @@
 //   session.idle                  session.execution.succeeded       stop
 //   session.deleted, dispose      session.deleted, setup's cleanup  end
 //
-// At stop, a {"decision":"block","reason"} answer is sent back into the session as a user message,
-// at most once per engineer prompt (the next stop carries stop_hook_active: true, like Claude's Stop
-// hook). No stop when the turn was halted (Esc/abort, a provider error, a permission rejected
-// without feedback): Claude's Stop hook skips interrupts too. opencode 1 tells a halted turn from
-// the last assistant message; opencode 2 ends it with session.execution.failed/interrupted instead.
+// At stop, a {"decision":"block","reason"} answer is sent back into the session, at most once per
+// engineer prompt (the next stop carries stop_hook_active: true, like Claude's Stop hook). The model
+// reads the reason whole; the engineer's TUI shows one row for it (`label`): opencode 1 sends a user
+// message of an `ignored` label part, which only the TUI draws, and a `synthetic` part with the reason,
+// which only the model reads; opencode 2 a synthetic input whose `description` is the row (`◈ …`).
+// No stop when the turn was halted (Esc/abort, a provider error, a permission rejected without
+// feedback): Claude's Stop hook skips interrupts too. opencode 1 tells a halted turn from the last
+// assistant message; opencode 2 ends it with session.execution.failed/interrupted instead.
 //
 // At prompt, borg's additionalContext (e.g. a queen question) reaches the drone but not the
 // engineer's TUI: opencode 1 adds it to the message as a synthetic text part, opencode 2 as a
@@ -44,10 +48,11 @@
 // a stop whose answer carries `"listen": true` (borg says no waiter runs), it keeps the session's waiter,
 // `borg listen --stream`: it waits at no token cost, holds wakes off while the engineer's turn runs and
 // says each wake as a JSON line naming its messages. The plugin sends a wake in only while the session
-// is idle (from a prompt or tool call to its stop, also a halted one, it is not): opencode 1 with
-// session.promptAsync, opencode 2 with session.prompt({delivery: "queue"}), and answers the waiter on
-// its stdin: `{"sent": ids}`, or `{"failed": ids}` when opencode refused it, and the waiter wakes the
-// session again for them after its backoff. A held wake is dropped once the turn's hooks, one or several,
+// is idle (from a prompt or tool call to its stop, also a halted one, it is not), shown as one row like
+// the stop's questions: opencode 1 with session.promptAsync, opencode 2 with
+// session.synthetic({delivery: "queue"}), and answers the waiter on its stdin: `{"sent": ids}`, or
+// `{"failed": ids}` when opencode refused it, and the waiter wakes the session again for them after its
+// backoff. A held wake is dropped once the turn's hooks, one or several,
 // handed the model every message it names, and one that comes after they did as it comes (borg's answer
 // names them, `"shown_ids"`; an older borg's names none, so the wake goes in): when that context reached
 // the model, not when borg answered, so an answer that came late (it waits in `late`) drops nothing
@@ -98,8 +103,45 @@ function budgetsOf(out: any, current: Budgets): Budgets | undefined {
 const MAX_ROUNDS = 1
 // A wait's timeout, told apart from an answer without context.
 const LATE = Symbol("late")
-// Marks the text part we send back, so its chat.message echo is recognised without comparing text.
+// Marks the parts we send back, so opencode 1's chat.message echo is recognised without comparing text.
 const MARK = { borg: true }
+// A numbered question of a stop's answer (conscience.rs `numbered`, queen.rs `render`): `1. [id] …`, a
+// disagreement `2. [id, id] …`, the lessons it asks in its brackets.
+const QUESTION = /^\d+\. \[([^\]\n]+)\] /
+// The head of a dependency expert's notes in a stop's answer (expert_route.rs `section_text`).
+const NOTES = /^The .+ repo(?: \(this project pins it at [^)]*\))? says the following; check whether it bears on your plan:$/
+
+// borg-wake:begin (a copy of adapters/conformance/wake.ts; wake.test.ts holds it)
+// Protocol: the id a wake (and an answer's `shown_ids`) names a detached check's question by, beside its
+// messages' ids: `L@<check>:<lesson>` (hook.rs `lesson_wake_id`); a message's id never starts so.
+const LESSON_WAKE_ID = /^L@[^:]+:./
+
+/** `n` `what`s, in words ("1 message", "2 questions"). */
+const counted = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`
+
+/** The row of the wakes sent in together, from the ids each names: its messages and its questions, each
+ *  id once (`borg: 1 message and 2 questions`); `borg: messages` when one names none (an older waiter's),
+ *  as nothing then says how many. O(ids). */
+function wakeWords(wakes: ReadonlyArray<readonly string[]>): string {
+  const distinct = new Set(wakes.flat())
+  const asked = [...distinct].filter((i) => LESSON_WAKE_ID.test(i)).length
+  const messages = distinct.size - asked
+  const said = [messages ? counted(messages, "message") : "", asked ? counted(asked, "question") : ""].filter(Boolean)
+  return wakes.every((w) => w.length) && said.length ? `borg: ${said.join(" and ")}` : "borg: messages"
+}
+// borg-wake:end
+
+/** The one row the engineer's TUI shows for borg's `text` sent into a session (the model reads `text`
+ *  whole): the wakes', from the ids each names (`wakes`), or a stop's, which names no ids beside its
+ *  text: the lessons its numbered questions ask (each once, a disagreement's two as a wake's `L@` ids
+ *  count them) and the dependency notes it carries. O(text). */
+function label(text: string, wakes?: ReadonlyArray<readonly string[]>): string {
+  if (wakes) return wakeWords(wakes)
+  const lines = text.split("\n")
+  const asked = new Set(lines.flatMap((l) => QUESTION.exec(l)?.[1].split(", ") ?? [])).size
+  const what = [asked ? counted(asked, "question") : "", lines.some((l) => NOTES.test(l)) ? "dependency notes" : ""]
+  return `borg: ${what.filter(Boolean).join(" and ") || "a note"} on your last turn`
+}
 // opencode's PermissionRejectedError: the engineer said no without feedback, which halts the turn.
 const REJECTED = "The user rejected permission to use this specific tool call."
 // opencode 1's rejection with the engineer's words after it.
@@ -365,8 +407,12 @@ type Io = {
   /** The drone's last assistant message: its last visible text, and why its turn was halted rather
    *  than finished ("" when it finished). */
   lastAssistant: (id: string) => Promise<{ text: string; halted: string }>
-  /** Sends borg's questions into the session as a user message that carries MARK. */
-  ask: (id: string, text: string) => Promise<void>
+  /** Sends borg's `text` (a stop's questions, a wake) into the session for the model, the TUI showing
+   *  `row` for it, carrying MARK; resolves once opencode took it in, which starts the turn. */
+  ask: (id: string, text: string, row: string) => Promise<void>
+  /** Whether what `ask` sends comes back through the prompt hook as its marked echo (opencode 1's
+   *  `chat.message`); opencode 2's synthetic input runs no prompt hook, so nothing comes back. */
+  echoes: boolean
 }
 
 /** The per-session state machine both opencode versions drive: they differ only in how their hooks
@@ -432,6 +478,24 @@ function drones(io: Io) {
     if (s.owner === mark) s.busy = false
   }
 
+  /** The one way borg's text goes into session `s` (`id`), its TUI showing `row`: a stop's questions
+   *  (`stop`) and a wake (`flush`), each the start of a turn. Before the send the session is marked busy
+   *  and, where opencode echoes the send (`io.echoes`, opencode 1), the echo is counted, so `prompt` takes
+   *  it for ours; opencode 2 echoes nothing, so it counts none. A send opencode rejects undoes both (the
+   *  echo uncounted, the session freed unless a prompt, tool call or the echo marked it busy since) and
+   *  rejects for the caller, who answers its waiter `failed`. O(1) besides the text. */
+  const deliver = async (id: string, s: Session, text: string, row: string) => {
+    const mark = occupy(s)
+    if (io.echoes) s.echoes++
+    try {
+      await io.ask(id, text, row)
+    } catch (e) {
+      if (io.echoes) s.echoes = Math.max(0, s.echoes - 1)
+      release(s, mark)
+      throw e
+    }
+  }
+
   /** Each held wake whose messages the turn's contexts handed the model all of (`handed`, however many
    *  hooks borg split them over) is dropped, so no turn is spent on messages the model already read; one
    *  with a message they left, or that names none (an older waiter's), keeps waiting. */
@@ -479,31 +543,33 @@ function drones(io: Io) {
     c.parent = parent
   }
 
-  /** A user message: the engineer's prompt, or the echo of our questions (`marked`). Resolves to
-   *  borg's context for the prompt (e.g. a queen question), if it came within prompt_ms, after context
-   *  that came late before; the caller tells `shown` once it went in. */
+  /** A user message: the engineer's prompt, or the echo of what `deliver` sent (`marked`; opencode 1
+   *  only). Resolves to borg's context for the prompt (e.g. a queen question), if it came within
+   *  prompt_ms, after context that came late before; the caller tells `shown` once it went in. */
   const prompt = async (id: string, text: string, marked: boolean): Promise<Context | undefined> => {
     const s = get(id)
     if (s.child) return
-    // Our own stop answer coming back: not the engineer speaking.
+    // Our own stop answer or wake coming back: not the engineer speaking.
     // Any prompt starts a turn: no wake goes in until its stop.
     occupy(s)
     if (marked) {
       s.echoes = Math.max(0, s.echoes - 1)
       // A wake's echo: it went in, its turn starts. Answered now, not when its send resolves (opencode 1's
-      // `session.prompt`, opencode 2's queued prompt may resolve only once the turn ends), so the waiter
-      // marks its asks before this turn's stop reads whether they were answered.
+      // `session.prompt` may resolve only once the turn ends), so the waiter marks its asks before this
+      // turn's stop reads whether they were answered.
       if (s.waking) answerWaking(s, s.waking, "sent")
       return
     }
-    if (!text.trim()) return
     if (s.echoes > 0) {
-      // We sent questions and their echo has not come back, yet this one is unmarked. Take it for
-      // the echo anyway: an echo mistaken for the engineer would reset the cycle and could loop.
+      // We sent borg's text and its echo has not come back, yet this one is unmarked (its visible text
+      // empty, as our parts are hidden or ignored, or changed). Take it for the echo anyway: an echo
+      // mistaken for the engineer would reset the cycle and could loop. Never on opencode 2: it
+      // counts no echo.
       s.echoes--
-      note(`${id}: unmarked message while our questions were pending, taken as their echo`)
+      note(`${id}: unmarked message while borg's was pending, taken as its echo`)
       return
     }
+    if (!text.trim()) return
     // The engineer spoke: a fresh idle cycle.
     s.gen++
     s.continued = false
@@ -665,10 +731,10 @@ function drones(io: Io) {
     if (!s.wakes.length) return
     const sent = s.wakes.splice(0)
     const ids = sent.flatMap((w) => w.ids)
-    const mark = occupy(s)
     const waking: Waking = { ids, answered: false }
     s.waking = waking
-    io.ask(id, sent.map((w) => w.text).join("\n\n")).then(
+    const text = sent.map((w) => w.text).join("\n\n")
+    deliver(id, s, text, label(text, sent.map((w) => w.ids))).then(
       () => {
         answerWaking(s, waking, "sent")
         note(`woke ${id}: messages wait`)
@@ -677,7 +743,6 @@ function drones(io: Io) {
         // Its echo came first: it went in after all.
         if (!answerWaking(s, waking, "failed")) return note(`waking ${id} reported ${e} after its echo: it went in`)
         note(`waking ${id} failed: ${e}; its waiter wakes it again`)
-        release(s, mark)
       },
     )
   }
@@ -721,13 +786,23 @@ function drones(io: Io) {
     }))
   }
 
+  /** Whether borg's answer `out` to a stop sends questions in: a block with its reason, not to the stop
+   *  of the round it asked (`active`), the engineer silent since (`gen`), a round left this prompt. */
+  const asks = (id: string, s: Session, out: { decision?: unknown; reason?: unknown } | undefined, active: boolean, gen: number): boolean => {
+    if (out?.decision !== "block" || typeof out.reason !== "string" || active) return false
+    // The engineer spoke while borg thought: the questions are about a turn already superseded.
+    const why = s.gen !== gen ? "engineer spoke during stop, questions dropped" : s.rounds >= MAX_ROUNDS ? `${s.rounds} question round(s) this prompt, no more` : ""
+    if (why) note(`${id}: ${why}`)
+    return !why
+  }
+
   /** The drone's turn ended: borg's conscience may send questions back, at most MAX_ROUNDS per prompt. */
   const stop = async (id: string) => {
     const s = get(id)
     if (s.child || s.stopping) return
     s.stopping = true
     s.busy = false
-    let sent = 0 // the busy mark of borg's questions sent back, once they are
+    let asking = false // borg's questions are being sent back
     try {
       const gen = s.gen
       const { text, halted } = await history(id)
@@ -742,24 +817,15 @@ function drones(io: Io) {
       const out = await send(id, "stop", async () => ({ last_assistant_message: text, stop_hook_active: active }))
       // The session listens and no waiter runs.
       if (out?.listen === true) arm(id)
-      if (out?.decision !== "block" || typeof out.reason !== "string") return
-      if (active) return
-      // The engineer spoke while borg thought: the questions are about a turn already superseded.
-      if (s.gen !== gen) return note(`${id}: engineer spoke during stop, questions dropped`)
-      if (s.rounds >= MAX_ROUNDS) return note(`${id}: ${s.rounds} question round(s) this prompt, no more`)
+      if (!asks(id, s, out, active, gen)) return
       s.rounds++
-      s.continued = true
-      s.echoes++
-      sent = occupy(s)
-      await io.ask(id, out.reason)
+      s.continued = asking = true
+      await deliver(id, s, out.reason, label(out.reason))
       note(`sent borg's questions into ${id}`)
     } catch (e) {
       note(`sending borg's questions into ${id} failed: ${e}`)
-      if (sent) {
-        s.continued = false
-        s.echoes = Math.max(0, s.echoes - 1)
-        release(s, sent)
-      }
+      // `deliver` undid its own state; the next stop is not this round's.
+      if (asking) s.continued = false
     } finally {
       s.stopping = false
       // Wakes that came during the turn go in now that it is idle.
@@ -806,12 +872,20 @@ const server: Plugin = async ({ client, directory }) => {
       }
       return { text: "", halted: halted(last) }
     },
-    ask: async (id, text) => {
-      const body = { parts: [{ type: "text" as const, text, metadata: MARK }] }
+    // The TUI draws the `ignored` part, the row, and never sends it to the model; the model reads the
+    // `synthetic` part, which the TUI hides. Both carry MARK, so the echo is recognised.
+    ask: async (id, text, row) => {
+      const body = {
+        parts: [
+          { type: "text" as const, text: row, ignored: true, metadata: MARK },
+          { type: "text" as const, text, synthetic: true, metadata: MARK },
+        ],
+      }
       const session: any = client.session
       const res = await (session.promptAsync ?? session.prompt).call(session, { path: { id }, body })
       if (res?.error) throw new Error(JSON.stringify(res.error))
     },
+    echoes: true,
   })
 
   return {
@@ -896,14 +970,18 @@ async function setup(ctx: any) {
       }
       return { text: "", halted: "" }
     },
-    // "queue": should the engineer have typed meanwhile, the questions wait for that turn to end.
-    ask: async (id, text) => {
-      await ctx.session.prompt({ sessionID: id, text, metadata: MARK, delivery: "queue" })
+    // A synthetic input: the drone reads the text, the TUI draws the description as one muted row, and
+    // (`resume` left at its default) it starts the reply; it resolves once the session took it in. It
+    // runs no prompt hook, so no echo comes back. "queue": should the engineer have typed meanwhile, it
+    // waits for that turn to end.
+    ask: async (id, text, row) => {
+      await ctx.session.synthetic({ sessionID: id, text, description: row, metadata: MARK, delivery: "queue" })
     },
+    echoes: false,
   })
 
-  // Every prompt into a session: the engineer's, a subagent's task, or the echo of our questions.
-  // The hook is awaited before the prompt is stored. Text added to the prompt would show in the
+  // Every prompt into a session: the engineer's or a subagent's task (borg's own sends are synthetic
+  // inputs, which run no prompt hook). The hook is awaited before the prompt is stored. Text added to the prompt would show in the
   // engineer's message, so borg's context goes in as a synthetic input without a description: the
   // drone reads it, the TUI hides it, and it lands just before the prompt it belongs to.
   await ctx.session.hook("prompt", async (e: any) => {

@@ -1,8 +1,11 @@
 //! The hook: every harness's events, one canonical, Claude-shaped event each (session_id, cwd, prompt,
 //! tool_name, tool_input, error, last_assistant_message, transcript_path, stop_hook_active), answered
-//! Claude-shaped ({"decision":"block","reason"} at stop, `hookSpecificOutput` with context at a prompt
-//! or tool call); adapters translate both ways (harness/). What differs per harness comes from its
-//! [`Harness`]: capabilities, the turn's work and the drone's last message, never its name.
+//! Claude-shaped (a stop that continues the turn as the harness's `continue_stop` shapes it: the block
+//! `{"decision":"block","reason"}`, or on Claude Code 2.1.163 and later, for a text it passes whole, the
+//! Stop's `additionalContext`; `hookSpecificOutput` with context at a prompt or tool call); adapters
+//! translate both ways (harness/). What differs per harness comes from its [`Harness`]: capabilities
+//! (the stop's questions ask for a fenced answer block where `Caps::declaration_fence` says so), the
+//! turn's work and the drone's last message, never its name.
 //!
 //! `main` routes and records presence; [`dispatch`] has one function per event. Hooks always fail open:
 //! any error lets the drone continue untouched.
@@ -242,7 +245,7 @@ fn episode(session: &str, input: &Value, task: String, agent: String, rejected_t
     let ms = learn::now_ms();
     let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
     learn::Episode {
-        id: format!("{}-{ms}", session.chars().take(8).collect::<String>()),
+        id: learn::transcript_id(session, "", ms),
         ms,
         repo: repo_of(cwd),
         session: session.into(),
@@ -1689,7 +1692,7 @@ const INSTEAD_NEXT: &str = "instead-next ";
 /// prompt or tool call hands them over, all and first, and records each as the ask its check decided
 /// (channel live, `#borg-asked` then `#borg-live`, as 0.7.5 did), so the selection fold and the judge
 /// join it; no stop blocks for them. A detached check's come as questions about the turn it judged
-/// (`PROPOSAL`, conscience.rs `render_late`); a live check's with the free lessons, as 0.7.5 did.
+/// (`PROPOSAL`, conscience.rs `render_late_for`); a live check's with the free lessons, as 0.7.5 did.
 const ASK_NEXT: [&str; 2] = ["live ", "live-next "];
 
 /// Protocol: the prefix of a live check's question-count test hand-overs in place of questions, from
@@ -1801,11 +1804,11 @@ fn supersede(session: &str, input: &Value, shown: &[&conscience::Challenge], ask
 
 /// Protocol: the .edits line a detached check writes beside its asks (`settle`), `#borg-proposal
 /// <check> <the drone's message it judged, on one line>`: what their delivery (`queued`) names as the
-/// turn the questions are about (conscience.rs `render_late`) and gives the judge as the work before them
+/// turn the questions are about (conscience.rs `render_late_for`) and gives the judge as the work before them
 /// (`pending`), as a block's blocked message is. A bookkeeping line: no reader takes it for work.
 const PROPOSAL: &str = "#borg-proposal ";
 
-/// The excerpt of the judged message a detached check's questions name (conscience.rs `render_late`), in
+/// The excerpt of the judged message a detached check's questions name (conscience.rs `render_late_for`), in
 /// characters. Display: enough of a message's start to recognise the turn.
 const LATE_EXCERPT: usize = 160;
 
@@ -1901,7 +1904,8 @@ pub(crate) fn asks_waiting(session: &str) -> Vec<(String, Vec<String>)> {
 
 /// A wake's asks, taken off the `.queued` file into the reserved file (`reserved_file`) under the
 /// queue's lock, so no prompt delivers them meanwhile (`queued`); with the text the wake carries
-/// (conscience.rs `render_late` per check, as `queued` renders them) and their wake ids
+/// (conscience.rs `render_late_for` per check, as `queued` renders them; `fence`: the session's harness's
+/// `Caps::declaration_fence`) and their wake ids
 /// (`lesson_wake_id`). Only the asks of `wanted` still waiting, deliverable and not done
 /// (`done_in`, as `queued` drops them) are taken, each lesson once: the rest stay for the next prompt's
 /// delivery and its records. None when none is taken, and while a detached check of the session runs
@@ -1909,7 +1913,7 @@ pub(crate) fn asks_waiting(session: &str) -> Vec<(String, Vec<String>)> {
 /// wake never carries a question that work settled; the waiter looks again once that check writes
 /// `<s>.checked`.
 #[must_use]
-pub(crate) fn reserve_asks(session: &str, wanted: &[(String, Vec<String>)]) -> Option<(String, Vec<String>)> {
+pub(crate) fn reserve_asks(session: &str, wanted: &[(String, Vec<String>)], fence: bool) -> Option<(String, Vec<String>)> {
     if crate::check_async::running(session) {
         return None;
     }
@@ -1963,7 +1967,7 @@ pub(crate) fn reserve_asks(session: &str, wanted: &[(String, Vec<String>)]) -> O
     let mut wake = Vec::new();
     for (check, ids) in &taken {
         let members: Vec<&conscience::Challenge> = ids.iter().filter_map(|i| all.iter().find(|c| &c.id == i)).collect();
-        parts.push(conscience::render_late(&members, &one_line(proposal_of(&edits, check).unwrap_or_default(), LATE_EXCERPT)));
+        parts.push(conscience::render_late_for(&members, &one_line(proposal_of(&edits, check).unwrap_or_default(), LATE_EXCERPT), fence));
         wake.extend(ids.iter().map(|id| lesson_wake_id(check, id)));
     }
     Some((parts.join("\n\n"), wake))
@@ -2021,9 +2025,9 @@ fn take_reserved(session: &str, ids: Option<&[String]>, then: impl FnOnce(&[(Str
 
 /// A wake that went in (listen.rs) delivered the reserved asks `ids` names (`lesson_wake_id`): each
 /// check's marked and recorded as `queued` marks a delivered one (`mark_late`, event `wake`; `cwd` the
-/// session's, for the records' repo), then off the reserved file. The lessons it delivered; none already
-/// taken (an earlier answer, `release_asks`).
-pub(crate) fn commit_asks(session: &str, cwd: &str, ids: &[String]) -> Vec<String> {
+/// session's, for the records' repo; its size as `reserve_asks` rendered it, `fence` the same), then off
+/// the reserved file. The lessons it delivered; none already taken (an earlier answer, `release_asks`).
+pub(crate) fn commit_asks(session: &str, cwd: &str, ids: &[String], fence: bool) -> Vec<String> {
     let all = lessons(session);
     let edits = std::fs::read_to_string(edits_file(session)).unwrap_or_default();
     let input = json!({"session_id": session, "cwd": cwd});
@@ -2032,7 +2036,7 @@ pub(crate) fn commit_asks(session: &str, cwd: &str, ids: &[String]) -> Vec<Strin
         for (check, ids) in taken {
             let members: Vec<&conscience::Challenge> = ids.iter().filter_map(|i| all.iter().find(|c| &c.id == i)).collect();
             let said = proposal_of(&edits, check).unwrap_or_default();
-            let chars = conscience::render_late(&members, &one_line(said, LATE_EXCERPT)).len();
+            let chars = conscience::render_late_for(&members, &one_line(said, LATE_EXCERPT), fence).len();
             mark_late(session, &input, check, &members, said, WAKE_EVENT, chars);
             out.extend(members.iter().map(|c| c.id.clone()));
         }
@@ -2113,7 +2117,7 @@ type Drop<'a> = (&'a str, &'static str, &'static str, &'static str);
 /// The waiting graded lessons, once (`queued_file`): the asks a check queued (`ASK_NEXT`) unless done
 /// (`done_in`, the definition its check's pool used), handed over all and first and marked and recorded
 /// as asks on channel live (`record_asked`), a detached check's as questions about the turn it judged
-/// (`PROPOSAL`, conscience.rs `render_late`, that message the work before them in the .edits file, as
+/// (`PROPOSAL`, conscience.rs `render_late_for`, that message the work before them in the .edits file, as
 /// before a block), a live check's from before 0.7.6 with the free lessons; the free lessons not asked or handed over in
 /// the session yet (`had_in`), those in place of a question (`INSTEAD_NEXT`, `LEGACY_INSTEAD`) all and next, the
 /// others as many as one early delivery fits beside them (`conscience::render_owing`); and last the
@@ -2200,7 +2204,7 @@ fn queued(so_far: &SoFar, hook_event: &str, session: &str, input: &Value) -> Opt
     for (check, ids) in by_check(&late) {
         let members: Vec<&conscience::Challenge> = ids.iter().filter_map(|i| late.iter().find(|(c, _)| c.id == *i).map(|(c, _)| *c)).collect();
         let said = proposal_of(&edits, check).unwrap_or_default();
-        let text = conscience::render_late(&members, &one_line(said, LATE_EXCERPT));
+        let text = conscience::render_late_for(&members, &one_line(said, LATE_EXCERPT), so_far.h.caps().declaration_fence);
         mark_late(session, input, check, &members, said, hook_event, text.len());
         so_far.late.borrow_mut().extend(ids.iter().map(|id| lesson_wake_id(check, id)));
         parts.push(text);
@@ -3438,7 +3442,7 @@ fn on_stop(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
     }
     let second_round = input.get("stop_hook_active").and_then(Value::as_bool) == Some(true);
     if std::env::var("BORG_CRITIC").as_deref() == Ok("generic") {
-        return (!second_round).then(|| json!({"decision": "block", "reason": conscience::GENERIC}));
+        return (!second_round).then(|| harness::block(conscience::GENERIC.to_string()));
     }
     let (all, withheld) = loaded(session);
     let judged = judged(&all, withheld);
@@ -3609,7 +3613,7 @@ fn stop_detached(
 /// A stop that asks nothing: the queen's question (queen.rs `stop`), when it has one.
 fn queen_at_stop(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
     let prompts = std::fs::read_to_string(prompts_file(session)).unwrap_or_default();
-    crate::queen::stop(session, input, &|| harness::plan(h.caps(), input), &prompts, &[])
+    crate::queen::stop(session, input, &|| harness::plan(h.caps(), input), &prompts, &[], h.caps().declaration_fence)
 }
 
 /// A stop the free gate (or an empty pool) skipped: `#borg-skip <why>`, its stat, the queen's question.
@@ -3933,13 +3937,14 @@ fn stop_ask(h: &dyn Harness, session: &str, input: &Value, mut lessons: Vec<&con
     // L4 (queen.rs): a rare, budgeted question to the engineer when the conscience had nothing
     // or its lessons contradict each other (its block then carries the lessons too).
     let prompts = std::fs::read_to_string(prompts_file(session)).unwrap_or_default();
-    let queen = crate::queen::stop(session, input, &|| harness::plan(h.caps(), input), &prompts, &lessons);
+    let fence = h.caps().declaration_fence;
+    let queen = crate::queen::stop(session, input, &|| harness::plan(h.caps(), input), &prompts, &lessons, fence);
     if lessons.is_empty() {
         return queen;
     }
     record_asked(session, input, &lessons, "stop", check);
-    let out = queen.or_else(|| Some(json!({"decision": "block", "reason": conscience::render(&lessons)})));
-    let chars = out.as_ref().and_then(|o| o["reason"].as_str()).map_or(0, str::len);
+    let out = queen.or_else(|| Some(harness::block(conscience::render_for(&lessons, fence))));
+    let chars = out.as_ref().and_then(harness::continues).map_or(0, str::len);
     log_cost(session, &format!("block questions={} chars={chars}", lessons.len()));
     stat(session, input, crate::stats::BLOCK, |e| {
         e.n = lessons.len() as u64;
@@ -4029,6 +4034,9 @@ pub fn main(name: &str, event: &str) {
     // A listening session's stop holds its wakes off until its answer is out (listen.rs).
     let stopping = crate::listen::stopping(&home, event, session, now);
     let out = crate::steer::around(&home, event, &input, started, now, || crate::expert_route::checkpoint(h, event, &input, || dispatch(h, event, &input)));
+    // A stop that continues the turn, whoever answered it, in the harness's own shape, before anything
+    // reads it (harness.rs `continue_stop`).
+    let out = out.map(|o| continued(h, event, &input, o));
     // A listening session's stop starts its waiter, or asks for it (listen.rs).
     let out = crate::listen::after_stop(&home, h, stopping.as_ref(), &input, out);
     // An adapter that asked learns its wait budgets from the answer (harness.rs `Budgets`).
@@ -4039,6 +4047,16 @@ pub fn main(name: &str, event: &str) {
     if let Some(out) = crate::msg::deliver(&home, h.caps(), event, &input, started, now, out) {
         println!("{}", for_harness(h, out));
     }
+}
+
+/// A stop answer `out` that continues the turn ([`harness::continues`]) as `h` answers one
+/// ([`Harness::continue_stop`]); any other answer, and any other event's, as it is. Every writer's
+/// continuation is the canonical block alone (`{"decision", "reason"}`: the conscience's, the queen's,
+/// the experts', `BORG_CRITIC`'s), so its text is all it carries.
+fn continued(h: &dyn Harness, event: &str, input: &Value, out: Value) -> Value {
+    let text = (event == "stop").then(|| harness::continues(&out)).flatten().map(str::to_string);
+    let Some(text) = text else { return out };
+    h.continue_stop(text, input)
 }
 
 /// The answer as `h` reads it: `"shown_ids"` (which messages it showed) is for an adapter, which drops a
@@ -4056,6 +4074,33 @@ fn for_harness(h: &dyn Harness, mut out: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop's continuation, whoever wrote it, leaves the hook in the harness's shape: Codex, omp and
+    /// opencode get the block byte for byte (their adapters read `decision`), Claude Code from 2.1.163
+    /// the Stop's additionalContext; an answer that lets the turn end passes as it is.
+    #[test]
+    fn a_stop_continuation_leaves_in_its_harnesss_shape_and_nothing_else_changes() {
+        let dir = std::env::temp_dir().join(format!("borg-hook-continued-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = dir.join("t.jsonl");
+        std::fs::write(&t, format!("{}\n", json!({"type": "assistant", "version": "2.1.350", "message": {"content": []}}))).unwrap();
+        let input = json!({"session_id": "s", "transcript_path": t, "stop_hook_active": false});
+        let block = harness::block(conscience::GENERIC.to_string());
+        let text = block.to_string();
+        for name in ["codex", "omp", "opencode"] {
+            let out = continued(harness::by_name(name).unwrap(), "stop", &input, block.clone());
+            assert_eq!(out.to_string(), text, "{name}: byte for byte");
+        }
+        let claude = continued(harness::by_name("claude").unwrap(), "stop", &input, block.clone());
+        assert_eq!(claude, json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": conscience::GENERIC}}));
+        assert_eq!(continued(harness::by_name("claude").unwrap(), "stop", &input, claude.clone()), claude, "shaped once or twice, the same");
+        let prompt_block = continued(harness::by_name("claude").unwrap(), "prompt", &input, block.clone());
+        assert_eq!(prompt_block.to_string(), text, "a prompt's block is no stop's");
+        for ends in [json!({}), json!({"listen": true}), json!({"continue": false, "stopReason": "paused"})] {
+            assert_eq!(continued(harness::by_name("claude").unwrap(), "stop", &input, ends.clone()), ends);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The shortlist without vectors: `ranked`'s top `SHORTLIST` (vectors.rs `extended` with none).
     fn top<'c>(ranked: &[(f64, &'c conscience::Challenge)]) -> Vec<&'c conscience::Challenge> {
@@ -4332,10 +4377,10 @@ mod tests {
         assert_eq!(proposal_of(edits, "0123456789"), None, "a whole id only");
         assert_eq!(proposal_of(edits, ""), None, "a line of an older binary has no check");
         let l = conscience::Challenge { id: "L1".into(), question: "Is the budget drained?".into(), ..Default::default() };
-        let text = conscience::render_late(&[&l], &one_line("I drop\n the token.", LATE_EXCERPT));
+        let text = conscience::render_late_for(&[&l], &one_line("I drop\n the token.", LATE_EXCERPT), false);
         assert!(text.contains("your turn that ended with \"I drop the token.…\"") && text.contains("1. [L1] Is the budget drained?"), "{text}");
         assert!(text.contains("`<id>: applies`") && text.contains("already settled"), "{text}");
-        assert!(conscience::render_late(&[&l], "").contains("After your last turn"));
+        assert!(conscience::render_late_for(&[&l], "", false).contains("After your last turn"));
     }
 
     #[test]

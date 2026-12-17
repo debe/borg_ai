@@ -13,7 +13,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use borg::select::{policy, summary};
-use common::{answer, borg, setup, state};
+use common::{answer, borg, no_round, round, setup, state};
 use serde_json::{Value, json};
 
 const PROMPT: &str = "Tidy the budget handling of the Orion net";
@@ -73,7 +73,7 @@ fn a_learned_check_whose_record_cannot_reach_its_gate_takes_the_fixed_rule() {
     let root = setup("decide-recorded");
     fitted(&store(&root).join("lessons.jsonl"));
     let out = learned_stop(&root, "r1", &[("BORG_LEARN", "on")]);
-    assert!(out.contains("block") && out.contains("[Mdrain]"), "asked, not handed over: {out}");
+    assert!(round(&out).is_some_and(|r| r.contains("[Mdrain]")), "asked, not handed over: {out}");
     assert_eq!(selected(&root, "r1"), format!("policy=learned source={}", policy::EVIDENCE));
     let g = graded(&store(&root).join("outcomes.jsonl"));
     assert_eq!((g.len(), g[0]["chosen"].clone(), g[0]["reason"].clone()), (1, json!(["Mdrain"]), Value::Null), "{g:?}");
@@ -85,7 +85,7 @@ fn a_learned_check_whose_record_cannot_reach_its_gate_takes_the_fixed_rule() {
     fitted(&store(&root).join("lessons.jsonl"));
     let out = learned_stop(&root, "o1", &[("BORG_LEARN", "off")]);
     assert_eq!(selected(&root, "o1"), "policy=fixed source=fixed");
-    assert!(!out.contains("block"), "handed over: {out}");
+    assert!(no_round(&out), "handed over: {out}");
     assert!(state(&root, "o1", "queued").starts_with("Mdrain @"), "handed over free: {}", state(&root, "o1", "queued"));
     assert!(graded(&store(&root).join("outcomes.jsonl")).is_empty());
     let _ = std::fs::remove_dir_all(&root);
@@ -99,7 +99,7 @@ fn a_learned_check_whose_record_cannot_reach_its_gate_takes_the_fixed_rule() {
     fitted(&copy);
     let out = learned_stop(&root, "e1", &[("BORG_LEARN", "on"), ("BORG_CONSCIENCE", copy.to_str().unwrap())]);
     assert_eq!(selected(&root, "e1"), "policy=fixed source=fixed");
-    assert!(!out.contains("block"), "handed over: {out}");
+    assert!(no_round(&out), "handed over: {out}");
     let g = graded(&store(&root).join("outcomes.jsonl"));
     assert_eq!((g.len(), g[0]["policy"].clone(), g[0]["reason"].clone()), (1, json!("fixed"), json!("unrecorded")), "{g:?}");
     assert!(graded(&copy.with_file_name("outcomes.jsonl")).is_empty(), "the other store's log is as it was");

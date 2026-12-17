@@ -76,6 +76,9 @@ impl Harness for Codex {
             session_env: Some("CODEX_THREAD_ID"),
             pid_env: None,
             drone_wake: DroneWake::Queue,
+            // Its TUI has no display-only hook.
+            answer_fold: super::AnswerFold::None,
+            declaration_fence: false,
         }
     }
 

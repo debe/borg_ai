@@ -387,7 +387,7 @@ impl Replay {
         if let Some(reason) = crate::veto::enabled().then(|| crate::veto::reason_in(t)).flatten() {
             self.denied = None;
             let mut f = self.found(ms, "", None, reason);
-            f.episode.id = format!("no-{}", f.episode.id);
+            f.episode.id = crate::veto::episode_id(&self.session, ms);
             f.episode.kind = crate::veto::KIND.into();
             self.out.push(f);
             return;

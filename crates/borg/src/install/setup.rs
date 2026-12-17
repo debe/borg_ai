@@ -5,9 +5,9 @@
 //!
 //! Steps, each saying what it will do: what is here (harness CLIs, the model CLI, git identity, an
 //! existing config), the collectives (setup/collectives.rs: personal, team or company, off paths), the
-//! wiring (`install::plan`: hooks or adapter, and the `borg` skill). Then one plan: the config diff, the
-//! mesh command, the vector model, the wiring diff, and nothing is written before the engineer confirms
-//! it. After that (setup/steps.rs): the config, with a backup (setup/config.rs: an existing one is only
+//! wiring (`install::plan`: hooks or adapter, the adapter's parts, and the `borg` skill). Then one plan:
+//! the config diff, the mesh command, the vector model, the wiring (a diff of the engineer's files, one
+//! line per file of borg's own, install/own.rs), and nothing is written before the engineer confirms it. After that (setup/steps.rs): the config, with a backup (setup/config.rs: an existing one is only
 //! ever extended); `borg mesh init` or `join`; the vector model and indexes, on by default (a failure is a
 //! WARN, never the end of setup); the wiring; an optional import; borg's background services (service.rs,
 //! not under `--home`); `borg doctor`.
@@ -25,6 +25,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use crate::harness::{self, Harness, Level};
+use crate::install::own::Own;
 use crate::install::{self, Action, Change, Targets};
 use crate::{collective, learn, runner};
 use collectives::Mesh;
@@ -160,7 +161,7 @@ struct Plan {
 }
 
 fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, SetupError> {
-    let t = o.home.as_deref().map_or_else(Targets::from_env, |h| Targets::under(Path::new(h)));
+    let t = o.home.as_deref().map_or_else(Targets::from_env, |h| Targets::under(Path::new(h)).probing());
     ask.heading("1. What is here");
     let found = detect(&t);
     ask.heading("2. Collectives");
@@ -179,12 +180,20 @@ fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, SetupError> {
         println!("nothing written");
         return Ok(0);
     }
-    let stamp = format!("{}Z", install::utc(learn::now_ms()));
     let mut warns = Vec::new();
+    let (code, mesh, services) = carry_out(o, &plan, &t, ask, &mut warns);
+    ask.heading("5. Check");
+    Ok(verify(o, &warns, mesh, services).max(code))
+}
+
+/// Once the engineer confirmed `plan`: the config first, then the rest ([`act`]) and the services. The
+/// exit code, the mesh command that finished, and whether the services run.
+fn carry_out<'p>(o: &Opts, plan: &'p Plan, t: &Targets, ask: &mut Prompt, warns: &mut Vec<String>) -> (i32, Option<&'p Mesh>, bool) {
+    let stamp = format!("{}Z", install::utc(learn::now_ms()));
     // Wiring without the config would put every repo into the implicit `default` team collective.
-    let (code, mesh, services) = match plan.config.as_ref().map_or(0, |c| steps::config(c, &stamp)) {
+    match plan.config.as_ref().map_or(0, |c| steps::config(c, &stamp)) {
         0 => {
-            let (code, mesh) = act(o, &plan, ask, &stamp, &mut warns);
+            let (code, mesh) = act(o, plan, t, ask, &stamp, warns);
             // Borg's background services (service.rs): a mesh daemon per team collective, and borg web.
             // Not under `--home`, a sandbox no service manager serves; not after `borg service remove`.
             (code, mesh, plan.services && crate::service::auto())
@@ -196,18 +205,16 @@ fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, SetupError> {
             );
             (code, None, false)
         }
-    };
-    ask.heading("5. Check");
-    Ok(verify(o, &warns, mesh, services).max(code))
+    }
 }
 
 /// After the config is written: the mesh command, the vectors, the wiring, the import. The exit code (1
 /// for a failed mesh command or write) and the mesh command that finished.
-fn act<'p>(o: &Opts, plan: &'p Plan, ask: &mut Prompt, stamp: &str, warns: &mut Vec<String>) -> (i32, Option<&'p Mesh>) {
+fn act<'p>(o: &Opts, plan: &'p Plan, t: &Targets, ask: &mut Prompt, stamp: &str, warns: &mut Vec<String>) -> (i32, Option<&'p Mesh>) {
     let mesh = plan.mesh.as_ref().filter(|m| steps::mesh(m, plan.services, ask, warns));
     let failed = i32::from(plan.mesh.is_some() && mesh.is_none());
     steps::vectors(o.no_vectors, ask, warns);
-    let code = steps::wire(&plan.wiring, stamp).max(failed);
+    let code = steps::wire(&plan.wiring, t, stamp).max(failed);
     steps::import(ask);
     (code, mesh)
 }
@@ -272,7 +279,7 @@ fn pick(answer: &str) -> Result<Vec<&'static dyn Harness>, SetupError> {
     Ok(out)
 }
 
-/// Step 3: each harness's install plan (hooks or adapter, and the skill); its notes printed now.
+/// Step 3: each harness's install plan (hooks or adapter, its parts, and the skill); its notes printed now.
 fn wiring(hs: &[&'static dyn Harness], t: &Targets) -> Result<Vec<Wire>, SetupError> {
     let bin = install::bin();
     let mut out = Vec::new();
@@ -290,19 +297,13 @@ fn wiring(hs: &[&'static dyn Harness], t: &Targets) -> Result<Vec<Wire>, SetupEr
     Ok(out)
 }
 
-/// Prints the plan; whether there is anything to do. Files that are borg's own text (the skill's, a new
-/// adapter) get one line each, not their diff (`borg install` shows it); the engineer's files get a diff.
+/// Prints the plan; whether there is anything to do. Each harness's changes as [`shown`].
 fn show(p: &Plan, t: &Targets) -> bool {
     p.config.iter().for_each(|c| print!("{}", install::diff(&c.path, c.before.as_deref(), c.after.as_deref())));
     for (h, changes) in &p.wiring {
-        let skill = t.skill_dir(*h);
+        let own = t.own(*h);
         for c in changes {
-            if own(*h, c, skill.as_deref()) {
-                let n = c.after.as_deref().map_or(0, |a| a.lines().count());
-                println!("{}: {} ({n} lines of borg's own; `borg install {}` shows them)", h.name(), c.path.display(), h.name());
-            } else {
-                print!("{}", install::diff(&c.path, c.before.as_deref(), c.after.as_deref()));
-            }
+            print!("{}", shown(*h, c, &own));
         }
     }
     if let Some(m) = &p.mesh {
@@ -323,9 +324,16 @@ fn services_pending(checks: &[(Level, String)]) -> bool {
     checks.iter().any(|(l, _)| *l != Level::Ok)
 }
 
-/// Whether `c` writes borg's own compiled-in text: a skill file, or an adapter where there was none.
-fn own(h: &dyn Harness, c: &Change, skill: Option<&Path>) -> bool {
-    skill.is_some_and(|d| c.path.starts_with(d)) || (c.before.is_none() && c.after.as_deref() == Some(h.wiring().adapter()))
+/// One change of `h`'s in the plan: borg's own text (its skill's files, a new adapter or adapter part,
+/// one of those taken out: `Own::covers`, the list `borg install` tidies by too) as one line, not its diff
+/// (`borg install` shows it); a file of the engineer's as its diff.
+fn shown(h: &dyn Harness, c: &Change, own: &Own) -> String {
+    let name = h.name();
+    match c.after.as_deref() {
+        _ if !own.covers(c) => install::diff(&c.path, c.before.as_deref(), c.after.as_deref()),
+        Some(a) => format!("{name}: {} ({} lines of borg's own; `borg install {name}` shows them)\n", c.path.display(), a.lines().count()),
+        None => format!("{name}: remove {} (borg's own)\n", c.path.display()),
+    }
 }
 
 /// Step 5: `borg doctor`, the WARNs of the steps above, what to do next (`services`: whether the mesh

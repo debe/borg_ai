@@ -9,9 +9,11 @@
 #
 # Passes when the plugin loaded, the prompt, a successful and a failed tool call reached borg, a lesson
 # waiting in the session's queue reached the LLM right after the tool results (a steer, the tool call's
-# context channel), the conscience's question went back into the session (the mock LLM saw it) exactly once and its echo
-# carried the borg marker, a queen question reached the LLM through a hidden synthetic input, and
-# deleting the session ended it. Then it reports, without failing,
+# context channel), the conscience's question went back into the session as a synthetic input whose
+# screen row is its label (`borg: N questions on your last turn`): the mock LLM saw its text exactly once
+# and the label never, and no echo was counted. A queen question reached the LLM through a hidden
+# synthetic input, the TUI plugin's directory beside borg.ts (borg install lays it out on 2.4.0 and
+# later; placed here on any 2.x) failed no plugin load, and deleting the session ended it. Then it reports, without failing,
 # whether a second session gets `end` when the server shuts down normally (setup's cleanup).
 # A spy plugin logs every bus event the plugins see to events-v2.log, for comparing with borg.ts.
 set -euo pipefail
@@ -20,7 +22,9 @@ repo=$(cd "$here/../../.." && pwd)
 tmp=$(mktemp -d)
 port=${PORT:-18241} sport=${SERVER_PORT:-18242}
 url=http://127.0.0.1:$sport
-trap 'kill $mock ${server:-} 2>/dev/null || true' EXIT
+# shellcheck source-path=SCRIPTDIR source=server.sh
+. "$here/server.sh"
+trap 'kill ${mock:-} 2>/dev/null; stop_server 3' EXIT
 
 export HOME=$tmp/home XDG_CONFIG_HOME=$tmp/config XDG_DATA_HOME=$tmp/data XDG_CACHE_HOME=$tmp/cache XDG_STATE_HOME=$tmp/state TMPDIR=$tmp/tmp
 borg=${BORG_BIN:-$repo/target/debug/borg}
@@ -55,6 +59,9 @@ printf '%s' "\$in" | exec "$borg" "\$@"
 EOF
 chmod +x "$BORG_BIN"
 cp "$here/../borg.ts" "$cfg/plugins/borg.ts"
+# The TUI plugin's directory as borg install lays it out on opencode 2.4.0 and later (placed here on any
+# 2.x): the server must load nothing from it.
+mkdir -p "$cfg/plugins/borg-tui" && cp "$here/../tui/tui.tsx" "$cfg/plugins/borg-tui/tui.tsx"
 # The spy: every bus event and every prompt (with its metadata), as the v2 plugin API hands them over.
 cat > "$cfg/plugins/spy.ts" <<'EOF'
 import { appendFileSync } from "node:fs"
@@ -108,6 +115,32 @@ for line in open(sys.argv[1]):
 sys.exit(1)' "$tmp/llm.jsonl"
 }
 
+# The first session's stop questions went in as one synthetic input labelled with their count (the row
+# opencode draws), whose text, not its label, reached the LLM.
+labelled() {
+  python3 -I -c '
+import json, re, sys
+rows = []
+for line in open(sys.argv[1]):
+    parts = line.split(" ", 2)
+    if len(parts) == 3 and parts[1] == "event" and "session.inbox.enqueued" in parts[2]:
+        data = json.loads(parts[2])["data"]
+        item, p = data["item"], data["item"].get("payload", {})
+        if data.get("sessionID") == sys.argv[3] and item.get("type") == "synthetic" and "TOCTOU-safe" in p.get("text", ""):
+            rows.append(p)
+if len(rows) != 1:
+    sys.exit(f"{len(rows)} synthetic inputs carry the questions, not 1")
+# One per distinct lesson id in the brackets of the numbered lines, as the adapter counts (a disagreement names two).
+n = len({i for m in re.finditer(r"^\d+\. \[([^\]\n]+)\] ", rows[0]["text"], re.M) for i in m.group(1).split(", ")})
+want = "borg: %d question%s on your last turn" % (n, "" if n == 1 else "s")
+got = (rows[0].get("description"), rows[0].get("metadata"))
+if got != (want, {"borg": True}):
+    sys.exit("label and metadata %r, not %r" % (got, want))
+llm = open(sys.argv[2]).read()
+if "on your last turn" in llm:
+    sys.exit("the label reached the LLM")' "$SPY_LOG" "$tmp/llm.jsonl" "$sid"
+}
+
 python3 "$here/mock_llm.py" "$port" "$tmp/llm.jsonl" "$tmp/work" &
 mock=$!
 sleep 0.5
@@ -115,8 +148,7 @@ sleep 0.5
 oc=${OPENCODE:-opencode}
 cd "$tmp/work" && git init -q . && echo "fn deliver() {}" > relay.rs
 # A private, long-lived server: the turn that answers borg's questions runs after `run` returned.
-"$oc" serve --port "$sport" --print-logs --log-level info > "$tmp/serve.out" 2>&1 &
-server=$!
+serve "$tmp/serve.out" "$oc" serve --port "$sport" --print-logs --log-level info
 for _ in $(seq 150); do grep -q "listening" "$tmp/serve.out" && break; sleep 0.2; done
 grep -q "listening" "$tmp/serve.out" || { cat "$tmp/serve.out"; echo "server did not start"; exit 1; }
 
@@ -146,10 +178,7 @@ before=$(grep -c "^prompt " "$tmp/events.log" || true)
 timeout 120 "$oc" run --server "$url" "Rename deliver in relay.rs" > "$tmp/run2.out" 2>&1 || echo "second opencode run exited $?"
 settle
 sid2=$(grep "^prompt " "$tmp/events.log" | sed -n "$((before + 1))p" | grep -o '"session_id":"[^"]*"' | cut -d'"' -f4)
-kill -TERM "$server"
-for _ in $(seq 100); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
-kill -0 "$server" 2>/dev/null && { echo "server still up 10 s after SIGTERM, killing"; kill -KILL "$server"; }
-wait "$server" 2>/dev/null || true
+stop_server 10
 sleep 1 # a borg call started by the cleanup may still be writing
 
 echo "--- hook events:"; cut -c1-300 "$tmp/events.log"
@@ -174,10 +203,11 @@ grep -q "Fix the AtomicBoolean race in relay.rs" "$BORG_STATE"/*.ctx || fail "pr
 grep -q "^post_tool " "$tmp/events.log" || fail "no post_tool"
 grep -q "^post_tool_failure " "$tmp/events.log" || fail "no post_tool_failure"
 grep -q "relay.rs" "$BORG_STATE"/*.ctx || fail "tool input did not reach borg"
-grep -q "#borg-asked toctou" "$BORG_STATE"/*.ctx || fail "the conscience did not ask"
+grep -Eq '^#borg-asked (.*[, ])?toctou([, ]|$)' "$BORG_STATE"/*.ctx || fail "the conscience did not ask"
 [ "$asked" = 1 ] || fail "the mock LLM saw the question $asked times, not once"
-# The echo of our questions came back carrying the borg metadata marker.
-! grep -q "taken as their echo" "$tmp/adapter.log" || fail "the echo came back unmarked"
+labelled || fail "the questions' synthetic input is not labelled as their count, or its label reached the LLM"
+# A synthetic input runs no prompt hook: no prompt was taken for borg's echo.
+! grep -q "taken as its echo" "$tmp/adapter.log" || fail "a prompt was taken for borg's echo"
 grep -q "borg's prompt context added" "$tmp/adapter.log" || fail "borg's prompt context was not added"
 [ "$queen" -ge 1 ] || fail "the queen question never reached the LLM"
 grep -q "^end .*\"$sid\"" "$tmp/events.log" || fail "deleting the session sent no end"

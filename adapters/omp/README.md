@@ -1,6 +1,6 @@
 # borg for omp (oh-my-pi)
 
-`borg.ts` is an omp extension. It turns omp's events into `borg hook omp <event>` calls and hands borg's answer back to omp. Tested against omp 18.8.5, 18.10.4 and 18.15.0; a tool call's context needs 18.4.4 or newer.
+`borg.ts` is an omp extension. It turns omp's events into `borg hook omp <event>` calls and hands borg's answer back to omp. Tested against omp 18.8.5, 18.10.4, 18.15.0 and 19.7.0; a tool call's context needs 18.4.4 or newer.
 
 | omp event | borg event | Notes |
 |---|---|---|
@@ -20,6 +20,20 @@
 An omp denial carries no words: the approval dialog only offers Approve and Deny. borg remembers the denied call, and the engineer's next prompt becomes the correction (`learn::denied`). omp, unlike Claude, lets the model carry on after a denial, so the wait ends at the next successful tool call or at the end of the session. A plan refined with "Refine plan" arrives as an ordinary prompt.
 
 omp writes no Claude transcript, so the work so far that a free hand-over records as its evidence is the turn's tool calls and edits, not the drone's prose.
+
+**On screen.** The extension folds borg's text on omp's screen; the model's text and what borg learns stay as they are, and the session file keeps the wake card as sent, with its ids in `details` (display data omp never sends to the model). Each part is registered only where omp has its API, and each falls back to omp's own drawing:
+
+| What | How it shows | Needs |
+|---|---|---|
+| A wake card (`borg-listen`) | One dim row, `◈ borg: 2 messages  (ctrl+o)`, counted from the ids the wake names (the extension puts them in the card's `details`, which omp never sends to the model), never from its text. A detached check's questions count one per `L@<check>:<lesson>` id: `◈ borg: 1 message and 2 questions  (ctrl+o)`, or `◈ borg: 2 questions  (ctrl+o)` alone; a wake from an older waiter, which names no ids, is `◈ borg: messages`. A card without the ids (one an older extension sent) shows its first line. Ctrl+O shows the whole card. | `registerMessageRenderer`, no setting |
+| The agent's declaration lines (`<id>: applies` or `skip`) | Each run of them becomes one line, `borg · 3 answered (1 applies)`, by the same grammar as Claude Code's fold (`crates/borg/tests/fixtures/declarations.txt`). While the reply streams, its last line is drawn as it is. | omp 18.14.0 or newer, and omp's setting `extensionRenderers.assistantText` |
+| A tool call borg refused (a pause, a taken hand-off) | One row, `borg refused bash: This session is paused by …`. Ctrl+O shows the whole card. | omp 18.17.0 or newer, and omp's setting `extensionRenderers.transcriptPresenters` |
+| The footer | `borg · listening · 1 message waiting · 3 read`: whether the session listens, the messages its held wakes name, and the messages borg's answers showed the model. Messages only: borg's questions, and the question ids a wake names beside its messages (`L@<check>:<lesson>`), are not counted. | omp's UI (`ctx.hasUI`) |
+
+Both settings are off by default, and an extension cannot switch them on: `omp config set extensionRenderers.assistantText true` and `omp config set extensionRenderers.transcriptPresenters true` do. `borg doctor` says which ones are on, as `omp config get` answers for the agent dir the adapter is installed in. Limits:
+
+- Ctrl+O does not bring the folded declaration lines back; the session file and omp's exports keep them.
+- A refused call from before omp restarted (`omp -c`) shows its full card: the extension remembers only the calls it refused itself.
 
 The extension fails open. If the borg binary is missing, crashes, times out or prints something it cannot read, the extension does nothing. It looks for borg in `$BORG_BIN`, then on `PATH`.
 
@@ -62,6 +76,8 @@ note only inside that collective.
 ```sh
 cargo build -p borg-ai
 node --test adapters/omp/borg.test.ts   # contract test: omp-shaped events -> adapter -> real `borg hook omp`
+node --test adapters/conformance/declarations.test.ts   # the adapter's copy of the declaration fold is the reference's
+node --test adapters/conformance/wake.test.ts   # the adapter's copy of the wake row's count is the reference's
 node --test adapters/conformance/conformance.test.ts   # the installed adapter through the harness conformance scenario
 adapters/omp/smoke/smoke.sh < /dev/null # one real headless omp run (temp HOME and agent dir, local mock model, no tokens)
 ```

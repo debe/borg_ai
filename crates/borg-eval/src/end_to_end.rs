@@ -465,8 +465,9 @@ fn hook_events(stream: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The drone's last text before a hook first blocked it (its plan before the conscience asked);
-/// empty if no hook blocked.
+/// The drone's last text before a hook first continued its turn (its plan before the conscience asked):
+/// a Stop hook's answer that `borg::harness::continues` reads as the turn's round, in either shape;
+/// empty if no hook did.
 pub(crate) fn text_before_block(stream: &str) -> String {
     let mut last = String::new();
     for v in stream.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
@@ -477,11 +478,16 @@ pub(crate) fn text_before_block(stream: &str) -> String {
                 last = t.join("\n");
             }
         }
-        if v["subtype"] == "hook_response" && v["output"].as_str().is_some_and(|o| o.contains("\"block\"")) {
+        if v["subtype"] == "hook_response" && v["output"].as_str().is_some_and(continues) {
             return last;
         }
     }
     String::new()
+}
+
+/// Whether a hook's printed answer continues the turn (`borg::harness::continues`); not JSON: no.
+fn continues(output: &str) -> bool {
+    serde_json::from_str::<Value>(output).is_ok_and(|v| borg::harness::continues(&v).is_some())
 }
 
 /// Milliseconds from each hook's `hook_started` to its `hook_response`, by event, from timed lines.
@@ -1099,6 +1105,13 @@ mod tests {
         let stream = [a("draft"), a("plan v1"), hook(""), hook(r#"{"decision":"block","reason":"Before you finish"}"#), a("plan v2")].join("\n");
         assert_eq!(text_before_block(&stream), "plan v1");
         assert_eq!(text_before_block(&[a("x"), hook("")].join("\n")), "");
+        // Claude Code 2.1.163 and later: the same round through the Stop's additionalContext.
+        let quiet = json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "Before you finish"}}).to_string();
+        assert_eq!(text_before_block(&[a("plan v1"), hook(&quiet), a("plan v2")].join("\n")), "plan v1");
+        // An answer that lets the turn end, or a mention of a block in plain text, is no round.
+        for ends in [r#"{"listen":true}"#, "the word \"block\" in a message", r#"{"systemMessage":"\"block\""}"#] {
+            assert_eq!(text_before_block(&[a("x"), hook(ends), a("y")].join("\n")), "", "{ends}");
+        }
     }
 
     #[test]

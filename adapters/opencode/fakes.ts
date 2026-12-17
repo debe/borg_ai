@@ -26,12 +26,14 @@ export function fakeClient(assistantText: () => string, last: () => { info?: obj
 }
 
 /** A stand-in for opencode 2's plugin context: registered hooks, an event stream the test feeds,
- *  the session's active context and a record of prompts sent back. `emit` resolves once the plugin
+ *  the session's active context and a record of prompts and synthetic inputs sent in (`asks`: those
+ *  with a `description`, the rows borg's questions and wakes show as). `emit` resolves once the plugin
  *  has handled the event (it asks the stream for the next one). */
 export function fakeCtx(assistantText: () => string, directory = "/work/repo") {
   const hooks: Record<string, (e: any) => any> = {}
   const prompts: any[] = []
   const synthetics: any[] = []
+  const asks: any[] = []
   const queue: any[] = []
   let deliver: ((r: IteratorResult<any>) => void) | null = null
   let handled: (() => void) | null = null
@@ -53,6 +55,7 @@ export function fakeCtx(assistantText: () => string, directory = "/work/repo") {
       },
       synthetic: async (input: any) => {
         synthetics.push(input)
+        if (input.description !== undefined) asks.push(input)
       },
     },
     tool: { hook: register("tool") },
@@ -87,5 +90,5 @@ export function fakeCtx(assistantText: () => string, directory = "/work/repo") {
         d({ value: event, done: false })
       } else queue.push(event)
     })
-  return { ctx, hooks, prompts, synthetics, emit, closed: () => closed }
+  return { ctx, hooks, prompts, synthetics, asks, emit, closed: () => closed }
 }

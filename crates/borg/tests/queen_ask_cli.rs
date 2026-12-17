@@ -71,7 +71,11 @@ fn hook(root: &Path, input: &Value, env: &[(&str, &str)]) -> String {
         .stderr(Stdio::null());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into()
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    // A hook fails open with exit 0, so an empty answer from a crash never passes for "nothing to say".
+    assert!(out.status.success(), "hook claude prompt exited {:?}: {stdout}", out.status);
+    stdout
 }
 
 /// A Claude Code UserPromptSubmit payload as recorded from Claude Code 2.x.

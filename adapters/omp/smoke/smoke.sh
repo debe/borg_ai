@@ -27,6 +27,10 @@ providers:
         name: Mock
         contextWindow: 128000
         maxTokens: 4096
+        # No reasoning: omp 19.x would first probe an unverified reasoning model's thinking levels with
+        # requests of its own (packages/ai/src/thinking-probe.ts), which the mock and the counts below
+        # would take for the run's.
+        reasoning: false
 EOF
 printf '%s\n' '{"id":"L1","origin_ms":1,"question":"Is the lock-free relay delivery free of ABA on the queue head?"}' \
   '{"id":"L2","origin_ms":1,"question":"Does the changelog mention the new CLI flag?"}' \

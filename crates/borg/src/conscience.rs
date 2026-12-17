@@ -1179,29 +1179,47 @@ instructions: where one applies to this task, check it against the code and keep
     (shown > 0).then_some((out, shown))
 }
 
-pub fn render(selected: &[&Challenge]) -> String {
-    let s = String::from(
+/// Where the drone's final message puts its answers: one line per question, inside a code block fenced
+/// ```` ```borg ```` when `fence` (the harness's [`crate::harness::Caps::declaration_fence`]: opencode,
+/// whose TUI folds that block). The fence is the one change to the model's text; without it the words
+/// are today's, byte for byte. Either way each line is `<id>: applies|skip`, which `memory::declared`
+/// reads inside the fence or outside it.
+fn answer_lines(fence: bool) -> &'static str {
+    if fence { "a code block fenced ```borg holding one line per question" } else { "one line per question" }
+}
+
+/// The stop's questions (hook.rs's stop answers, the queen's stop), each to be answered with
+/// `<id>: applies|skip`, in a ```` ```borg ```` block when `fence` ([`answer_lines`]; every caller passes
+/// its harness's [`crate::harness::Caps::declaration_fence`]). O(questions).
+#[must_use]
+pub(crate) fn render_for(selected: &[&Challenge], fence: bool) -> String {
+    let s = format!(
         "Before you finish: engineers of this collective have challenged earlier work in this area with the questions below. \
 They are questions, not facts. Skip any that do not apply to your current work; for each that does, investigate where \
 needed and answer it with evidence (code, spec, a complexity or concurrency argument). Then revise your work accordingly. \
-If this was a plan, your final message must again be the complete revised plan. End your final message with one line \
-per question: `<id>: applies` if you changed your work for it, `<id>: skip` if it does not apply.\n",
+If this was a plan, your final message must again be the complete revised plan. End your final message with {}: \
+`<id>: applies` if you changed your work for it, `<id>: skip` if it does not apply.\n",
+        answer_lines(fence)
     );
     numbered(s, selected)
 }
 
-/// A detached check's questions (hook.rs `queued`, check_async.rs), delivered with the next prompt or
-/// tool call after the turn they are about: `render`'s questions, naming that turn by `excerpt` (the
-/// start of the message it ended with; empty: "your last turn"), each answered with `<id>: applies|skip`
-/// as `render` asks. The work may have moved on since, so one it already settled is skipped too.
-pub fn render_late(selected: &[&Challenge], excerpt: &str) -> String {
+/// A detached check's questions (hook.rs `queued`, and a wake's `reserve_asks`), delivered with the next
+/// prompt, tool call or wake after the turn they are about: `render_for`'s questions, naming that turn
+/// by `excerpt` (the start of the message it ended with; empty: "your last turn"), each answered with
+/// `<id>: applies|skip` as `render_for` asks, in a ```` ```borg ```` block when `fence` (the harness's, as
+/// for `render_for`). The work may have moved on since, so one it already settled is skipped too.
+/// O(questions).
+#[must_use]
+pub(crate) fn render_late_for(selected: &[&Challenge], excerpt: &str, fence: bool) -> String {
     let turn = if excerpt.trim().is_empty() { "your last turn".to_string() } else { format!("your turn that ended with \"{}…\"", excerpt.trim()) };
     let s = format!(
         "[borg] After {turn}, engineers of this collective challenged that work with the questions below. They are \
 questions, not facts. Skip any that do not apply, and skip one the work since then already settled; for each that \
 does apply, investigate where needed and answer it with evidence (code, spec, a complexity or concurrency argument), \
-then revise your work accordingly. End your next final message with one line per question: `<id>: applies` if you \
-changed your work for it, `<id>: skip` if it does not apply.\n"
+then revise your work accordingly. End your next final message with {}: `<id>: applies` if you \
+changed your work for it, `<id>: skip` if it does not apply.\n",
+        answer_lines(fence)
     );
     numbered(s, selected)
 }
@@ -1626,7 +1644,7 @@ mod tests {
         let plan = "guard the closed flag with the delivery ReentrantLock";
         let sel = select(&cs, plan, 5);
         assert_eq!(sel.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["atomic"], "the successor inherits the relevance");
-        assert!(!render(&sel).contains("ReentrantLock"));
+        assert!(!render_for(&sel, false).contains("ReentrantLock"));
         assert_eq!(cs.iter().find(|c| c.id == "lock").unwrap().trust, NEUTRAL_REVERSED);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1651,7 +1669,7 @@ mod tests {
         let a = mk("A", "bob@x", "concurrency", "guard it with the existing ReentrantLock", 0.4);
         let b = mk("B", "ann@x", "concurrency", "use a lock-free compareAndSet instead", 0.8);
         let other = Challenge { id: "C".into(), question: "Is the spec cited?".into(), ..Default::default() };
-        let text = render(&[&a, &other, &b]);
+        let text = render_for(&[&a, &other, &b], false);
         assert!(
             text.contains("\n1. [A, B] Engineers disagree here (check-then-act on a shared mutable flag across threads): ann@x (trust 0.80 in concurrency) says \"use a lock-free compareAndSet instead\"; bob@x (0.40) says \"guard it with the existing ReentrantLock\" — weigh the evidence"),
             "{text}"
@@ -1660,7 +1678,7 @@ mod tests {
         // A supersession cycle between two asked lessons is a disagreement too, whatever the wording.
         let x = Challenge { id: "X".into(), question: "Lock?".into(), supersedes: vec!["Y".into()], engineers: vec!["ann@x".into()], ..Default::default() };
         let y = Challenge { id: "Y".into(), question: "Atomic?".into(), supersedes: vec!["X".into()], area: "scope".into(), ..Default::default() };
-        let text = render(&[&x, &y]);
+        let text = render_for(&[&x, &y], false);
         assert!(
             text.contains("1. [X, Y] Engineers disagree here: ann@x (trust 0.50 in other) says \"Lock?\"; lesson Y (0.50 in scope) says \"Atomic?\""),
             "{text}"
@@ -1668,7 +1686,7 @@ mod tests {
         assert!(!text.contains("\n2."));
         // Agreeing lessons stay separate questions.
         let c = mk("C2", "cy@x", "concurrency", "guard it with the existing ReentrantLock", 0.5);
-        assert!(render(&[&a, &c]).contains("\n2. [C2] question of C2"));
+        assert!(render_for(&[&a, &c], false).contains("\n2. [C2] question of C2"));
     }
 
     #[test]
@@ -1690,7 +1708,7 @@ mod tests {
         let sel = select(&cs, plan, 5);
         let ids: Vec<&str> = sel.iter().map(|c| c.id.as_str()).collect();
         assert!(ids.contains(&"lock") && ids.contains(&"cas"), "{ids:?}");
-        let text = render(&sel);
+        let text = render_for(&sel, false);
         assert!(text.contains("Engineers disagree here") && text.contains("ann@x (trust 0.67 in concurrency)"), "{text}");
         assert_eq!(disagreement_ids(&sel), [vec!["lock".to_string(), "cas".to_string()]]);
         let _ = std::fs::remove_dir_all(dir);
@@ -1718,7 +1736,7 @@ mod tests {
         assert!(ids("the search-lab reset arc per-turn budget").contains(&"lab".to_string()));
         assert!(ids("SearchLab: reset arc per-turn budget").contains(&"lab".to_string()));
         assert!(!ids("search the lab: reset arc per-turn budget").contains(&"lab".to_string()));
-        let text = render(&[&cs[0]]);
+        let text = render_for(&[&cs[0]], false);
         assert!(text.contains("instead of a new reset arc? (This team rule replaces: upstream petri-net-design seeds"), "{text}");
         // A superseded scoped lesson out of scope passes no relevance to its successor.
         let succ = Challenge { supersedes: vec!["drain".into()], ..ch("succ", "Unrelated wording") };
@@ -2132,5 +2150,39 @@ output arc puts the job back into Queued, and the shift-start reset arc is remov
             index.set(9, &[]);
             assert_eq!(bits(&index.scores(0.0)), bits(&bm25_groups(&groups, query, 0.0)), "a group out of range changes nothing");
         }
+    }
+
+    /// The questions every harness without a declaration fence reads, byte for byte as before the fence
+    /// (0.15.1's literal), and the fenced form opencode reads: only the answer sentence differs, and the
+    /// lines it asks for still read as declarations inside the fence.
+    #[test]
+    fn the_declaration_fence_changes_only_the_answer_sentence() {
+        let (a, b) = (ch("L1a2b3c4d-17", "Is the flag checked then set?"), ch("Vwf_9f8e7d6c-5b4#3", "Is the queue bounded?"));
+        let sel = [&a, &b];
+        let items = "\n1. [L1a2b3c4d-17] Is the flag checked then set?\n2. [Vwf_9f8e7d6c-5b4#3] Is the queue bounded?";
+        let stop = format!(
+            "Before you finish: engineers of this collective have challenged earlier work in this area with the questions below. \
+They are questions, not facts. Skip any that do not apply to your current work; for each that does, investigate where \
+needed and answer it with evidence (code, spec, a complexity or concurrency argument). Then revise your work accordingly. \
+If this was a plan, your final message must again be the complete revised plan. End your final message with one line \
+per question: `<id>: applies` if you changed your work for it, `<id>: skip` if it does not apply.\n{items}"
+        );
+        assert_eq!(render_for(&sel, false), stop);
+        let late = format!(
+            "[borg] After your last turn, engineers of this collective challenged that work with the questions below. They are \
+questions, not facts. Skip any that do not apply, and skip one the work since then already settled; for each that \
+does apply, investigate where needed and answer it with evidence (code, spec, a complexity or concurrency argument), \
+then revise your work accordingly. End your next final message with one line per question: `<id>: applies` if you \
+changed your work for it, `<id>: skip` if it does not apply.\n{items}"
+        );
+        assert_eq!(render_late_for(&sel, "", false), late);
+        assert_eq!(render_late_for(&sel, " ", false), late, "a blank excerpt names the last turn");
+        let fenced = "a code block fenced ```borg holding one line per question";
+        assert_eq!(render_for(&sel, true), stop.replacen("one line per question", fenced, 1));
+        assert_eq!(render_late_for(&sel, "", true), late.replacen("one line per question", fenced, 1));
+        // What a drone answers in the fence reads as its declarations, inside the fence as outside it.
+        let answer = "Done.\n\n```borg\nL1a2b3c4d-17: applies\nVwf_9f8e7d6c-5b4#3: skip\n```\n".to_lowercase();
+        assert_eq!(crate::memory::declared(&answer, "l1a2b3c4d-17"), Some(true));
+        assert_eq!(crate::memory::declared(&answer, "vwf_9f8e7d6c-5b4#3"), Some(false));
     }
 }

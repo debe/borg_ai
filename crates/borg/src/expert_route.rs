@@ -319,22 +319,17 @@ fn append(path: &Path, v: &Value) -> std::io::Result<()> {
 }
 
 /// One block per checkpoint: the conscience's questions, then each expert's claims; the experts
-/// alone get the conscience's framing. Nothing to add leaves the conscience's answer as it was.
+/// alone get the conscience's framing. Nothing to add leaves the conscience's answer as it was, and so
+/// does an answer of the conscience that lets the turn end (`harness::continues`). The block is the
+/// canonical one (`harness::block`); hook.rs `main` gives it the harness's shape.
 pub fn merge(conscience: Option<Value>, sections: &[Section]) -> Option<Value> {
     if sections.is_empty() {
         return conscience;
     }
     let experts = sections.iter().map(section_text).collect::<Vec<_>>().join("\n\n");
-    match conscience {
-        Some(mut v) => {
-            if let Some(r) = v.get("reason").and_then(Value::as_str) {
-                let reason = format!("{r}\n\n{experts}\n{ALSO}");
-                v["reason"] = Value::String(reason);
-            }
-            Some(v)
-        }
-        None => Some(json!({"decision": "block", "reason": format!("{ALONE}\n\n{experts}")})),
-    }
+    let Some(v) = conscience else { return Some(crate::harness::block(format!("{ALONE}\n\n{experts}"))) };
+    let Some(r) = crate::harness::continues(&v) else { return Some(v) };
+    Some(crate::harness::block(format!("{r}\n\n{experts}\n{ALSO}")))
 }
 
 fn section_text(s: &Section) -> String {
@@ -870,7 +865,7 @@ mod tests {
     }
 
     fn reason(v: &Option<Value>) -> String {
-        v.as_ref().and_then(|v| v["reason"].as_str()).unwrap_or_default().to_string()
+        v.as_ref().and_then(crate::harness::continues).unwrap_or_default().to_string()
     }
 
     #[test]
@@ -998,13 +993,32 @@ public final class PetriNet {\n  private final HashMap<String, Long> timeoutMs =
         assert_eq!(run(Some(&w.cfg), &stop(&other, PLAN), None, &w.at(&no_drone)), None);
     }
 
+    /// The experts join the conscience's continuation whatever its shape (`harness::continues`), as one
+    /// canonical block, and never an answer that lets the turn end.
+    #[test]
+    fn the_experts_join_a_continuation_in_either_shape_and_never_an_ending() {
+        let s = [Section { name: "flowlib".into(), pin: None, items: vec!["[flowlib@abc CHANGELOG.md#1] a claim".into()] }];
+        let ctx = json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": CONSCIENCE}});
+        for c in [ctx, crate::harness::block(CONSCIENCE.into())] {
+            let m = merge(Some(c), &s).unwrap();
+            assert_eq!(m.as_object().map(serde_json::Map::len), Some(2), "{m}");
+            let r = crate::harness::continues(&m).unwrap();
+            assert!(r.starts_with(CONSCIENCE) && r.contains("\n\nThe flowlib repo says") && r.ends_with(ALSO), "{r}");
+        }
+        let ends = json!({"listen": true});
+        assert_eq!(merge(Some(ends.clone()), &s), Some(ends), "an ending stays one");
+        let alone = merge(None, &s).unwrap();
+        assert!(crate::harness::continues(&alone).unwrap().starts_with(ALONE), "{alone}");
+        assert_eq!(merge(None, &[]), None);
+    }
+
     #[test]
     fn the_newer_release_comes_first_alone_or_merged_into_one_block() {
         let w = world("merge", &[("CHANGELOG.md", LOG), ("spec/v.md", SPEC)], "implementation(\"org.flowlib:flowlib:9.0.0\")", false);
         // Experts alone: one block with the conscience's framing.
         let alone = run(Some(&w.cfg), &stop(&w.consumer, PLAN), None, &w.at(&no_drone));
         let r = reason(&alone);
-        assert_eq!(alone.as_ref().unwrap()["decision"], "block");
+        assert_eq!(alone.as_ref().unwrap()["decision"], "block", "the canonical block, which hook.rs `main` shapes for the harness");
         assert!(r.starts_with("Before you finish:"), "{r}");
         let lines: Vec<&str> = r.lines().filter(|l| l.starts_with("- [")).collect();
         assert!(!lines.is_empty() && lines.len() <= 3, "{r}");
@@ -1013,7 +1027,7 @@ public final class PetriNet {\n  private final HashMap<String, Long> timeoutMs =
         // With the conscience: the same single block, its questions first.
         let c = json!({"decision": "block", "reason": CONSCIENCE});
         let merged = run(Some(&w.cfg), &stop(&w.consumer, PLAN), Some(c), &w.at(&no_drone)).unwrap();
-        let r = merged["reason"].as_str().unwrap();
+        let r = crate::harness::continues(&merged).unwrap();
         assert!(r.starts_with(CONSCIENCE), "{r}");
         assert!(r.contains("1. Is the executor shut down?\n\nThe flowlib repo"), "{r}");
         assert_eq!(r.matches("Before you finish").count(), 1, "one block per checkpoint: {r}");

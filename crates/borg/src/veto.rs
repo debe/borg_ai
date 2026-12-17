@@ -166,9 +166,10 @@ pub fn record(home: &Path, s: &Said) -> std::io::Result<Veto> {
     Ok(Veto { episode: e.id, credited, missed })
 }
 
-/// The id of the episode `record` writes for a veto of `session` at `ms`.
-fn episode_id(session: &str, ms: i64) -> String {
-    format!("no-{}-{}", session.chars().take(8).collect::<String>(), ms)
+/// The id of the episode `record` writes for a veto of `session` at `ms`, and the transcript replay
+/// (assimilate.rs) for one it finds: `no-` and the prompt episode's id (learn.rs `transcript_id`).
+pub(crate) fn episode_id(session: &str, ms: i64) -> String {
+    format!("no-{}", crate::learn::transcript_id(session, "", ms))
 }
 
 /// The episode `apply` recorded on this node from the veto message `line` of the message log, by its id

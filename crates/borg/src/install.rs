@@ -15,7 +15,10 @@
 //! see [`home_overrides`]), so a test can never reach a real config or store.
 
 pub mod change;
+mod gate;
 mod orphans;
+mod own;
+mod parts;
 pub mod setup;
 pub mod skill;
 
@@ -27,6 +30,7 @@ use serde_json::Value;
 
 use crate::collective::{self, Route, Share};
 pub use crate::harness::Level;
+use crate::harness::version::Version;
 use crate::harness::wiring::{Hooks, WiringError};
 use crate::harness::{self, Harness, Wiring};
 use crate::{learn, outcome};
@@ -41,12 +45,14 @@ fn parse(s: &str) -> Option<Vec<&'static dyn Harness>> {
     }
 }
 
-/// Where the harnesses read their user config.
+/// Where the harnesses read their user config, and the version of each harness's CLI that what needs
+/// one is written for (`Harness::since`, `AdapterPart::since`; install/gate.rs).
 #[derive(Debug, Clone)]
 pub struct Targets {
     home: PathBuf,
     /// Whether each harness's own config-dir variables count (not under `--home`).
     env: bool,
+    cli: gate::Cli,
 }
 
 fn var(k: &str) -> Option<PathBuf> {
@@ -54,14 +60,17 @@ fn var(k: &str) -> Option<PathBuf> {
 }
 
 impl Targets {
-    /// Everything under `home`, no environment consulted (tests, `--home`).
+    /// Everything under `home`, no environment consulted and no CLI asked, so every CLI's version is
+    /// unknown (tests; `--home` adds `Targets::probing`).
+    #[must_use]
     pub fn under(home: &Path) -> Self {
-        Targets { home: home.to_path_buf(), env: false }
+        Targets { home: home.to_path_buf(), env: false, cli: gate::Cli::Given(None) }
     }
 
-    /// The real locations, honouring each harness's own config-dir variables.
+    /// The real locations, honouring each harness's own config-dir variables, each CLI's version asked.
+    #[must_use]
     pub fn from_env() -> Self {
-        Targets { home: var("HOME").unwrap_or_default(), env: true }
+        Targets { home: var("HOME").unwrap_or_default(), env: true, cli: gate::Cli::Probe }
     }
 
     pub fn path(&self, h: &dyn Harness) -> PathBuf {
@@ -76,9 +85,11 @@ impl Targets {
 
 // ---------------------------------------------------------------- plans
 
-/// What `action` would change for `h`: its hook config or adapter first, then each skill file
-/// (`install/skill.rs`); plus notes: things deliberately left alone, and on install the steps the harness
-/// itself asks of the engineer (`Harness::install_notes`).
+/// What `action` would change for `h`: its hook config or adapter first, then its adapter parts
+/// (install/parts.rs), then each skill file (`install/skill.rs`); plus notes: things deliberately left
+/// alone, and on install the steps the harness itself asks of the engineer (`Harness::install_notes`).
+/// Only an install asks the harness's CLI its version (install/gate.rs): an uninstall removes all of
+/// borg's whatever the version.
 ///
 /// # Errors
 ///
@@ -88,21 +99,19 @@ pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<
     let path = t.path(h);
     let before = read(&path).map_err(|source| InstallError::Read { path: path.clone(), source })?;
     let mut notes = Vec::new();
-    let after = match (Hooks::of(h), action) {
-        (Some(k), Action::Install) => k.install(before.as_deref(), bin)?.map(Some),
-        (Some(k), Action::Uninstall) => k.uninstall(before.as_deref())?,
-        (None, Action::Install) => (before.as_deref() != Some(h.wiring().adapter())).then(|| Some(h.wiring().adapter().to_string())),
-        (None, Action::Uninstall) => match before.as_deref() {
-            Some(b) if b == h.wiring().adapter() => Some(None),
-            Some(_) => {
-                notes.push(format!("{}: left alone, its content is not this borg's adapter (yours, or an older borg's)", path.display()));
-                None
-            }
-            None => None,
-        },
+    let cli = if action == Action::Install { gate::cli_version(t, h) } else { None };
+    let mut changes: Vec<Change> = match Hooks::of(h).map(|k| k.at(cli)) {
+        Some(k) => {
+            let after = match action {
+                Action::Install => k.install(before.as_deref(), bin)?.map(Some),
+                Action::Uninstall => k.uninstall(before.as_deref())?,
+            };
+            let through_links = matches!(h.wiring(), Wiring::CommandHooks { through_links: true, .. });
+            after.map(|after| Change { path, before, after, through_links, backup: true }).into_iter().collect()
+        }
+        None => parts::copied(action, path, before, h.wiring().adapter(), &mut notes).into_iter().collect(),
     };
-    let through_links = matches!(h.wiring(), Wiring::CommandHooks { through_links: true, .. });
-    let mut changes: Vec<Change> = after.map(|after| Change { path, before, after, through_links, backup: true }).into_iter().collect();
+    changes.extend(parts::plan(action, h, t, cli, &mut notes)?);
     let (skill, left) = skill::plan(action, t.skill_dir(h).as_deref())?;
     changes.extend(skill);
     notes.extend(left);
@@ -204,14 +213,16 @@ fn hooks_line(h: &dyn Harness, t: &Targets) -> String {
             Some(_) => format!("wired, but {} differs from this borg's adapter (older or edited)", path.display()),
         };
     };
+    // No CLI is asked here: a hook that needs a CLI version (`Harness::since`) is never missing, and
+    // counts once wired (doctor compares it with the CLI, install/gate.rs).
     let w = k.wired(text.as_deref());
     let missing = k.missing(&w);
-    let events: Vec<&str> = k.events.iter().map(|(_, e)| *e).filter(|e| !missing.contains(e)).collect();
+    let events: Vec<&str> = k.events.iter().map(|(_, e)| *e).filter(|e| w.iter().any(|(x, _)| x == e)).collect();
     let mut bins: Vec<String> = w.iter().map(|(_, b)| b.display().to_string()).collect();
     bins.dedup();
-    match events.len() {
-        0 => format!("not wired ({})", path.display()),
-        n if n == k.events.len() => format!("wired: {} -> {}", path.display(), bins.join(", ")),
+    match (events.len(), missing.is_empty()) {
+        (0, _) => format!("not wired ({})", path.display()),
+        (_, true) => format!("wired: {} -> {}", path.display(), bins.join(", ")),
         _ => format!("PARTIAL ({} only): {} -> {}", events.join(","), path.display(), bins.join(", ")),
     }
 }
@@ -449,6 +460,7 @@ fn adapter_checks(h: &dyn Harness, t: &Targets, borg_found: bool) -> Vec<(Level,
     } else {
         out.push((Level::Ok, format!("{name}: adapter installed at {}", path.display())));
     }
+    out.extend(parts::checks(h, t));
     if !borg_found {
         out.push((Level::Fail, format!("{name}: the adapter finds borg via $BORG_BIN or PATH, and neither has one: it silently does nothing")));
     }
@@ -577,6 +589,7 @@ fn harness_checks<'a>(hs: impl Iterator<Item = &'a dyn Harness>, t: &Targets) ->
             Some(p) => match version(&p) {
                 Some(v) => {
                     checks.push((Level::Ok, format!("{cli}: {v}{tested}")));
+                    checks.extend(gate::checks(h, t, Version::in_line(&v)));
                     checks.extend(h.checks(&t.path(h)));
                 }
                 None => checks.push((Level::Warn, format!("{cli}: {} did not answer --version", p.display()))),
@@ -677,7 +690,7 @@ pub fn main(cmd: &str, args: &[&str]) -> i32 {
     let targets = match &home {
         Some(h) => {
             isolate(cmd, h);
-            Targets::under(h)
+            Targets::under(h).probing()
         }
         None => Targets::from_env(),
     };
@@ -759,8 +772,7 @@ fn run(action: Action, hs: &[&dyn Harness], t: &Targets, bin: &Path, apply_flag:
         if changes.is_empty() {
             println!("{}: nothing to change ({})", h.name(), t.path(h).display());
         } else if apply_flag {
-            code = code.max(write(h, &changes, &stamp));
-            t.skill_dir(h).inspect(|d| skill::tidy(d));
+            code = code.max(write(h, t, &changes, &stamp));
         } else {
             for c in &changes {
                 print!("{}", diff(&c.path, c.before.as_deref(), c.after.as_deref()));
@@ -785,8 +797,10 @@ fn footer(action: Action, apply_flag: bool, code: i32) {
     }
 }
 
-/// Writes `h`'s changes in order, each reported on its own line; 1 if any failed.
-pub(crate) fn write(h: &dyn Harness, changes: &[Change], stamp: &str) -> i32 {
+/// Writes `h`'s changes under `t` in order, each reported on its own line, then tidies the directories
+/// of borg's own files (install/own.rs) that are left empty; 1 if any write failed. `borg install` and
+/// `borg setup` both write through here.
+fn write(h: &dyn Harness, t: &Targets, changes: &[Change], stamp: &str) -> i32 {
     let mut code = 0;
     for c in changes {
         match apply(c, stamp) {
@@ -801,6 +815,7 @@ pub(crate) fn write(h: &dyn Harness, changes: &[Change], stamp: &str) -> i32 {
             }
         }
     }
+    t.own(h).tidy();
     code
 }
 
@@ -814,8 +829,18 @@ mod tests {
     const OMP: &dyn Harness = &omp::Omp;
     const OPENCODE: &dyn Harness = &opencode::Opencode;
 
+    /// A Claude Code that has every hook borg installs.
+    const NEW: Option<Version> = Some(claude::MESSAGE_DISPLAY_SINCE);
+
+    impl Targets {
+        /// The same locations, every CLI taken to be at version `v` (None: unknown): no process runs.
+        fn with_cli(self, v: Option<Version>) -> Self {
+            Targets { cli: gate::Cli::Given(v), ..self }
+        }
+    }
+
     fn claude_hooks() -> Hooks {
-        Hooks::of(CLAUDE).unwrap()
+        Hooks::of(CLAUDE).unwrap().at(NEW)
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -880,21 +905,22 @@ mod tests {
                 apply(&c, stamp).unwrap();
                 n += 1;
             }
-            t.skill_dir(h).inspect(|d| skill::tidy(d));
+            t.own(h).tidy();
         }
         n
     }
 
-    /// The files a full install writes: one config or adapter per harness, and the skill's files
-    /// wherever the harness loads skills.
+    /// The files a full install writes: one config or adapter per harness, the adapter parts its CLI
+    /// loads, and the skill's files wherever the harness loads skills.
     fn files_per_install(t: &Targets) -> usize {
-        harness::visible().map(|h| 1 + t.skill_dir(h).map_or(0, |_| skill::FILES.len())).sum()
+        let parts = |h: &dyn Harness| parts::placed(t, h).iter().filter(|(_, p)| crate::harness::version::meets(gate::cli_version(t, h), p.since)).count();
+        harness::visible().map(|h| 1 + parts(h) + t.skill_dir(h).map_or(0, |_| skill::FILES.len())).sum()
     }
 
     #[test]
     fn install_preserves_existing_hooks_and_settings() {
         let home = tmp("preserve");
-        let t = Targets::under(&home);
+        let t = Targets::under(&home).with_cli(NEW);
         std::fs::create_dir_all(t.path(CLAUDE).parent().unwrap()).unwrap();
         std::fs::write(t.path(CLAUDE), EXISTING).unwrap();
         let bin = Path::new("/opt/borg dir/borg");
@@ -929,7 +955,7 @@ mod tests {
     #[test]
     fn install_is_idempotent_and_replaces_a_stale_binary() {
         let home = tmp("idem");
-        let t = Targets::under(&home);
+        let t = Targets::under(&home).with_cli(NEW);
         let bin = Path::new("/usr/bin/borg");
         assert_eq!(install_all(&t, bin, Action::Install, "a"), files_per_install(&t), "one config per harness, and the skill");
         let snapshot = all_files(&home);
@@ -1006,6 +1032,125 @@ mod tests {
     fn invalid_settings_are_never_overwritten() {
         assert!(claude_hooks().install(Some("{ not json"), Path::new("/b/borg")).is_err());
         assert!(claude_hooks().install(Some(r#"{"hooks": []}"#), Path::new("/b/borg")).is_err());
+    }
+
+    /// opencode's TUI plugin (`Harness::adapter_parts`) goes in and out with its adapter: installed in
+    /// its own directory beside it, uninstalled with that directory, an edited one left alone, and doctor
+    /// names one missing or edited.
+    #[test]
+    fn an_adapter_part_is_installed_uninstalled_and_checked_beside_its_adapter() {
+        let home = tmp("parts");
+        let t = Targets::under(&home).with_cli(Some(opencode::TUI_SINCE));
+        let bin = Path::new("/b/borg");
+        let tui = t.path(OPENCODE).parent().unwrap().join("borg-tui/tui.tsx");
+        let placed: Vec<(PathBuf, &str)> = parts::placed(&t, OPENCODE).into_iter().map(|(p, part)| (p, part.source)).collect();
+        assert_eq!(placed, [(tui.clone(), opencode::TUI)]);
+        assert!(parts::placed(&t, OMP).is_empty(), "a harness without parts");
+        let apply_all = |action| {
+            let changes = plan(action, OPENCODE, &t, bin).unwrap().0;
+            for c in &changes {
+                drop(apply(c, "p").unwrap());
+            }
+            let n = changes.len();
+            t.own(OPENCODE).tidy();
+            n
+        };
+        let skill = t.skill_dir(OPENCODE).map_or(0, |_| skill::FILES.len());
+        assert_eq!(apply_all(Action::Install), 2 + skill, "the adapter, its part and the skill");
+        assert_eq!(std::fs::read_to_string(&tui).unwrap(), opencode::TUI);
+        assert_eq!(apply_all(Action::Install), 0, "idempotent");
+        let checks = adapter_checks(OPENCODE, &t, true);
+        assert!(checks.iter().all(|(l, _)| *l == Level::Ok) && checks.iter().any(|(_, m)| m.contains("borg-tui/tui.tsx installed")), "{checks:?}");
+        // Doctor: an edited part, then a missing one, each named by the check that knows the CLI (the
+        // part needs a version); install puts it back.
+        std::fs::write(&tui, "// mine").unwrap();
+        assert!(gate::checks(OPENCODE, &t, Some(opencode::TUI_SINCE)).iter().any(|(l, m)| *l == Level::Warn && m.contains("tui.tsx differs")));
+        std::fs::remove_file(&tui).unwrap();
+        assert!(gate::checks(OPENCODE, &t, Some(opencode::TUI_SINCE)).iter().any(|(l, m)| *l == Level::Warn && m.contains("tui.tsx missing")));
+        assert_eq!(apply_all(Action::Install), 1);
+        // Uninstall: both go, then the part's directory; the adapter's own directory stays.
+        assert_eq!(apply_all(Action::Uninstall), 2 + skill);
+        assert!(!tui.parent().unwrap().exists() && t.path(OPENCODE).parent().unwrap().is_dir());
+        // The part's removal is not backed up (borg recreates it), the adapter's is.
+        apply_all(Action::Install);
+        let removals = plan(Action::Uninstall, OPENCODE, &t, bin).unwrap().0;
+        let backup = |p: &Path| removals.iter().find(|c| c.path == p).map(|c| c.backup);
+        assert_eq!((backup(&tui), backup(&t.path(OPENCODE))), (Some(false), Some(true)));
+        apply_all(Action::Uninstall);
+        // An edited part is left alone, with a note, and so is its directory.
+        apply_all(Action::Install);
+        std::fs::write(&tui, "// mine").unwrap();
+        let (changes, notes) = plan(Action::Uninstall, OPENCODE, &t, bin).unwrap();
+        assert!(changes.iter().any(|c| c.path == t.path(OPENCODE)) && !changes.iter().any(|c| c.path == tui));
+        assert!(notes.iter().any(|n| n.contains("tui.tsx: left alone")), "{notes:?}");
+        assert_eq!(changes.len(), 1 + skill);
+        apply_all(Action::Uninstall);
+        assert_eq!(std::fs::read_to_string(&tui).unwrap(), "// mine");
+    }
+
+    /// opencode's TUI plugin needs opencode `TUI_SINCE`: written only for a CLI that meets it, taken
+    /// out of one that does not (a downgrade, or a version no one can tell) while the adapter stays,
+    /// uninstalled whatever the version; doctor says nothing of a part where it belongs and warns about
+    /// one installed where it does not or missing where it does.
+    #[test]
+    fn an_adapter_part_follows_the_version_its_cli_answers() {
+        let v = |s| Version::parse(s);
+        let home = tmp("part-gate");
+        let bin = Path::new("/b/borg");
+        let at = |cli| Targets::under(&home).with_cli(cli);
+        let tui = at(None).path(OPENCODE).parent().unwrap().join("borg-tui/tui.tsx");
+        let install = |t: &Targets| {
+            plan(Action::Install, OPENCODE, t, bin).unwrap().0.iter().for_each(|c| drop(apply(c, "g").unwrap()));
+            t.own(OPENCODE).tidy();
+        };
+        assert!(gate::checks(OPENCODE, &at(v("2.5.1")), v("2.5.1")).is_empty(), "no adapter: nothing to say");
+        for (cli, want) in [(v("2.4.0"), true), (v("2.5.1"), true), (v("2.3.9"), false), (v("1.19.0"), false), (None, false)] {
+            install(&at(v("2.5.1")));
+            install(&at(cli));
+            assert_eq!(tui.is_file(), want, "{cli:?}");
+            assert!(want || !tui.parent().unwrap().exists(), "{cli:?}: its directory goes with it");
+            assert_eq!(read(&at(cli).path(OPENCODE)).unwrap().as_deref(), Some(opencode::ADAPTER), "{cli:?}: the adapter stays");
+            let free = adapter_checks(OPENCODE, &at(cli), true);
+            assert!(free.iter().all(|(l, _)| *l == Level::Ok), "{cli:?}: the version-free checks never ask for it: {free:?}");
+            assert!(gate::checks(OPENCODE, &at(cli), cli).is_empty(), "{cli:?}: as it should be");
+        }
+        // Doctor: installed on an opencode that does not load it, or missing on one that does.
+        install(&at(v("2.5.1")));
+        let old = gate::checks(OPENCODE, &at(None), v("2.3.0"));
+        assert_eq!(old.len(), 1, "{old:?}");
+        assert!(old[0].0 == Level::Warn && old[0].1.contains("tui.tsx needs opencode 2.4.0 or later, this one is 2.3.0"), "{old:?}");
+        assert!(gate::checks(OPENCODE, &at(None), None)[0].1.contains("this one is of an unknown version"));
+        std::fs::remove_file(&tui).unwrap();
+        let missing = gate::checks(OPENCODE, &at(None), v("2.5.1"));
+        assert!(missing.len() == 1 && missing[0].1.contains("tui.tsx missing, which opencode 2.5.1 loads"), "{missing:?}");
+        // Another text: each check names the fix that clears it. On an old opencode install leaves it
+        // (not this borg's), so doctor asks for it to go by hand, never for an install.
+        std::fs::create_dir_all(tui.parent().unwrap()).unwrap();
+        std::fs::write(&tui, "// mine").unwrap();
+        install(&at(v("2.3.0")));
+        assert_eq!(std::fs::read_to_string(&tui).unwrap(), "// mine");
+        let edited = gate::checks(OPENCODE, &at(None), v("2.3.0"));
+        assert!(
+            edited.len() == 1 && edited[0].1.contains("tui.tsx needs opencode 2.4.0 or later, this one is 2.3.0, and is not this borg's copy"),
+            "{edited:?}"
+        );
+        assert!(edited[0].1.ends_with("remove it by hand") && !edited[0].1.contains("borg install"), "{edited:?}");
+        let free = adapter_checks(OPENCODE, &at(None), true);
+        assert!(free.iter().all(|(l, m)| *l == Level::Ok && !m.contains("tui.tsx")), "the version-free check leaves it to the gate: {free:?}");
+        std::fs::remove_file(&tui).unwrap();
+        assert!(gate::checks(OPENCODE, &at(None), v("2.3.0")).is_empty(), "removed by hand: the warning clears");
+        // On an opencode that loads it, install replaces it, as doctor says.
+        install(&at(v("2.5.1")));
+        std::fs::write(&tui, "// mine").unwrap();
+        let edited = gate::checks(OPENCODE, &at(None), v("2.5.1"));
+        assert!(edited.len() == 1 && edited[0].1.contains("tui.tsx differs from this borg's (borg install opencode --apply)"), "{edited:?}");
+        install(&at(v("2.5.1")));
+        assert!(gate::checks(OPENCODE, &at(None), v("2.5.1")).is_empty(), "installed: the warning clears");
+        // Uninstall, at a version that does not meet it: this borg's copy goes.
+        std::fs::remove_file(&tui).unwrap();
+        install(&at(v("2.5.1")));
+        let changes = plan(Action::Uninstall, OPENCODE, &at(v("2.3.0")), bin).unwrap().0;
+        assert!(changes.iter().any(|c| c.path == tui && c.after.is_none()), "{changes:?}");
     }
 
     #[cfg(unix)]
@@ -1157,7 +1302,7 @@ mod tests {
     #[test]
     fn a_binary_not_named_borg_is_refused() {
         let home = tmp("borg-dev");
-        let t = Targets::under(&home);
+        let t = Targets::under(&home).with_cli(NEW);
         for bin in ["/x/borg-dev", "/x/borg-ai", "/x/notborg"] {
             let e = plan(Action::Install, CLAUDE, &t, Path::new(bin)).unwrap_err();
             assert!(matches!(e, InstallError::Wiring(WiringError::NotNamedBorg { .. })) && e.to_string().contains("BORG_BIN"), "{e}");
@@ -1225,6 +1370,62 @@ mod tests {
         }
         assert!(home_overrides("doctor").contains(&"BORG_BIN"));
         assert!(!home_overrides("install").contains(&"BORG_BIN"), "install still wires $BORG_BIN");
+    }
+
+    /// The display hook (`MessageDisplay`) is written only for a Claude Code that has it, taken out of
+    /// one that does not (a downgrade, or a version no one can tell), and uninstalled like every other.
+    #[test]
+    fn the_display_hook_is_installed_only_for_a_claude_code_that_has_it() {
+        let v = |s| Version::parse(s);
+        let home = tmp("display-gate");
+        let display = |t: &Targets| claude_hooks().wired(read(&t.path(CLAUDE)).unwrap().as_deref()).iter().filter(|(e, _)| *e == "display").count();
+        for (cli, want) in [(v("2.1.152"), 1), (v("2.1.350"), 1), (v("2.1.151"), 0), (v("2.1.150"), 0), (None, 0)] {
+            let t = Targets::under(&home).with_cli(cli);
+            install_all(&t, Path::new("/b/borg"), Action::Install, "g");
+            assert_eq!(display(&t), want, "{cli:?}");
+            assert!(wiring(CLAUDE, &t).starts_with("wired: "), "{cli:?}: the rest is whole either way: {}", wiring(CLAUDE, &t));
+            let text = read(&t.path(CLAUDE)).unwrap().unwrap_or_default();
+            assert_eq!(text.contains("MessageDisplay"), want == 1, "{cli:?}: no empty event list is left behind: {text}");
+        }
+        // Someone else's display hook stays when borg's goes.
+        let t = Targets::under(&home).with_cli(NEW);
+        install_all(&t, Path::new("/b/borg"), Action::Install, "n");
+        let mut s: Value = serde_json::from_str(&read(&t.path(CLAUDE)).unwrap().unwrap()).unwrap();
+        s["hooks"]["MessageDisplay"].as_array_mut().unwrap().push(json!({"hooks": [{"type": "command", "command": "my-display"}]}));
+        std::fs::write(t.path(CLAUDE), s.to_string()).unwrap();
+        let old = Targets::under(&home).with_cli(v("2.1.150"));
+        install_all(&old, Path::new("/b/borg"), Action::Install, "o");
+        let s: Value = serde_json::from_str(&read(&t.path(CLAUDE)).unwrap().unwrap()).unwrap();
+        assert_eq!(s["hooks"]["MessageDisplay"], json!([{"hooks": [{"type": "command", "command": "my-display"}]}]));
+        // Uninstall takes it out whatever the CLI.
+        install_all(&t, Path::new("/b/borg"), Action::Install, "n2");
+        install_all(&Targets::under(&home), Path::new("/b/borg"), Action::Uninstall, "u");
+        let left = read(&t.path(CLAUDE)).unwrap().unwrap();
+        assert!(!left.contains("hook claude") && left.contains("my-display"), "{left}");
+    }
+
+    /// Doctor compares the display hook with the CLI that answered: wired on one too old, or missing on
+    /// one that has it, is a warning; matching, or borg not wired at all, says nothing.
+    #[test]
+    fn doctor_warns_about_a_display_hook_its_claude_code_cannot_or_could_run() {
+        let v = |s| Version::parse(s);
+        let home = tmp("gate-doctor");
+        let t = Targets::under(&home);
+        assert!(gate::checks(CLAUDE, &t, v("2.1.350")).is_empty(), "not wired: nothing to say");
+        install_all(&t.clone().with_cli(NEW), Path::new("/b/borg"), Action::Install, "a");
+        assert_eq!(gate::checks(CLAUDE, &t, v("2.1.152")), Vec::<(Level, String)>::new());
+        let old = gate::checks(CLAUDE, &t, v("2.1.150"));
+        assert_eq!(old.len(), 1, "{old:?}");
+        assert!(old[0].0 == Level::Warn && old[0].1.contains("display needs claude 2.1.152 or later, this one is 2.1.150"), "{old:?}");
+        let unknown = gate::checks(CLAUDE, &t, None);
+        assert!(unknown[0].1.contains("of an unknown version"), "{unknown:?}");
+        install_all(&t, Path::new("/b/borg"), Action::Install, "b");
+        assert!(gate::checks(CLAUDE, &t, v("2.1.150")).is_empty(), "an older one without it: as it should be");
+        let missing = gate::checks(CLAUDE, &t, v("2.1.350"));
+        assert!(missing.len() == 1 && missing[0].1.contains("hooks missing for display, which claude 2.1.350 has"), "{missing:?}");
+        let free = wiring_checks(&t, true);
+        assert!(!free.iter().any(|(_, m)| m.contains("display")), "the version-free checks never ask for it: {free:?}");
+        assert!(gate::checks(&crate::harness::codex::Codex, &t, v("0.153.2")).is_empty(), "a harness with no gated hook");
     }
 
     /// A harness with a step of its own in the harness (as Codex's hook trust will be).

@@ -1,0 +1,1 @@
+../../../crates/borg/assets/adapters/opencode/tui/tui.tsx

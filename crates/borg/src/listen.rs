@@ -590,16 +590,18 @@ pub fn touch(home: &Path, event: &str, session: &str, now: i64) {
 
 // ---------------------------------------------------------------- the stop
 
+/// Whether the stop's answer continues the turn (`harness::continues`: a block, or Claude Code's Stop
+/// `additionalContext`), so the turn goes on and its next stop decides.
 fn blocks(o: Option<&Value>) -> bool {
-    o.is_some_and(|o| o.get("decision").and_then(Value::as_str) == Some("block"))
+    o.is_some_and(|o| crate::harness::continues(o).is_some())
 }
 
 /// A listening session's stop, after everything else answered (`out`). A stop that ends the turn (no
-/// block) ends the engineer's turn mark, and when no waiter runs: an adapter is told to start its stream
-/// (`"listen": true`); codex's waiter is started detached; Claude Code's starts by itself (its Stop
-/// `wait` hook, `Rewake`). A block passes as it
-/// is: the turn goes on from now (its next gap starts after the stop's own time), and its next stop
-/// decides. A paused session's stop starts and asks for nothing: it waits for the engineer. `stop` is
+/// continuation, `blocks`) ends the engineer's turn mark, and when no waiter runs: an adapter is told to
+/// start its stream (`"listen": true`); codex's waiter is started detached; Claude Code's starts by
+/// itself (its Stop `wait` hook, `Rewake`). A stop that continues the turn (a block, or Claude Code's
+/// Stop `additionalContext`) passes as it is: the turn goes on from now (its next gap starts after the
+/// stop's own time), and its next stop decides. A paused session's stop starts and asks for nothing: it waits for the engineer. `stop` is
 /// `stopping`'s mark: None (a plain session, or not a stop) returns `out` without a stat.
 pub fn after_stop(home: &Path, h: &dyn Harness, stop: Option<&Stopping>, input: &Value, out: Option<Value>) -> Option<Value> {
     let Some(stop) = stop else { return out };
@@ -1027,6 +1029,15 @@ fn answers() -> std::sync::mpsc::Receiver<Answer> {
     rx
 }
 
+/// Whether `session`'s harness asks for the declaration lines in a fence (`Caps::declaration_fence`):
+/// the harness its opt-in names, else the one its hooks recorded (presence.rs). Unknown: no fence, the
+/// words every other harness reads. Read once per waiter: O(1) files.
+fn fence_of(home: &Path, session: &str) -> bool {
+    let named = read(home, session).map(|r| r.harness).filter(|h| !h.is_empty());
+    let name = named.or_else(|| presence::read(home, session).map(|p| p.harness));
+    name.and_then(|n| harness::by_name(&n)).is_some_and(|h| h.caps().declaration_fence)
+}
+
 /// One session's waiter.
 struct Waiter<'a> {
     home: &'a Path,
@@ -1052,6 +1063,9 @@ struct Waiter<'a> {
     answers: Option<std::sync::mpsc::Receiver<Answer>>,
     /// The session's directory (`--dir`): the repo of its asks' records (hook.rs `commit_asks`).
     cwd: String,
+    /// Whether the session's harness asks for the declaration lines in a fence (`fence_of`): how a wake
+    /// asks a detached check's questions (hook.rs `reserve_asks`).
+    fence: bool,
     /// The files a detached check's asks move (`ask_files`), and how they were at the last pass.
     asks: [PathBuf; 2],
     asks_seen: [Option<(u64, SystemTime)>; 2],
@@ -1093,6 +1107,7 @@ impl<'a> Waiter<'a> {
             woke: HashSet::new(),
             answers: None,
             cwd: cwd.to_string(),
+            fence: fence_of(home, session),
             asks,
             asks_seen: [None, None],
             unreservable: None,
@@ -1113,7 +1128,7 @@ impl<'a> Waiter<'a> {
     fn commit(&self, ids: &[String]) {
         let lessons = lesson_ids(ids);
         if !lessons.is_empty() {
-            routed(self.home, || crate::hook::commit_asks(self.session, &self.cwd, &lessons));
+            routed(self.home, || crate::hook::commit_asks(self.session, &self.cwd, &lessons, self.fence));
         }
     }
 
@@ -1246,7 +1261,7 @@ impl<'a> Waiter<'a> {
             return Pass::Wait;
         }
         // The asks taken off the queue for this wake, with their questions (hook.rs `reserve_asks`).
-        let lessons = if waiting.is_empty() { None } else { routed(self.home, || crate::hook::reserve_asks(self.session, &waiting)) };
+        let lessons = if waiting.is_empty() { None } else { routed(self.home, || crate::hook::reserve_asks(self.session, &waiting, self.fence)) };
         self.unreservable = (!waiting.is_empty() && lessons.is_none()).then_some(self.asks_seen);
         if new.is_empty() && lessons.is_none() {
             return Pass::Wait;
@@ -1625,6 +1640,43 @@ mod tests {
         msg::send(home, Message::new(msg::Kind::Tell, &from, to, None, ms, text), ms).unwrap()
     }
 
+    /// A wake asks a detached check's questions as the session's harness asks them: fenced on opencode
+    /// alone (its opt-in's harness, else its hooks' record), the plain words for every other harness and
+    /// for a session whose harness is unknown.
+    #[test]
+    fn a_wake_asks_in_a_fence_only_for_a_harness_that_wants_one() {
+        let home = temp("fence");
+        opt_in(&home, "oc", "opencode");
+        opt_in(&home, "cc", "claude");
+        opt_in(&home, "omp", "omp");
+        opt_in(&home, "bare", "");
+        assert!(fence_of(&home, "oc"));
+        assert!(!fence_of(&home, "cc") && !fence_of(&home, "omp"), "every other harness: no fence");
+        assert!(!fence_of(&home, "bare") && !fence_of(&home, "none"), "unknown: no fence");
+        // Written, not touched: `presence::touch` runs git, and a child forked meanwhile would hold another
+        // test's lock (listen.rs `waiter_runs`) for an instant.
+        let hooked = |session: &str| presence::Presence {
+            session: session.into(),
+            harness: "opencode".into(),
+            engineer: String::new(),
+            repo: String::new(),
+            collective: "corp".into(),
+            prompt: String::new(),
+            files: Vec::new(),
+            event: "prompt".into(),
+            ms: 1,
+            started: 1,
+            pid: None,
+        };
+        presence::write(&home, &hooked("bare")).unwrap();
+        assert!(fence_of(&home, "bare"), "the hooks' record names it");
+        presence::write(&home, &hooked("cc")).unwrap();
+        assert!(!fence_of(&home, "cc"), "the opt-in's harness first");
+        opt_in(&home, "s1", "opencode");
+        assert!(waiter(&home, Mode::Stream).fence, "the waiter asks with it");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn a_plain_session_gets_no_turn_marks() {
         let home = temp("plain");
@@ -1672,10 +1724,17 @@ mod tests {
         opt_in(&home, "s1", "claude");
         touch(&home, "prompt", "s1", 1);
         let input = json!({"session_id": "s1", "cwd": "/w"});
-        let block = json!({"decision": "block", "reason": "a question"});
+        let block = harness::block("a question".into());
         assert_eq!(after_stop(&home, h, stopping(&home, "stop", "s1", 1).as_ref(), &input, Some(block.clone())), Some(block), "a block passes as it is");
         assert_ne!(turn(&home, "s1"), Turn::Over, "and the turn goes on");
         assert_eq!(after_stop(&home, h, stopping(&home, "stop", "s1", 1).as_ref(), &input, None), None, "its Stop `wait` hook starts the waiter");
+        assert_eq!(turn(&home, "s1"), Turn::Over);
+        // Claude Code 2.1.163 and later: the same round, continued through the Stop's additionalContext.
+        touch(&home, "prompt", "s1", 2);
+        let context = json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "a question"}});
+        assert_eq!(after_stop(&home, h, stopping(&home, "stop", "s1", 2).as_ref(), &input, Some(context.clone())), Some(context), "passes as a block does");
+        assert_ne!(turn(&home, "s1"), Turn::Over, "and the turn goes on");
+        assert_eq!(after_stop(&home, h, stopping(&home, "stop", "s1", 2).as_ref(), &input, None), None);
         assert_eq!(turn(&home, "s1"), Turn::Over, "a stop that ends the turn ends its mark");
         let _ = std::fs::remove_dir_all(home);
     }
@@ -1739,7 +1798,7 @@ mod tests {
         opt_in(&home, "s1", "opencode");
         let input = json!({"session_id": "s1"});
         assert_eq!(after_stop(&home, h, stopping(&home, "stop", "s1", 1).as_ref(), &input, None), Some(json!({"listen": true})));
-        let block = json!({"decision": "block", "reason": "r"});
+        let block = harness::block("r".into());
         assert_eq!(after_stop(&home, h, stopping(&home, "stop", "s1", 1).as_ref(), &input, Some(block.clone())), Some(block));
         let lock = take_lock(&home, "s1", Mode::Stream, None).unwrap();
         assert_eq!(status(&home, "s1"), Some(Status::Waits));

@@ -9,6 +9,10 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+/// The fakes' answer to `claude --version` (what `borg install` and `borg doctor` ask): a Claude Code
+/// that has every hook borg installs, and no prompt saved for it.
+const VERSION: &str = "[ \"$1\" = --version ] && { echo '2.1.350 (Claude Code)'; exit 0; }\n";
+
 /// A Orion repo (`harbor_orion`, system orion), a store with: a Orion-scoped lesson, an Beacon-scoped
 /// one (another system), one scoped to a name the work never mentions, an old lesson superseded by a
 /// newer one, and six generic ones.
@@ -40,7 +44,7 @@ pub fn setup(name: &str) -> PathBuf {
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\np=$(cat)\nn=$(( $(ls {d} | wc -l) ))\nprintf '%s' \"$p\" > {d}/$n.txt\nif [ -f {a} ]; then cat {a}; else echo '{{\"structured_output\":{{\"moves\":[],\"applies\":[{{\"id\":\"Mdrain\",\"why\":\"w\",\"grade\":3}}]}},\"total_cost_usd\":0.05}}'; fi\n",
+            "#!/bin/sh\n{VERSION}p=$(cat)\nn=$(( $(ls {d} | wc -l) ))\nprintf '%s' \"$p\" > {d}/$n.txt\nif [ -f {a} ]; then cat {a}; else echo '{{\"structured_output\":{{\"moves\":[],\"applies\":[{{\"id\":\"Mdrain\",\"why\":\"w\",\"grade\":3}}]}},\"total_cost_usd\":0.05}}'; fi\n",
             d = root.join("prompts").display(),
             a = root.join("answer.json").display()
         ),
@@ -60,7 +64,7 @@ pub fn blocking_fake(root: &Path) {
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\np=$(cat)\nn=$(( $(ls {d} | wc -l) ))\nprintf '%s' \"$p\" > {d}/$n.txt\ntouch {r}/started\nwhile [ ! -f {r}/release ] && [ -d {r} ]; do sleep 0.05; done\nif [ -f {a} ]; then cat {a}; else echo '{{\"structured_output\":{{\"moves\":[],\"applies\":[{{\"id\":\"Mdrain\",\"why\":\"w\",\"grade\":3}}]}},\"total_cost_usd\":0.05}}'; fi\n",
+            "#!/bin/sh\n{VERSION}p=$(cat)\nn=$(( $(ls {d} | wc -l) ))\nprintf '%s' \"$p\" > {d}/$n.txt\ntouch {r}/started\nwhile [ ! -f {r}/release ] && [ -d {r} ]; do sleep 0.05; done\nif [ -f {a} ]; then cat {a}; else echo '{{\"structured_output\":{{\"moves\":[],\"applies\":[{{\"id\":\"Mdrain\",\"why\":\"w\",\"grade\":3}}]}},\"total_cost_usd\":0.05}}'; fi\n",
             d = root.join("prompts").display(),
             r = root.display(),
             a = root.join("answer.json").display()
@@ -82,11 +86,16 @@ pub fn borg(root: &Path, event: &str, input: &Value, env: &[(&str, &str)]) -> St
 
 /// `borg` as the hook of `harness` (claude, omp, opencode). Off Claude Code, pass
 /// `BORG_PREDICT_MODEL=claude:…`: the model call would otherwise go through that harness's real CLI.
+/// A hook always exits 0 (it fails open), so any other exit, a panic's included, fails the test here:
+/// an empty output always means the hook ran and had nothing to say.
 pub fn borg_as(root: &Path, harness: &str, event: &str, input: &Value, env: &[(&str, &str)]) -> String {
     let mut c = command(root, &["hook", harness, event], env);
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into()
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "hook {harness} {event} exited {:?}: {stdout}", out.status);
+    stdout
 }
 
 /// `borg args…` in the test environment the hooks run in (`borg_as`), with `env` on top: stdin and
@@ -155,6 +164,24 @@ pub fn answer(root: &Path, applies: &[(&str, u8)]) {
     let a: Vec<Value> = applies.iter().map(|(id, g)| json!({"id": id, "why": "w", "grade": g})).collect();
     let out = json!({"structured_output": {"moves": [], "applies": a}, "total_cost_usd": 0.05});
     std::fs::write(root.join("answer.json"), out.to_string()).unwrap();
+}
+
+/// The text a hook's output `out` continues the turn with, in any shape the harness writes
+/// (`borg::harness::continues`: a block, Claude Code's Stop `additionalContext`); None when it lets the
+/// turn end or is no JSON. Every test that asks "was this stop the turn's round" asks this, never a
+/// shape of its own.
+pub fn round(out: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(out.trim()).ok()?;
+    borg::harness::continues(&v).map(str::to_string)
+}
+
+/// Whether the hook's output `out` lets the turn end, as an answer: nothing at all (the hook ran and had
+/// nothing to say; `borg_as` fails a hook that did not exit 0), or JSON that continues no round. Text
+/// that is no JSON is no answer, so it is false. Every "no round" check asks this, not
+/// `round(..).is_none()`, which a garbled answer would pass.
+pub fn no_round(out: &str) -> bool {
+    let out = out.trim();
+    out.is_empty() || serde_json::from_str::<Value>(out).is_ok_and(|v| borg::harness::continues(&v).is_none())
 }
 
 pub fn context(out: &str) -> String {

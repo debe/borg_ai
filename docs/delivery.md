@@ -7,6 +7,7 @@ Borg spends tokens only where a lesson is likely to matter.
 - [When a lesson arrives](#when-a-lesson-arrives)
 - [Which lessons are asked](#which-lessons-are-asked)
 - [Context and time limits](#context-and-time-limits)
+- [On screen](#on-screen)
 - [Live mode (removed in 0.7.6)](#live-mode-removed-in-076)
 
 ## When a lesson arrives
@@ -383,6 +384,137 @@ Stop hooks get a 90 s timeout from `borg install`, and opencode's adapter gives 
 omp gives a stop 30 s, which no setting changes; borg's stop budget for omp is 28 s, which the adapter
 passes on as `BORG_STOP_BUDGET_MS`, so the call there stops after at most 25 s. A call that fails or
 runs out ends the turn without questions.
+
+## On screen
+
+Since 0.15.2 borg's text takes as little room on the engineer's screen as each harness allows. Engineers
+said borg's questions showed as big blocks and the agent's answers to them stretched its reply. Only the
+screen changes. The model reads the same text, byte for byte, and the stored transcript and what borg
+learns stay as they were. The one exception is opencode's answer fence (below). Learning reads the
+agent's answers from the stored message (`memory::declared`), never from the screen.
+
+Every fold fails open. On an error, an unknown shape, an older harness or a missing API, the screen
+shows the text as it is.
+
+**The agent's answers.** Borg's questions ask the agent to end its reply with one line per question,
+`<id>: applies` or `<id>: skip`. Each run of such lines folds into one line, `borg · 3 answered (1
+applies)`. One grammar decides what such a line is (`crates/borg/src/fold.rs`; the adapters carry a copy
+of `adapters/conformance/fold.ts`), and every fold agrees on each line of
+`crates/borg/tests/fixtures/declarations.txt`. Such a line may be bulleted, bold or backticked, name
+several ids, carry a reason in parentheses and end in a period (`- **<id>: applies.**`). A line it
+cannot read stays as it is. A malformed line (`id: applies-maybe`, `id:`, `: skip`) is never folded. An
+id must have the shape one of borg's id producers gives it. A lesson from a session's episode is `L`, the
+session id's first 8 characters (8 lowercase hex digits, or opencode's `ses_` and 4 letters or digits),
+`-` and digits (`L0a1b2c3d-17`, a veto's `Lno-0a1b2c3d-17`, a moved correction's
+`Lcorrect-0a1b2c3d-17`), or `-T` and a tool call's id in place of the digits (`L0a1b2c3d-T<call>`).
+Others are a review finding's `LV<run>#<n>`, its run as its harness names it (a Claude Code workflow's
+`wf_1a2b3c4d-5e6`, an opencode session's `ses_` and 26 letters or digits, an omp session's directory
+`2026-10-28T10-00-00-000Z_<uuid>`), or a loose run's `LV<run>#<agent>.<n>` (Claude Code's Agent-tool
+sub-agents: `agents-<uuid>` and the agent's hex id; Codex: two UUIDs), a regret's `LR<commit>-<fix>` (10 lowercase hex digits each),
+an imported lesson's `I` and 12 hex digits, and an expert's `<label>-<version>:<n>` (`java-10.0.0:3`).
+`fold.rs` lists them all, and a test builds ids with the producers themselves and folds each; it keeps
+them in `crates/borg/tests/fixtures/producer_ids.txt`, which every TypeScript copy must fold too. So
+`Tests: skip`, YAML's `skip: true`, words that start like an id and hold a digit (`I18n: skip`,
+`L10n: applies`, `Linux-6: applies`, `Level-3: skip`, `LVM#2: skip`, `LVersion#2: applies`), and a time, port or version before the colon
+(`10:30 skip`, `localhost:8080: applies`, `k8s:1 skip`) never fold. Neither does a lesson id no producer
+in this borg makes, such as one an older borg named by hand: it shows as written.
+
+| What | Claude Code | omp | opencode 1.x | opencode 2.x |
+|---|---|---|---|---|
+| Context at a prompt or tool call (lessons, messages, a detached check's questions) | hidden | hidden | hidden | hidden |
+| A stop that continues the turn (`BORG_ASYNC=off`, the dependency experts' notes) | 2.1.163 and later: a neutral row (`Stop hook feedback`; `Stop hook says:` on newer versions); before: the red `Stop hook error` row | hidden | one row: `borg: 2 questions on your last turn` | one muted row: `◈ borg: 2 questions on your last turn` |
+| A `borg listen` wake | one dim row, as before | one dim row: `◈ borg: 2 messages  (ctrl+o)`, or `◈ borg: 1 message and 2 questions  (ctrl+o)` with a detached check's questions | one row: `borg: 2 messages`, or `borg: 1 message and 2 questions` with a detached check's questions | one muted row: `◈ borg: 2 messages`, likewise |
+| A tool call borg refused (a pause, a taken hand-off) | as before | one row, with omp 18.17.0 or newer and one of omp's settings | compact, as before | compact, as before |
+| The agent's answer lines | one line, from 2.1.152 | one line, with omp 18.14.0 or newer and one of omp's settings | shown as written | one line, from 2.4.0 |
+
+The versions and screens were measured on 2026-12-16 and 2026-12-17 against Claude Code 2.1.150,
+2.1.152, 2.1.162, 2.1.163 and 2.1.350, omp 19.7.0, and opencode 1.19.0 and 2.5.1, each driven by a local
+mock model at 0 tokens.
+
+**Claude Code.**
+
+- **The answer lines.** `borg install claude` adds a `MessageDisplay` hook, `borg hook claude display`,
+  when `claude --version` is 2.1.152 or later. Claude Code 2.1.150 does not know that event and opens a
+  blocking "Settings Warning" dialog at every start. So an older CLI, or one whose version borg cannot
+  read, gets no such hook, and a reinstall after a downgrade removes it. Uninstall removes it without
+  asking the CLI. `borg doctor` warns about the hook on an older CLI and about a missing one on a newer
+  CLI.
+- **How it folds.** Claude Code sends each reply's text in batches of whole lines. The hook drops each
+  answer line from its batch and counts it. Every other line stays, blank lines too. The reply's last
+  batch ends with the one summary line. The count between batches is kept in
+  `<state>/display/<message id>`, written atomically and removed at the last batch. A reply whose last
+  batch never came leaves its file, and a later reply's last batch removes files older than 24 h (at most
+  64 looked at each time).
+- **Its cost.** It runs before anything else in `borg`: no store, no lock, no presence, no statistics. A
+  batch without an answer line, other than the last, reads no file. Each call costs O(batch). Any error,
+  or a repo that routes off, gives no output and exit 0, so the batch shows as written.
+- **A stop that continues the turn.** From 2.1.163 on, borg answers such a stop with the Stop hook's
+  `hookSpecificOutput.additionalContext`: a neutral row and the same one extra round. 2.1.162 ends the
+  turn on that answer and the questions are lost. So older versions keep `{"decision":"block"}` and its
+  red row. A text over 10,000 UTF-16 code units (JavaScript's `length`, where a character outside the Basic Multilingual Plane, such as most emoji, counts two) keeps
+  the block too: Claude Code would save such an
+  `additionalContext` to a file and give the model only a preview.
+- **Where the version comes from.** The `version` of the newest line in the session's transcript that
+  names one, of any type, read once from the transcript's last 256 KiB, with no wait. No such line, a
+  version borg cannot read, or an unreadable transcript means the block, which continues the turn as
+  well. A new session's first stop can come before Claude Code wrote any such line: on 2.1.163, 5 of 6
+  first stops against an instant mock model got the block, and 0 of 3 against one that took 3 s.
+- **Limits.** A resumed session (`--resume`) shows its earlier replies as written. The hook takes a
+  reply's batches to come one after another, as measured; two batches of one reply at once could make
+  the summary count too few. After a downgrade below 2.1.163, resuming a session a newer Claude Code
+  wrote can lose one round of questions: the first stop may read the newer version from the old lines
+  before the resumed turn's lines are written, and the older CLI ends the turn on the `additionalContext`.
+  The lessons stay; only that round is skipped.
+
+**omp.** The adapter registers each part only where omp has its API, and each part falls back to omp's
+own drawing.
+
+- **A wake** is one dim row on every omp version borg supports. Like opencode's row, it counts what the
+  wake's ids name, never its text: the messages, and a detached check's questions, one per
+  `L@<check>:<lesson>` id. The ids ride in the card's `details`, which omp hands the renderer and never
+  the model. A card without them (one an older extension sent) shows its first line. Ctrl+O shows the
+  whole card.
+- **The answer lines** fold on omp 18.14.0 and later, while omp's setting
+  `extensionRenderers.assistantText` is on. While the reply streams, its last line is drawn as it is.
+- **A refused tool call** is one row on omp 18.17.0 and later, while `extensionRenderers.transcriptPresenters`
+  is on. Ctrl+O shows the whole card.
+- **The footer** reads `borg · listening · 1 message waiting · 3 read`: whether the session listens,
+  the messages its held wakes name, and the messages borg showed the model. It counts no questions.
+- **The settings.** Both are off by default, and no extension can turn them on:
+  `omp config set extensionRenderers.assistantText true` and
+  `omp config set extensionRenderers.transcriptPresenters true` do. `borg doctor` notes each one's state,
+  as `omp config get` answers for the agent dir borg's adapter is in (3 s at most).
+- **Limits.** Ctrl+O does not bring folded answer lines back; the session file keeps them. A call
+  refused before omp restarted (`omp -c`) shows its full card.
+
+**opencode.**
+
+- **Questions and wakes.** On opencode 1 the plugin sends a message of two parts: an `ignored` part
+  with the label, which the TUI draws and the model never gets, and a `synthetic` part with the text,
+  which the model gets and the TUI never draws. Both carry `metadata: {borg: true}`, so the echo is
+  known as borg's. On opencode 2 it calls `session.synthetic` with the label as its `description`. The TUI
+  draws one muted `◈` row, the model reads the text once, and no prompt hook runs, so no echo comes
+  back. The waiter hears `sent` once opencode took a wake in, and `failed` when opencode refused it.
+- **The answer fence.** Borg's questions ask opencode's agent to put its answer lines in a code block
+  fenced ```` ```borg ````. This is the one change to the model's text, and only on opencode
+  (`Caps::declaration_fence`). `memory::declared` reads the lines inside the fence as outside it, and
+  `strip_declaration` drops the fence once it is empty.
+- **The TUI plugin.** `plugins/borg-tui/tui.tsx` draws a `borg` block as one muted line and counts the
+  session's answers in the prompt's footer. A block still streaming folds only its whole lines. `borg
+  install opencode` and `borg setup` write it beside `plugins/borg.ts` only when `opencode --version` is
+  2.4.0 or later, the first release whose code-block renderers get the block's text. An older opencode,
+  or one whose version borg cannot read, gets none, and a reinstall after a downgrade removes this borg's
+  copy and the emptied `borg-tui/`.
+  Uninstall removes it without asking the CLI. Each `borg doctor` warning names the step that clears
+  it. On opencode 2.4.0 or later, a missing or other plugin text needs `borg install opencode --apply`,
+  which writes this borg's. On an older opencode, or one whose version borg cannot read, this borg's
+  copy needs the same command, which takes it out. Any other text there (an edit, or an older borg's
+  copy) install leaves alone, so the warning says to remove it by hand.
+- **Limits.** opencode 1 and opencode 2.0 to 2.3 show the answer lines as written, in their fenced code
+  block: opencode 1 has no display-only hook for them, and 2.0 to 2.3 get no TUI plugin. The TUI plugin
+  was checked live on 2.5.1; its 2.4.0 gate comes from opencode's changelog. On opencode 2, a wake or a
+  stop's questions sent while an `/undo` is staged are taken in but start no turn: they reach the model
+  with the engineer's next prompt.
 
 ## Live mode (removed in 0.7.6)
 

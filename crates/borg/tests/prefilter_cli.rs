@@ -6,9 +6,13 @@
 // Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use common::round;
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("borg-prefilter-cli-{name}-{}", std::process::id()));
@@ -82,7 +86,11 @@ fn borg(root: &Path, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> String
         .stderr(Stdio::null());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into()
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    // A hook fails open with exit 0, so an empty answer from a crash never passes for "nothing to say".
+    assert!(out.status.success(), "borg {args:?} exited {:?}: {stdout}", out.status);
+    stdout
 }
 
 /// One turn: the engineer's prompt, then the Stop with the drone's final message. Returns the Stop's output.
@@ -117,7 +125,7 @@ fn a_chat_turn_skips_the_model_and_a_matching_turn_reaches_it() {
     // The next turn is about the lesson: only this turn counts, and it passes the gate.
     let out = turn(&root, "s1", "how should the realtime session send?", WORK, &[]);
     assert_eq!(calls(&root), 1, "the matching turn asks the model once");
-    assert!(out.contains("block") && out.contains("websocket send lock"), "{out}");
+    assert!(round(&out).is_some_and(|r| r.contains("websocket send lock")), "{out}");
     let s = state(&root, "s1");
     assert!(s.contains("#borg-predict-cost 0.0500") && s.contains("#borg-asked Llock"), "{s}");
 

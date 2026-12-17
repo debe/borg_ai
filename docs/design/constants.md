@@ -1,7 +1,7 @@
 # Numeric constants by kind
 
 Every numeric constant's doc comment says its kind and why it has its value. This file lists them by
-kind, as the code labels them in 0.15.0. Paths are relative to `crates/`; the adapters are under
+kind, as the code labels them in 0.15.2. Paths are relative to `crates/`; the adapters are under
 `crates/borg/assets/adapters/`. Rows name a constant or a function, never a line, because lines move.
 When a doc comment and this file disagree, the doc comment is right and this file is stale.
 
@@ -113,9 +113,13 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 |---|---|---|---|
 | `borg/src/listen.rs` | `REWAKE` | 2 | Claude Code's `asyncRewake`: the exit code of a background hook that wakes the model, its stderr the text the model gets |
 | `borg/src/harness/claude.rs` | `WAIT_TIMEOUT_S` | 7 days | Claude Code ends a hook past its `timeout` silently; a week, so an idle session's waiter outlives any break (also a guard), under 2^31 ms, a JavaScript timer's limit (measured 2026-11-09) |
-| `borg/src/harness/claude.rs` | `CONTEXT_CHARS` | 10,000 chars | Claude Code saves a longer `additionalContext` to a file and gives the model a preview (2.1.312, read 2026-10-28) |
+| `borg/src/harness/claude.rs` | `CONTEXT_CHARS` | 10,000 | Claude Code saves a longer `additionalContext` to a file and gives the model a preview (2.1.312, read 2026-10-28), measured by JavaScript's `length`: UTF-16 code units, a character outside the Basic Multilingual Plane (most emoji) two. So a stop that continues the turn with a longer text keeps the block (`continue_stop`, which counts code units); the context budgets (`Caps::context_chars`) count chars |
 | `borg/src/harness/codex.rs` | `CONTEXT_CHARS` | 10,000 chars | Codex's default `additionalContextLimit`: a longer one is cut to its head and tail (measured on 0.153.2, 2026-10-28) |
 | `borg/src/harness/omp.rs` | `HANDLER_LIMIT`, `SHUTDOWN_LIMIT` | 30 s, 2 s | How long omp waits for an extension's handler, and for `session_shutdown`'s (18.13.1); no setting changes them |
+| `borg/src/harness/claude.rs` | `MESSAGE_DISPLAY_SINCE` | 2.1.152 | The first Claude Code with the `MessageDisplay` hook; 2.1.150 opens a blocking "Settings Warning" dialog at every start for an event it does not know (measured 2026-12-16 on 2.1.150, 2.1.152 and 2.1.350). `borg install` writes the hook only for a CLI that meets it (`Harness::since`) |
+| `borg/src/harness/claude.rs` | `STOP_CONTEXT_SINCE` | 2.1.163 | The first Claude Code whose Stop hook continues the turn with `additionalContext`; 2.1.162 ends the turn and the text is lost (measured 2026-12-16 on 2.1.162, 2.1.163 and 2.1.350). Before it, with no version in the transcript, or for a text over `CONTEXT_CHARS`, the block (`continue_stop`) |
+| `borg/src/harness/omp.rs` | `RENDERER_SETTINGS` | `extensionRenderers.assistantText` from 18.14.0, `extensionRenderers.transcriptPresenters` from 18.17.0 | omp's settings, off by default, that the adapter's reply fold and refusal row draw behind, each with the first release that has it and its API (read in omp's source at the tags); no extension can switch them on, and `borg doctor` asks omp for them |
+| `borg/src/harness/opencode.rs`, `opencode/tui/tui.tsx` | `TUI_SINCE`, `SINCE` | 2.4.0 | The first opencode whose `registerCodeBlockRenderer` hands the TUI plugin a block's text (opencode's CHANGELOG at v2.4.0; loaded live on 2.5.1). `borg install` writes `plugins/borg-tui/` only for an `opencode --version` that meets it (`AdapterPart::since`; an unknown version does not); the plugin itself registers nothing on an older or unknown `app.version` |
 
 ## Guard
 
@@ -200,7 +204,10 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | opencode adapter | `MAX_ROUNDS` | 1 | The plugin prompting the drone in a loop: questions per engineer prompt |
 | opencode adapter | `LISTEN_MS` | 10 s | The plugin's own `borg listen --session` call |
 | opencode adapter | `MAX_DEPTH` | 32 parents | A cycle of parent session ids, or a chain deeper than opencode builds, spinning `root` |
-| omp adapter | `CALLS_KEPT` | 256 calls | Tool calls whose approval never resolved growing the extension's input map for the life of omp |
+| omp adapter | `CALLS_KEPT` | 256 calls | Tool calls whose approval never resolved growing the extension's input map for the life of omp; also the calls borg refused, which the refusal row remembers |
+| `borg/src/harness/display.rs` | `STALE`, `SWEEP` | 24 h, 64 entries | A reply whose last batch never came (a signal, a crash) leaving its count file: each last batch removes files older than `STALE`, looking at no more than `SWEEP` entries |
+| `borg/src/harness/display.rs` | `ID_CHARS` | 128 chars | A message id becoming a long file name; longer ones show as written (Claude Code's are UUIDs, 36 characters) |
+| `borg/src/harness/omp.rs` | `CONFIG_TIMEOUT` | 3 s | `borg doctor` waiting for one `omp config get` (about 0.2 s measured on omp 19.7.0) |
 | omp and opencode adapters | `FALLBACK` | the harness's `BUDGETS` and `OUTPUT_TAIL` | Only until borg's first answer carries `"budgets"`; a test keeps the copies equal. opencode's are guards; omp's stop and end are derived from omp's handler limits, the rest guards |
 | `borg/src/reexec.rs` | `BUSY_TRIES`, `PROBE_WAIT`, `ALONE_WAIT` | 20 tries 25 ms apart, 10 s, 2 s | Re-exec of a busy file, a new binary that hangs on `--help`, other threads never ending |
 | `borg/src/runner.rs` | `DRAIN_GRACE` | 1 s | A detached process holding a model call's pipe past its deadline |
@@ -391,6 +398,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/vectors.rs` | `SEGMENT_BITS` | 11 | SeekStorm's own default for an index of this size; borg-search's seek.rs uses it |
 | `borg/src/attention.rs` | `MIN_ALPHA`, `WINDOW`, `EXPLORE` | 0.001, 200 checks, 1 in 10 | The attention cut's floor (999 labels before it moves while the fixed rule misses none), drift window and exploration rate; used only under `BORG_STOP_ATTENTION=on` |
 | `borg/src/listen.rs` | `HOLD_PCT`, `GAPS_KEPT` | 95th percentile, 64 gaps | A hold is the session's own gap at the 95th percentile (nearest rank) of its latest 64 of each kind, never below its floor |
+| `borg/src/harness/claude.rs` | `VERSION_TAIL` | 256 KiB | The transcript's end read, once and with no wait, for the running Claude Code version (`transcript_version`): the newest whole line in it that names a version decides, of any type (user, assistant, attachment and system lines carry one); none in it reads as unknown, and the stop keeps the block |
 | `borg/src/harness/claude.rs` | `TAIL_CHUNK` | 64 KiB | The first read from a transcript's end (`turn_so_far`), doubled at each further one: a turn's tail takes one small read |
 | `borg/src/assimilate.rs` | `NOTICE_CHARS` | 200 chars | How far into a failed tool call's first line the harness's rejection notice is looked for: past it the same words are the tool's own output. Not a display length: it decides what counts as a rejection |
 | `borg/src/listen.rs` | `TICK`, `LOOK` | 250 ms, 2 s | The waiter's poll: one `stat` per tick, a look at the session when the log is unchanged |
@@ -510,6 +518,7 @@ later value would be compared against.
 | `borg-web/ui/src/paint.rs` | `LIGHT_MIN`, `LIGHT_DORMANT`, `LIGHT_LEVELS`, `SPILL`, `SPILL_R`, `SPILL_PX`, `GRATING` | 0.35, 0.1, 8, 0.6, 0.035, 5 px, 0.55 | A lesson's light: its opacity for the weakest lesson (1 for the strongest) and a dormant one, at 8 levels so lights batch; the glow round it as a share of its opacity, its world radius and least pixels; a deck grating's opacity |
 | `borg-web/ui/src/paint.rs` | `PLATE_SHADES`, `PLATE_FOGS` | 24, 8 | The shades (stepped by their square root, so the dark shell keeps its variety) and fog levels the core's plating is drawn in |
 | opencode adapter | `LOG_CHARS`, `LOG_ARGS` | 200 chars, 2 arguments | What a line of `$BORG_OPENCODE_LOG` keeps of borg's answer and of the command it ran |
+| omp adapter | `WAKE_LINE_CHARS`, `REFUSAL_CHARS` | 100, 120 chars | A wake card's row when the card carries no ids (one an older extension sent): its first line, and a refused call's row (the tool and the refusal's first clause) |
 
 ## Experiment
 
@@ -540,9 +549,9 @@ labelled.
 | "Idle" | presence.rs `IDLE_MS` 30 min (display), listen.rs `TURN_IDLE_MS` 5 min (a learned hold's prior), outcome.rs `IDLE_MS` 24 h (a session's end) | Three meanings, three names |
 | 2,000 | conscience.rs `EARLY_CHARS`, learn.rs `PROPOSAL_CHARS`, borg-trace `REFUSAL_CHARS` (chars); notes/regress.rs `Cfg::default` `max_lines` (lines); borg-web `PAGE_MAX` (rows) | Different bounds, each labelled |
 | 160 / 240 / 300 chars | stats.rs `FEED_CHARS`, whole.rs's line, why.rs caps, facets, queen.rs `QUOTE_CHARS`, conscience.rs `EARLY_QUESTION_CHARS`, predict.rs `JUDGE_REASON_CHARS` (240, a verdict's reason) | Each labelled |
-| 120 / 200 chars | top.rs `MESSAGE_CHARS`, escalation.rs `ANSWER_CHARS`, notify.rs `BODY_CHARS`; veto.rs `EVIDENCE_CHARS`, conscience.rs `EARLY_CONSEQUENCE_CHARS`, the opencode adapter's `LOG_CHARS` (display), assimilate.rs `NOTICE_CHARS` (method) | Each labelled |
+| 120 / 200 chars | top.rs `MESSAGE_CHARS`, escalation.rs `ANSWER_CHARS`, notify.rs `BODY_CHARS`; veto.rs `EVIDENCE_CHARS`, conscience.rs `EARLY_CONSEQUENCE_CHARS`, the opencode adapter's `LOG_CHARS` and the omp adapter's `REFUSAL_CHARS` (display), assimilate.rs `NOTICE_CHARS` (method) | Each labelled |
 | 2 per check | select.rs `PLACEBO_SLOTS`, whole.rs `TAIL_SAMPLE` | The judge's extra lessons from the fixed rule's placebo draw (withholding is rationed by the gate, not by this); the grader's |
-| 64 | msg.rs `WINDOW_CAP` (derived), listen.rs `GAPS_KEPT` (method), sweep.rs `HASHED` (method, bytes), assimilate.rs `OPEN_CALLS` (guard, calls) | A window's ceiling; the gaps a hold reads; the bytes whose hash says a transcript is unchanged; the open tool calls kept between sweeps |
+| 64 | msg.rs `WINDOW_CAP` (derived), listen.rs `GAPS_KEPT` (method), sweep.rs `HASHED` (method, bytes), assimilate.rs `OPEN_CALLS` (guard, calls), harness/display.rs `SWEEP` (guard, entries) | A window's ceiling; the gaps a hold reads; the bytes whose hash says a transcript is unchanged; the open tool calls kept between sweeps; the stale counts one reply's last batch looks at |
 | 1 min | msg.rs `FLOOR_MS` (the engineer's ceiling) | The longest a sender waits on a full message window |
 | 10 min | msg.rs `V1_RATE_MS` (protocol), listen.rs `TOOL_MS` (a learned hold's floor), update.rs `CHECKING_MS` (guard), borg-web ui messages.rs `GROUP_GAP_MS` (display) | 0.5.0's message rate; a tool call's hold; one release check at a time; a chat bubble group's gap |
 | 10⁻⁹ | select/replay.rs `CLAMP` (guard), `COIN` and `SAME` (method) | A probability kept off 0 and 1; a prediction that is 1/2; two recalls that are equal |

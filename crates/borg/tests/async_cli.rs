@@ -12,7 +12,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{answer, blocking_fake, borg, context, prompts, release, setup, state};
+use common::{answer, blocking_fake, borg, context, no_round, prompts, release, round, setup, state};
 use serde_json::{Value, json};
 
 const ASYNC: [(&str, &str); 3] = [("BORG_ASYNC", "on"), ("BORG_PREFILTER", "off"), ("BORG_EARLY", "off")];
@@ -123,7 +123,7 @@ fn the_stop_returns_while_the_model_still_runs() {
     let out = stop(&root, "a1", &ASYNC);
     // The fake cannot answer before `release`: a stop that waited for its check would find it done.
     assert!(state(&root, "a1", "checked").is_empty() && state(&root, "a1", "queued").is_empty(), "the stop returned before the check answered");
-    assert!(!out.contains("block"), "no block: {out}");
+    assert!(no_round(&out), "no block: {out}");
     let ctx = state(&root, "a1", "ctx");
     assert!(ctx.contains("#borg-checking @"), "the turn ends at the stop: {ctx}");
     let ids = checks(&root, "a1");
@@ -158,7 +158,7 @@ fn async_off_blocks_as_before() {
     hook(&root, "o1", "prompt", json!({"prompt": "Tidy the budget handling of the Orion net"}), &env);
     edit(&root, "o1", &env);
     let out = stop(&root, "o1", &env);
-    assert!(out.contains("\"decision\":\"block\"") && out.contains("[Mdrain]"), "{out}");
+    assert!(round(&out).is_some_and(|r| r.contains("[Mdrain]")), "{out}");
     assert!(!state(&root, "o1", "ctx").contains("#borg-checking"));
     assert!(jobs(&root, "o1").is_empty() && state(&root, "o1", "checked").is_empty());
     assert_eq!(prompts(&root).len(), 1, "the stop's own call");
@@ -389,7 +389,7 @@ fn a_stop_returns_while_the_session_lock_is_held() {
     let lock = dir(&root).join("h1.live.lock");
     std::fs::write(&lock, format!("{} {now}\n", std::process::id())).unwrap();
     let out = stop(&root, "h1", &ASYNC);
-    assert!(!out.contains("block") && state(&root, "h1", "checked").is_empty(), "returned at once: {out}");
+    assert!(no_round(&out) && state(&root, "h1", "checked").is_empty(), "returned at once: {out}");
     let ids = checks(&root, "h1");
     assert_eq!(ids.len(), 1, "the turn ends at the stop: {ids:?}");
     until("the model call", || root.join("started").exists());

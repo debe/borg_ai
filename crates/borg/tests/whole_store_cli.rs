@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{answer, borg, context, prompts, setup, state, turn, turn_as};
+use common::{answer, borg, context, no_round, prompts, round, setup, state, turn, turn_as};
 use serde_json::{Value, json};
 
 /// The lesson ids in a prompt's lesson block (whole layout: between `## Lessons` and `## Current work`).
@@ -23,7 +23,7 @@ const ALL: [(&str, &str); 2] = [("BORG_STOP_POOL", "all"), ("BORG_PREFILTER", "o
 fn the_whole_pool_is_every_allowed_lesson_lessons_first_and_done_ones_drop_out() {
     let root = setup("pool");
     let out = turn(&root, "w1", "Tidy the budget handling of the net", &[], "Done: the budget place is drained.", &ALL);
-    assert!(out.contains("block") && out.contains("explicit consumer"), "the model's pick is asked: {out}");
+    assert!(round(&out).is_some_and(|r| r.contains("explicit consumer")), "the model's pick is asked: {out}");
     let p = &prompts(&root)[0];
     assert!(p.starts_with("You are the consequence model") && p.find("## Lessons") < p.find("## Current work"), "{p}");
     assert!(
@@ -66,7 +66,7 @@ fn the_classic_format_asks_about_the_whole_pool_in_the_shortlist_layout() {
     let root = setup("classic");
     let env = [("BORG_STOP_POOL", "all"), ("BORG_STOP_FORMAT", "classic"), ("BORG_PREFILTER", "off")];
     let out = turn(&root, "c1", "Tidy the budget handling of the net", &[], "Done: the budget place is drained.", &env);
-    assert!(out.contains("block") && out.contains("explicit consumer"), "the model's pick is asked: {out}");
+    assert!(round(&out).is_some_and(|r| r.contains("explicit consumer")), "the model's pick is asked: {out}");
     let p = &prompts(&root)[0];
     // predict::prompt's layout: the work first, then the lessons as `situations: ... -> consequence: ...`.
     assert!(p.find("## Current work") < p.find("## Lessons"), "{p}");
@@ -129,7 +129,7 @@ fn the_edits_gate_asks_only_after_a_turn_that_changed_something() {
     // An edit with chat-only words, which the lexical gate would skip: the model is asked.
     let out = turn(&root, "e1", "go", &[("Edit", json!({"file_path": "/x/net.rs", "old_string": "a", "new_string": "b"}))], "done", &env);
     assert_eq!(prompts(&root).len(), 1);
-    assert!(out.contains("block"), "{out}");
+    assert!(round(&out).is_some(), "{out}");
     // The rework after the block, then the second Stop (stop_hook_active): the marker is consumed there.
     let cwd = root.join("harbor_orion");
     borg(&root, "post_tool", &json!({"session_id": "e1", "cwd": cwd, "tool_name": "Write", "tool_input": {"file_path": "/x/a"}}), &env);
@@ -154,7 +154,7 @@ fn graded_blocks_only_for_a_three_and_hands_twos_and_ones_over_free_once() {
     // A 2 and a 1: no block; both wait for the next prompt or touch.
     answer(&root, &[("Mdrain", 2), ("G0", 1)]);
     let out = turn(&root, "g1", "Tidy the budget handling of the net", &[], "Done: the budget place is drained.", &env);
-    assert!(!out.contains("block"), "2s and 1s alone never block: {out}");
+    assert!(no_round(&out), "2s and 1s alone never block: {out}");
     let p = &prompts(&root)[0];
     assert!(p.contains("Grade each lesson you return: 3 = this work clearly runs into the consequence") && p.find("Grade each") < p.find("## Lessons"), "{p}");
     assert!(state(&root, "g1", "cost").contains("graded applied=2 ask=0 free=2 queued"), "{}", state(&root, "g1", "cost"));
@@ -169,7 +169,7 @@ fn graded_blocks_only_for_a_three_and_hands_twos_and_ones_over_free_once() {
     // A 3 blocks: the block asks the 3, the 2 and the 1, and nothing the model did not grade (no widening).
     answer(&root, &[("G1", 1), ("New", 3), ("G2", 2)]);
     let out = turn(&root, "g1", "now the retries", &[], "Retries use a fixed delay, also for invoices and tomatoes.", &env);
-    assert!(out.contains("block"), "{out}");
+    assert!(round(&out).is_some(), "{out}");
     let asked = state(&root, "g1", "ctx").lines().rev().find_map(|l| l.strip_prefix("#borg-asked ")).unwrap().to_string();
     // `<ids> @<check>`: the block's check (select.rs `check_id`).
     let mut ids: Vec<&str> = asked.split(" @").next().unwrap().split(',').collect();

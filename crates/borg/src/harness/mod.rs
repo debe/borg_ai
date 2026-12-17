@@ -5,7 +5,8 @@
 //! none, and Codex's need only its patch tool turned into an edit (`Harness::normalise`).
 //! So the core differs per harness only in data: how `borg install` wires it ([`Wiring`], `target`),
 //! what reaches its model and when ([`Caps`]), where the turn's work and the drone's last message come
-//! from ([`Transcript`]), and the stop's time budget. The hook (hook.rs), install (install.rs) and
+//! from ([`Transcript`]), the stop's time budget, and how a stop that continues the turn is answered
+//! ([`Harness::continue_stop`], read back by [`continues`]). The hook (hook.rs), install (install.rs) and
 //! every other module ask these, never the harness's name.
 //!
 //! Adding a harness: one module here, a line in [`ALL`], and an adapter where the harness has no command
@@ -18,9 +19,11 @@ use serde_json::Value;
 
 pub mod claude;
 pub mod codex;
+pub mod display;
 pub mod omp;
 pub mod opencode;
 pub mod sim;
+pub mod version;
 pub mod wiring;
 
 /// One coding agent borg can run in.
@@ -30,6 +33,21 @@ pub trait Harness: Sync {
     fn caps(&self) -> Caps;
     /// What `borg install` writes.
     fn wiring(&self) -> Wiring;
+    /// Files copied whole beside a [`Wiring::AdapterFile`] ([`AdapterPart`]: opencode 2's TUI plugin,
+    /// `borg-tui/tui.tsx`): `borg install` writes each its CLI loads, uninstalls each (then the directory
+    /// holding it, once empty) and checks each as it does the adapter. Default: none.
+    fn adapter_parts(&self) -> &'static [AdapterPart] {
+        &[]
+    }
+    /// The canonical events of [`Wiring::CommandHooks`] whose hook needs the harness's CLI at or past a
+    /// version (Claude Code's `MessageDisplay`, which an older one warns about at every start): `borg
+    /// install` writes such a hook only when the probed CLI meets it (`version::meets`: an unknown
+    /// version does not), and removes it otherwise; uninstall removes it and asks no CLI; `borg doctor`
+    /// warns about one wired on a CLI that does not meet it and one missing on a CLI that does. Default:
+    /// none.
+    fn since(&self) -> &'static [(&'static str, version::Version)] {
+        &[]
+    }
     /// The config file `borg install` writes, under `home`; `var` reads the harness's own config-dir
     /// variables (`--home` gives none, so nothing outside `home` is reached).
     fn target(&self, home: &Path, var: &dyn Fn(&str) -> Option<PathBuf>) -> PathBuf;
@@ -69,6 +87,59 @@ pub trait Harness: Sync {
     fn budgets(&self) -> Option<Budgets> {
         None
     }
+    /// The answer to a stop (`ev`) that continues the turn with `reason` for the model: one more round
+    /// of the same turn, in the shape this harness reads, which [`continues`] reads back. Every writer
+    /// of such an answer (the conscience's and the queen's questions, the experts' `expert_route::merge`,
+    /// `BORG_CRITIC`) writes the canonical `block`; hook.rs `main` passes every stop answer that
+    /// continues the turn through this, once, before anything else reads it. Default: the `block`,
+    /// which every harness's hook or adapter takes.
+    fn continue_stop(&self, reason: String, _ev: &Value) -> Value {
+        block(reason)
+    }
+}
+
+/// The canonical stop answer that continues the turn with `reason`: `{"decision":"block","reason"}`,
+/// what every harness's hook or adapter takes and the one shape borg's writers spell
+/// ([`Harness::continue_stop`] gives it the harness's own).
+#[must_use]
+pub(crate) fn block(reason: String) -> Value {
+    // Built by hand so `reason` moves in (`json!` would copy it); the keys in this order.
+    let mut m = serde_json::Map::new();
+    m.insert("decision".into(), Value::from("block"));
+    m.insert("reason".into(), Value::String(reason));
+    Value::Object(m)
+}
+
+/// A file copied whole beside a harness's adapter ([`Harness::adapter_parts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterPart {
+    /// Its path under the adapter's directory (`borg-tui/tui.tsx`).
+    pub(crate) path: &'static str,
+    /// Its content.
+    pub(crate) source: &'static str,
+    /// The first version of the harness's CLI ([`Harness::probe`]) that loads it: `borg install` writes
+    /// it only for a CLI that meets it ([`version::meets`]: an unknown version does not) and takes this
+    /// borg's copy out otherwise, so a reinstall after a downgrade removes it; uninstall removes it and
+    /// asks no CLI; `borg doctor` warns about one installed on a CLI that does not meet it and one
+    /// missing on a CLI that does. None: every version.
+    pub(crate) since: Option<version::Version>,
+}
+
+/// The text a stop answer `out` continues the turn with, in any shape a [`Harness::continue_stop`]
+/// writes: a block's `reason` (`""` for a block without one: it still holds the turn), or a Stop's
+/// `hookSpecificOutput.additionalContext` (Claude Code's other shape). None: the answer lets the turn
+/// end. The one test of "this stop was the turn's round" (listen.rs, the expert route's first round,
+/// the tests): no reader matches a shape on its own.
+#[must_use]
+pub fn continues(out: &Value) -> Option<&str> {
+    if out.get("decision").and_then(Value::as_str) == Some("block") {
+        return Some(out.get("reason").and_then(Value::as_str).unwrap_or_default());
+    }
+    let h = out.get("hookSpecificOutput")?;
+    if h.get("hookEventName").and_then(Value::as_str) != Some("Stop") {
+        return None;
+    }
+    h.get("additionalContext").and_then(Value::as_str)
 }
 
 /// One sub-agent of a [`Run`], as its transcript shows it.
@@ -165,6 +236,15 @@ pub struct Caps {
     pub pid_env: Option<&'static str>,
     /// How an idle session of the harness can be woken with a message.
     pub drone_wake: DroneWake,
+    /// What folds the drone's declaration lines and borg's answers on its screen ([`AnswerFold`]).
+    /// Display only: the model's text and the stored transcript stay as they are.
+    pub(crate) answer_fold: AnswerFold,
+    /// Borg's questions ask for the declaration lines inside a fenced ```` ```borg ```` block, which the
+    /// harness's screen renders folded (opencode 2.x's code-block renderer), wherever they are asked
+    /// (conscience.rs `render_for` and `render_late_for`: the stop's answer, the next prompt's queued
+    /// questions, the queen's stop, a `borg listen` wake). The one change to the model's text the folds
+    /// make.
+    pub declaration_fence: bool,
 }
 
 impl Caps {
@@ -264,6 +344,17 @@ pub enum DroneWake {
     /// through the harness's CLI (codex `codex queue --thread`). Its hooks run as children of the harness
     /// process, which sends no pid of its own.
     Queue,
+}
+
+/// What folds borg's text on a harness's screen (the declaration lines by [`crate::fold`]'s grammar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerFold {
+    /// Nothing: the screen shows the text as the model wrote it.
+    None,
+    /// borg's own display hook (`borg hook <name> display`, Claude Code's `MessageDisplay`).
+    DisplayHook,
+    /// The adapter's renderers (omp, opencode).
+    Adapter,
 }
 
 /// Where the turn's work and the drone's last message come from.
@@ -497,6 +588,56 @@ mod tests {
         // Claude Code's and Codex's own limit; omp and opencode set none: the guard, the strictest of those.
         let chars: Vec<(&str, usize)> = ALL.iter().map(|h| (h.name(), h.caps().context_chars())).collect();
         assert_eq!(chars, [("claude", 10_000), ("omp", 10_000), ("opencode", 10_000), ("codex", 10_000), ("sim", 10_000)]);
+        // Claude Code folds through borg's display hook, omp and opencode through their adapters; only
+        // opencode's questions ask for the fenced declaration block its code-block renderer needs.
+        let folds: Vec<(&str, AnswerFold, bool)> = ALL.iter().map(|h| (h.name(), h.caps().answer_fold, h.caps().declaration_fence)).collect();
+        assert_eq!(
+            folds,
+            [
+                ("claude", AnswerFold::DisplayHook, false),
+                ("omp", AnswerFold::Adapter, false),
+                ("opencode", AnswerFold::Adapter, true),
+                ("codex", AnswerFold::None, false),
+                ("sim", AnswerFold::None, false)
+            ]
+        );
+    }
+
+    /// Every harness's continuation is read back as the turn's round, with its text whole.
+    #[test]
+    fn every_harness_continue_stop_is_what_continues_reads() {
+        let ev = serde_json::json!({"session_id": "s", "hook_event_name": "Stop"});
+        for h in ALL {
+            let out = h.continue_stop("the questions".into(), &ev);
+            assert_eq!(continues(&out), Some("the questions"), "{}: {out}", h.name());
+        }
+    }
+
+    /// The canonical block, byte for byte as every harness's hook or adapter has read it.
+    #[test]
+    fn the_canonical_block_is_its_decision_then_its_reason() {
+        assert_eq!(block("two \"questions\"\n".into()).to_string(), r#"{"decision":"block","reason":"two \"questions\"\n"}"#);
+    }
+
+    #[test]
+    fn a_stop_continues_by_a_block_or_a_stops_additional_context_and_by_nothing_else() {
+        assert_eq!(continues(&serde_json::json!({"decision": "block", "reason": "r"})), Some("r"));
+        assert_eq!(continues(&serde_json::json!({"decision": "block"})), Some(""), "a block holds the turn, reason or not");
+        let ctx = serde_json::json!({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "q"}});
+        assert_eq!(continues(&ctx), Some("q"));
+        for ends in [
+            serde_json::json!({}),
+            Value::Null,
+            serde_json::json!({"decision": "approve", "reason": "r"}),
+            serde_json::json!({"continue": false, "stopReason": "paused"}),
+            serde_json::json!({"systemMessage": "borg: 2 messages"}),
+            serde_json::json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "q"}}),
+            serde_json::json!({"hookSpecificOutput": {"additionalContext": "q"}}),
+            serde_json::json!({"hookSpecificOutput": {"hookEventName": "Stop"}}),
+            serde_json::json!({"hookSpecificOutput": "Stop"}),
+        ] {
+            assert_eq!(continues(&ends), None, "{ends}");
+        }
     }
 
     /// An adapter's stop budget is the one its budgets name, and only adapters have budgets.

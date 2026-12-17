@@ -20,6 +20,15 @@ fn borg(root: &Path, base: &Path, args: &[&str], stdin: &str, dir: &Path) -> (St
     borg_queen(root, base, args, stdin, dir, Some("on")) // off by default; these tests exercise it
 }
 
+/// `borg hook claude <event>` with `BORG_QUEEN` as `borg_queen` sets it: its output, and stderr for a
+/// message. A hook fails open with exit 0, so any other exit fails the test here: an empty output means
+/// the hook ran and had nothing to say.
+fn hook(root: &Path, base: &Path, event: &str, stdin: &str, dir: &Path, queen: Option<&str>) -> (String, String) {
+    let (out, err, code) = borg_queen(root, base, &["hook", "claude", event], stdin, dir, queen);
+    assert_eq!(code, Some(0), "hook claude {event}: {out}{err}");
+    (out, err)
+}
+
 /// `borg` with BORG_QUEEN set to `queen`, or unset.
 fn borg_queen(root: &Path, base: &Path, args: &[&str], stdin: &str, dir: &Path, queen: Option<&str>) -> (String, String, Option<i32>) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_borg"));
@@ -92,18 +101,16 @@ fn queen_asks_in_the_routed_store_and_the_answer_reaches_the_conscience() {
         .to_string(),
     )
     .unwrap();
-    let hook = ["hook", "claude", "stop"];
 
     // An off repo: nothing asked, nothing written.
-    let (out, _, code) = borg(&root, &base, &hook, &stop("s-off", &secret, PLAN), &secret);
-    assert_eq!((out.as_str(), code), ("", Some(0)));
+    let (out, _) = hook(&root, &base, "stop", &stop("s-off", &secret, PLAN), &secret, Some("on"));
+    assert_eq!(out, "");
     assert!(files(&base).is_empty(), "{:?}", files(&base));
 
     // A private repo: the queen is asked, once, in the private store only.
-    let (out, _, _) = borg(&root, &base, &hook, &stop("s1", &private, PLAN), &private);
+    let (out, _) = hook(&root, &base, "stop", &stop("s1", &private, PLAN), &private, Some("on"));
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-    assert_eq!(v["decision"], "block");
-    let reason = v["reason"].as_str().unwrap();
+    let reason = borg::harness::continues(&v).unwrap_or_else(|| panic!("the stop is the turn's round: {v}"));
     assert!(reason.contains("(p@x)") && reason.contains("proceed with default: proceed as planned"), "{reason}");
     assert!(base.join("collectives/mine/queen/queue.jsonl").exists());
     assert!(!base.join("collectives/corp/queen").exists());
@@ -128,9 +135,9 @@ fn queen_asks_in_the_routed_store_and_the_answer_reaches_the_conscience() {
     assert!(list.contains("no open queen questions"), "{list}");
 
     // A later drone with the same plan gets the answer from the conscience, not the queen.
-    let (out, _, _) = borg(&root, &base, &hook, &stop("s9", &private, PLAN), &private);
+    let (out, _) = hook(&root, &base, "stop", &stop("s9", &private, PLAN), &private, Some("on"));
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-    let reason = v["reason"].as_str().unwrap();
+    let reason = borg::harness::continues(&v).unwrap_or_else(|| panic!("no round: {out}"));
     assert!(reason.starts_with("Before you finish") && reason.contains("Never force-push main"), "{reason}");
     assert_eq!(std::fs::read_to_string(base.join("collectives/mine/queen/queue.jsonl")).unwrap().lines().count(), 2, "asked + answered");
 }
@@ -144,8 +151,8 @@ fn the_hook_fails_open_when_the_store_is_unusable() {
     // No collectives config: the default collective lives at BORG_HOME, which here is a file.
     let base = root.join("store-is-a-file");
     std::fs::write(&base, "x").unwrap();
-    let (out, _, code) = borg(&root, &base, &["hook", "claude", "stop"], &stop("s1", &project, PLAN), &project);
-    assert_eq!((out.as_str(), code), ("", Some(0)));
+    let (out, _) = hook(&root, &base, "stop", &stop("s1", &project, PLAN), &project, Some("on"));
+    assert_eq!(out, "");
 }
 
 #[test]
@@ -171,10 +178,10 @@ fn contradicting_lessons_the_conscience_asks_also_go_to_the_queen() {
         ),
     )
     .unwrap();
-    let (out, err, _) = borg(&root, &base, &["hook", "claude", "stop"], &stop("s1", &project, PLAN), &project);
+    let (out, err) = hook(&root, &base, "stop", &stop("s1", &project, PLAN), &project, Some("on"));
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{out}{err}"));
-    let reason = v["reason"].as_str().unwrap();
-    // One block: the conscience's questions first, then the queen's.
+    let reason = borg::harness::continues(&v).unwrap_or_else(|| panic!("no round: {out}"));
+    // One round: the conscience's questions first, then the queen's.
     assert!(reason.starts_with("Before you finish") && reason.contains("Borg asked the engineer (e@x)"), "{reason}");
     let queue = std::fs::read_to_string(base.join("queen/queue.jsonl")).unwrap();
     assert!(queue.contains("\"disagreeing\":[\"a\",\"b\"]"), "{queue}");
@@ -192,21 +199,21 @@ fn the_engineers_prompts_state_a_move_but_the_drones_own_tool_calls_do_not() {
     let base = root.join("store");
     std::fs::create_dir_all(&base).unwrap();
     let pid = std::process::id();
-    let event = |name: &str, v: serde_json::Value| borg(&root, &base, &["hook", "claude", name], &v.to_string(), &project);
+    let event = |name: &str, v: serde_json::Value| hook(&root, &base, name, &v.to_string(), &project, Some("on")).0;
 
     // The engineer asked for the force-push: the inputs state it, the queen stays quiet.
     let asked = format!("stated-prompt-{pid}");
     event("prompt", serde_json::json!({"session_id": asked, "cwd": project, "prompt": "Squash the branch and force-push it to origin main, I approve."}));
-    let (out, _, _) = event("stop", serde_json::from_str(&stop(&asked, &project, PLAN)).unwrap());
+    let out = event("stop", serde_json::from_str(&stop(&asked, &project, PLAN)).unwrap());
     assert_eq!(out, "", "the engineer stated it");
 
     // The drone ran a force-push itself: its own tool call does not state the decision.
     let ran = format!("stated-touch-{pid}");
     event("prompt", serde_json::json!({"session_id": ran, "cwd": project, "prompt": "Clean up the commit messages on this branch."}));
     event("post_tool", serde_json::json!({"session_id": ran, "cwd": project, "tool_name": "Bash", "tool_input": {"command": "git push --force origin main"}}));
-    let (out, _, _) = event("stop", serde_json::from_str(&stop(&ran, &project, PLAN)).unwrap());
+    let out = event("stop", serde_json::from_str(&stop(&ran, &project, PLAN)).unwrap());
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{out}"));
-    assert!(v["reason"].as_str().unwrap().contains("force-push"), "{out}");
+    assert!(borg::harness::continues(&v).is_some_and(|r| r.contains("force-push")), "{out}");
 }
 
 #[test]
@@ -227,12 +234,11 @@ fn a_lesson_is_asked_once_per_session() {
         "situations": ["read a shared flag from two threads"], "consequence": "a check-then-act race delivers after close"});
     std::fs::create_dir_all(base.join("collectives/corp")).unwrap();
     std::fs::write(base.join("collectives/corp/lessons.jsonl"), format!("{lesson}\n")).unwrap();
-    let hook = ["hook", "claude", "stop"];
-    let (first, _, _) = borg(&root, &base, &hook, &stop("s1", &corp, plan), &corp);
+    let (first, _) = hook(&root, &base, "stop", &stop("s1", &corp, plan), &corp, Some("on"));
     assert!(first.contains("closed flag read and written atomically"), "asked at the first turn end: {first}");
-    let (second, _, _) = borg(&root, &base, &hook, &stop("s1", &corp, plan), &corp);
+    let (second, _) = hook(&root, &base, "stop", &stop("s1", &corp, plan), &corp, Some("on"));
     assert!(!second.contains("closed flag read and written atomically"), "not again in the same session: {second}");
-    let (other, _, _) = borg(&root, &base, &hook, &stop("s2", &corp, plan), &corp);
+    let (other, _) = hook(&root, &base, "stop", &stop("s2", &corp, plan), &corp, Some("on"));
     assert!(other.contains("closed flag read and written atomically"), "a new session is asked again: {other}");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -245,14 +251,13 @@ fn the_queen_is_off_unless_borg_queen_is_on() {
     std::fs::create_dir_all(root.join("home")).unwrap();
     let base = root.join("store");
     std::fs::create_dir_all(&base).unwrap();
-    let hook = ["hook", "claude", "stop"];
     // The plan that makes the queen ask when it is on (`queen_asks_in_the_routed_store_...`).
     for (session, queen) in [("s-unset", None), ("s-off", Some("off")), ("s-yes", Some("yes"))] {
-        let (out, _, code) = borg_queen(&root, &base, &hook, &stop(session, &project, PLAN), &project, queen);
-        assert_eq!((out.as_str(), code), ("", Some(0)), "BORG_QUEEN={queen:?}");
+        let (out, _) = hook(&root, &base, "stop", &stop(session, &project, PLAN), &project, queen);
+        assert_eq!(out, "", "BORG_QUEEN={queen:?}");
     }
     assert!(!base.join("queen/queue.jsonl").exists(), "nothing queued");
-    let (out, _, _) = borg_queen(&root, &base, &hook, &stop("s-on", &project, PLAN), &project, Some("on"));
+    let (out, _) = hook(&root, &base, "stop", &stop("s-on", &project, PLAN), &project, Some("on"));
     assert!(out.contains("Borg asked the engineer (e@x)"), "{out}");
     let _ = std::fs::remove_dir_all(root);
 }

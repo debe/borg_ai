@@ -63,7 +63,11 @@ confirm:
 - **Vectors:** fetches the model (~490 MB, once) and indexes every store with lessons. A failed
   download asks for a mirror (`BORG_VECTOR_URL`) and never stops setup.
 - **Wiring:** the hooks or adapter of each harness, and the `borg` skill, which teaches the agent itself
-  to explain borg, edit `collectives.json`, message other sessions and run these commands for you.
+  to explain borg, edit `collectives.json`, message other sessions and run these commands for you. It
+  writes what `borg install <harness> --apply` writes ([below](#what-borg-install-writes)), opencode's TUI
+  plugin included. The plan shows a diff of each config of yours it edits, and one line for each skill
+  file and for each adapter or adapter part it copies in new or takes out; an adapter or part that
+  replaces other text (an older borg's, or your edit) shows as a diff.
 - **Import:** optionally learns the 50 newest corrections from your past sessions (model calls).
 
 It ends with `borg doctor`. A second run changes nothing. Its flags are in [Commands](commands.md#overview).
@@ -249,13 +253,27 @@ up every file it changes. A second run changes nothing. `--home DIR` installs in
 testing.
 
 - **Claude Code:** one hook per event in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`):
-  `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` (90 s timeout) and
-  `SessionEnd`. Each runs `<path to borg> hook claude <event>`. Your other keys and hooks stay.
-  `PreToolUse` costs one `stat` until someone first [pauses](commands.md#pause-and-resume) a session; then
-  it refuses a paused session's tool calls.
+  `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop` (90 s timeout), a second
+  `Stop` for the background waiter (`wait`, `asyncRewake`), `SessionEnd`, and `MessageDisplay`, which
+  folds the drone's answer lines on screen ([On screen](delivery.md#on-screen)). Each runs `<path to borg>
+  hook claude <event>`. Your other keys and hooks stay. `PreToolUse` costs one `stat` until someone first
+  [pauses](commands.md#pause-and-resume) a session; then it refuses a paused session's tool calls.
+  `MessageDisplay` is written only when `claude --version` is 2.1.152 or later: 2.1.150 opens a blocking
+  "Settings Warning" dialog at every start for an event it does not know. On an older Claude Code, or one
+  whose version borg cannot read, install leaves it out and removes one an earlier install wrote; your
+  own `MessageDisplay` hooks stay. Uninstall removes it without running `claude --version`.
 - **omp:** copies the adapter to `~/.omp/agent/extensions/borg.ts` (or `$PI_CODING_AGENT_DIR/extensions`).
+  Two of its screen folds draw only while omp's own settings `extensionRenderers.assistantText` and
+  `extensionRenderers.transcriptPresenters` are on; both are off by default and borg never writes them.
+  `borg doctor` says which are on.
 - **opencode:** copies the adapter to `~/.config/opencode/plugins/borg.ts` (or
-  `$OPENCODE_CONFIG_DIR/plugins`, `$XDG_CONFIG_HOME/opencode/plugins`).
+  `$OPENCODE_CONFIG_DIR/plugins`, `$XDG_CONFIG_HOME/opencode/plugins`), and the TUI plugin to
+  `plugins/borg-tui/tui.tsx` beside it, which draws borg's answer blocks. The TUI plugin is written only
+  when `opencode --version` is 2.4.0 or later; on an older opencode, or one whose version borg cannot
+  read, install leaves it out and removes this borg's copy, then the empty directory; any other text
+  there (yours, or an older borg's) stays, and `borg doctor` says to remove it by hand. Uninstall, which
+  runs no `opencode --version`, removes the TUI plugin only when it is this borg's, then the empty
+  directory.
 - **Codex CLI:** one hook per event appended to `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`):
   `UserPromptSubmit` (30 s), `PreToolUse` (10 s), `PostToolUse` (30 s), `Stop` (90 s), `SessionEnd`
   (3 s, Codex's maximum) and `Interrupt` (3 s: an Esc ends the turn of a session that

@@ -69,7 +69,11 @@ fn borg(root: &Path, harness: &str, event: &str, input: &Value, env: &[(&str, &s
         .stderr(Stdio::null());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into()
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    // A hook fails open with exit 0, so an empty answer from a crash never passes for "nothing to say".
+    assert!(out.status.success(), "hook {harness} {event} exited {:?}: {stdout}", out.status);
+    stdout
 }
 
 fn state(root: &Path, session: &str) -> String {
@@ -137,7 +141,7 @@ fn a_named_scope_brings_its_lessons_early_once_and_stop_does_not_ask_them_again(
         "last_assistant_message": "Plan: Beacon replay with a control arm; the reset arc stays."});
     let out = borg(&root, "claude", "stop", &stop, &[]);
     let v: Value = serde_json::from_str(out.trim()).unwrap();
-    let reason = v["reason"].as_str().unwrap();
+    let reason = borg::harness::continues(&v).unwrap_or_else(|| panic!("no round: {out}"));
     assert!(reason.contains("control arm") && reason.contains("drained by an explicit consumer"), "{reason}");
     for acted in ["live hosts", "exactly the model"] {
         assert!(!reason.contains(acted), "{acted} was delivered early and acted on: {reason}");
@@ -262,7 +266,9 @@ fn the_consequence_model_path_asks_every_predicted_lesson_in_scope_first() {
         .stderr(Stdio::null());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    let out = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).to_string();
+    let done = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(done.status.success(), "hook claude stop exited {:?}: {out}", done.status);
     assert!(out.contains("Beacon fact 1"), "{out}");
     // In-scope first, then three of the model's generic picks; shown in the session's shuffled order.
     let ids = asked(&root, "m");

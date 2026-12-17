@@ -312,7 +312,9 @@ fn prompt(root: &Path, session: &str) -> String {
     let input = serde_json::json!({"session_id": session, "cwd": root.join("work"), "prompt": "fix the parser"});
     use std::io::Write;
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    let out = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).to_string();
+    let done = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(done.status.success(), "hook claude prompt exited {:?}: {out}", done.status);
     serde_json::from_str::<serde_json::Value>(&out)
         .ok()
         .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str().map(String::from))

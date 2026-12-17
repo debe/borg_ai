@@ -285,6 +285,13 @@ fn main() {
     if let ["check", "--job", job] = args.as_slice() {
         std::process::exit(borg::check_async::main(job));
     }
+    // A batch of the drone's text before its harness draws it (harness/display.rs): on every batch of
+    // every reply, so before anything else, and it never reaches `hook::main` (no store, presence,
+    // stats or lock). Exits 0 whatever happens: the batch then shows as it is.
+    if let ["hook", name, "display"] = args.as_slice() {
+        harness::display::main(name);
+        return;
+    }
     // The table is the CLI: a word it does not name is no command, whatever an arm below would take.
     if let Some(cmd) = args.first().filter(|c| !borg::completions::known(c)) {
         eprintln!("borg: unknown command {cmd} (borg help lists them)");

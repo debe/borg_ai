@@ -1,0 +1,22 @@
+# Ids built by borg's producers themselves (crates/borg/src/fold.rs `producer_ids`), one per line:
+# every head a declaration can name. Generated: the Rust test fails when it differs, and
+# `BORG_BLESS=1 cargo test -p borg-ai --lib fold::` rewrites it. Every TypeScript fold folds each
+# (adapters/conformance/declarations.test.ts). Every id is synthetic.
+L0a1b2c3d-1765432100000
+L0a1b2c3d-Ttoolu_01AbCdEfGh2345
+Lses_ab12-Tprt_0a1b2c3d4e5f
+Lno-0a1b2c3d-1765432100000
+Lcorrect-0a1b2c3d-1765432100000
+LVwf_9f8e7d6c-5b4#7
+LVses_0a1b2c3d4e5fAbCdEfGhIjKlMn#7
+LVagents-0a1b2c3d-4e5f-6789-abcd-ef0123456789#a0b1c2d3e4f5a6b7c.0
+LV2026-09-14T13-14-05-691Z_01a0a00d-0000-7000-8000-000000000001#7
+LV0199e0aa-1111-7222-8333-444455556666#0199e0aa-9999-7222-8333-444455556666.0
+java-10.0.0:1
+java-10.0.0:2
+c-1.2:1
+v-2.4.0:1
+LR9f8e7d6c5b-0a1b2c3d4e
+I92848126e712
+queen-0fc4d987918ba703
+q0fc4d987

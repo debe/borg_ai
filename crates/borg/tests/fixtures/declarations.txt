@@ -1,0 +1,269 @@
+# The drone's declaration lines (`<id>: applies|skip`), as the screen folds see them: one fixture for the
+# Rust fold (crates/borg/src/fold.rs), the TypeScript reference fold (adapters/conformance/fold.ts) and the
+# copies of it in the omp and opencode adapters. Every fold must agree with every case here, and on every
+# FOLD line `memory::declared` must read the same verdict for each id.
+#
+# The forms are the ones real transcripts show (plain, with a reason in brackets, several ids on a line),
+# plus the markdown a model may wrap them in. Every id is synthetic.
+#
+# Format: one case per line; blank lines and lines starting with `#` are comments. Fields are separated
+# by one tab. In a text field `\r`, `\n`, `\t` and `\\` stand for CR, LF, a tab and a backslash, and
+# `\u{…}` for the char of a hex code point (`\u{85}`); no other backslash escape exists, and a text field
+# holds no raw tab. A case whose text is empty is its tag alone (`KEEP`, `TEXT`), with no tab after it.
+#
+#   FOLD <tab> <id>=<applies|skip>[ <id>=<applies|skip>...] <tab> <line>
+#       A declaration line: the recogniser reads exactly these ids with these verdicts, in order.
+#   KEEP <tab> <line>
+#       Not a declaration line: shown as it is.
+#   TEXT <tab> <text>
+#   WANT <tab> <text, or NONE>
+#       A text and what the fold over its lines makes of it (NONE: nothing to fold, the text stays).
+#       A WANT follows its TEXT on the next case line.
+
+# ---------------------------------------------------------------- every id producer, plain
+
+FOLD	L0a1b2c3d-1765432100000=applies	L0a1b2c3d-1765432100000: applies
+FOLD	L0a1b2c3d-Ttoolu_01AbCdEfGh2345=applies	L0a1b2c3d-Ttoolu_01AbCdEfGh2345: applies
+FOLD	L5e6f7a8b-Tcall_Xy12Zw34=skip	L5e6f7a8b-Tcall_Xy12Zw34: skip
+FOLD	Lses_ab12-1765432100001=skip	Lses_ab12-1765432100001: skip
+FOLD	LVwf_1a2b3c4d-5e6#7=skip	LVwf_1a2b3c4d-5e6#7: skip
+FOLD	Lno-0a1b2c3d-1765432100002=applies	Lno-0a1b2c3d-1765432100002: applies
+FOLD	Lcorrect-0a1b2c3d-1765432100003=skip	Lcorrect-0a1b2c3d-1765432100003: skip
+FOLD	L0a1b2c3d-4=skip	L0a1b2c3d-4: skip
+FOLD	LVses_0a1b2c3d4e5fAbCdEfGhIjKlMn#3=skip	LVses_0a1b2c3d4e5fAbCdEfGhIjKlMn#3: skip
+FOLD	LVagents-0a1b2c3d-4e5f-6789-abcd-ef0123456789#a1b2c3d4e5f6.0=applies	LVagents-0a1b2c3d-4e5f-6789-abcd-ef0123456789#a1b2c3d4e5f6.0: applies
+FOLD	LR9f8e7d6c5b-0a1b2c3d4e=applies	LR9f8e7d6c5b-0a1b2c3d4e: applies
+FOLD	LV2026-10-28T10-00-00-000Z_01a0a00d-0000-7000-8000-000000000001#2=skip	LV2026-10-28T10-00-00-000Z_01a0a00d-0000-7000-8000-000000000001#2: skip
+FOLD	LV0199e0aa-1111-7222-8333-444455556666#0199e0aa-9999-7222-8333-444455556666.1=applies	LV0199e0aa-1111-7222-8333-444455556666#0199e0aa-9999-7222-8333-444455556666.1: applies
+FOLD	L~ab12cd-Tcall_9=applies	L~ab12cd-Tcall_9: applies
+FOLD	L~1765432100000-B9f8e7d6c5b4a3921=skip	L~1765432100000-B9f8e7d6c5b4a3921: skip
+FOLD	~ab12cd-T7=skip	~ab12cd-T7: skip
+FOLD	~1765432100000-B9f8e7d6c=applies	~1765432100000-B9f8e7d6c: applies
+FOLD	queen-9f8e7d6c5b4a3921=applies	queen-9f8e7d6c5b4a3921: applies
+FOLD	q1a2b3c4d=skip	q1a2b3c4d: skip
+FOLD	I0123456789ab=applies	I0123456789ab: applies
+FOLD	java-10.0.0:3=applies	java-10.0.0:3: applies
+FOLD	v-2.4.0:12=skip	v-2.4.0:12: skip
+FOLD	c-1.2:1=skip	c-1.2:1: skip
+FOLD	a-b-1.2.3:4=applies	a-b-1.2.3:4: applies
+
+# ---------------------------------------------------------------- a producer's head and a digit, not its shape
+
+KEEP	I18n: skip
+KEEP	L10n: applies
+KEEP	L2: applies
+KEEP	L12: skip
+KEEP	Q4: skip
+KEEP	LV2: skip
+KEEP	L-1: skip
+KEEP	I0123456789a: applies
+KEEP	I0123456789abc: applies
+KEEP	I0123456789AB: applies
+KEEP	q1a2b3c4: skip
+KEEP	q1a2b3c4d5: skip
+KEEP	q1a2b3c4g: skip
+KEEP	queen-9f8e7d6c: applies
+KEEP	queen-9f8e7d6c5b4a392g: applies
+KEEP	~ab12cd: skip
+KEEP	~ab12cd-X7: skip
+KEEP	~ab-12-T7: skip
+KEEP	~ab12cd-T: skip
+
+# ---------------------------------------------------------------- the L head: only its producers' shapes
+
+KEEP	Linux-6: applies
+KEEP	- Level-3: skip
+KEEP	LTS-2: applies
+KEEP	Lock-1: skip
+KEEP	L2-cache: skip
+KEEP	Layer-7: applies
+KEEP	Lab-1: applies
+KEEP	- Line-2: skip
+KEEP	Lesson-1: skip (later)
+KEEP	L2-norm: skip
+KEEP	- **Logging-v2**: skip
+KEEP	Lambda-1: skip
+KEEP	Lifecycle-2: skip
+KEEP	LVersion-2: applies
+KEEP	L0a1b2c3-17: skip
+KEEP	L0a1b2c3d4-17: skip
+KEEP	L0A1B2C3D-17: skip
+KEEP	L0a1b2c3d-: skip
+KEEP	L0a1b2c3d-T: skip
+KEEP	L0a1b2c3d-17a: skip
+KEEP	Lses_ab1-17: skip
+KEEP	Lno-0a1b2c3d-Ttoolu_01AbCdEfGh2345: skip
+KEEP	Lcorrect-0a1b2c3d-T7: skip
+KEEP	Lno-Linux-6: skip
+KEEP	LVwf_1a2b3c4d-5e6#: skip
+KEEP	LVwf_1a2b3c4d-5e6#a.: skip
+KEEP	LVwf_1a2b3c4d-5e6#.3: skip
+KEEP	LVwf_1a2b3c4d-5e6#a1.2: skip
+KEEP	LV#3: skip
+KEEP	LVM#2: skip
+KEEP	LVersion#2: applies
+KEEP	- LVDS#1: skip
+KEEP	LV1#2: skip
+KEEP	LVolume#3.1: skip
+KEEP	LVwf_1#3: skip
+KEEP	LVwf_1a2b3c4d-5e6g#3: skip
+KEEP	LVses_ab12cd34#a1-b_2.3: skip
+KEEP	LVses_0a1b2c3d4e5fAbCdEfGhIjKl#3: skip
+KEEP	LVagents-v2#a.1: skip
+KEEP	LVagents-0a1b2c3d-4e5f-6789-abcd-ef0123456789#3: skip
+KEEP	LVagents-0a1b2c3d-4e5f-6789-abcd-ef0123456789#A1.0: skip
+KEEP	LV2026-10-28T10-00-00Z_01a0a00d-0000-7000-8000-000000000001#2: skip
+KEEP	LV2026-10-28T10-00-00-000Z_omp-relay-1#2: skip
+KEEP	LR9f8e7d6c5-0a1b2c3d4e: skip
+KEEP	LR9F8E7D6C5B-0a1b2c3d4e: skip
+KEEP	Lrework-release-1-2-0.cli: skip
+
+# ---------------------------------------------------------------- a digit before a colon: a time, ratio, port, version
+
+KEEP	10:30 skip
+KEEP	- 16:9 applies
+KEEP	v1:2 skip
+KEEP	http:80: skip
+KEEP	k8s:1 skip
+KEEP	3:1 apply
+KEEP	localhost:8080: applies
+KEEP	step2: skip
+KEEP	java:3: applies
+KEEP	java-10:3: applies
+KEEP	java-1.2.3.4:3: applies
+KEEP	Java-10.0.0:3: applies
+KEEP	java10-1.2:3: applies
+KEEP	-1.2:3: skip
+KEEP	java-1.2: skip
+KEEP	java-1..2:3: skip
+
+# ---------------------------------------------------------------- separators and verdict words
+
+FOLD	L0a1b2c3d-1765432100000=applies	L0a1b2c3d-1765432100000:applies
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000 skip
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000 - skip
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000 – skip
+FOLD	L0a1b2c3d-1765432100000=applies	L0a1b2c3d-1765432100000-applies
+FOLD	java-10.0.0:3=skip	java-10.0.0:3:skip
+FOLD	L0a1b2c3d-1765432100000=applies	L0a1b2c3d-1765432100000: apply
+FOLD	L0a1b2c3d-1765432100000=applies	L0a1b2c3d-1765432100000: APPLIES
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000: Skip
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000: skip.
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000: skip\t
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000: skip\r
+FOLD	L0a1b2c3d-1765432100000=applies	   L0a1b2c3d-1765432100000: applies
+
+# ---------------------------------------------------------------- white space: Unicode's White_Space, both folds
+
+FOLD	L0a1b2c3d-1765432100000=skip	\u{85}L0a1b2c3d-1765432100000: skip\u{85}
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000:\u{85}skip
+FOLD	L0a1b2c3d-1765432100000=skip	-\u{a0}L0a1b2c3d-1765432100000:\u{3000}skip
+KEEP	\u{feff}L0a1b2c3d-1765432100000: skip
+KEEP	L0a1b2c3d-1765432100000:\u{feff}skip
+KEEP	L0a1b2c3d-1765432100000: skip\u{feff}
+
+# ---------------------------------------------------------------- bulleted, bold, backticked, bracketed
+
+FOLD	L0a1b2c3d-1765432100000=applies	- L0a1b2c3d-1765432100000: applies
+FOLD	LVwf_1a2b3c4d-5e6#2=skip	* LVwf_1a2b3c4d-5e6#2: skip
+FOLD	LVwf_1a2b3c4d-5e6#3=skip	+ LVwf_1a2b3c4d-5e6#3: skip
+FOLD	LVwf_1a2b3c4d-5e6#4=skip	• LVwf_1a2b3c4d-5e6#4: skip
+FOLD	LVwf_1a2b3c4d-5e6#5=applies	1. LVwf_1a2b3c4d-5e6#5: applies
+FOLD	LVwf_1a2b3c4d-5e6#6=skip	12) LVwf_1a2b3c4d-5e6#6: skip
+FOLD	L0a1b2c3d-1765432100000=applies	**L0a1b2c3d-1765432100000: applies**
+FOLD	L0a1b2c3d-1765432100000=skip	**L0a1b2c3d-1765432100000**: skip
+FOLD	L0a1b2c3d-1765432100000=skip	- **L0a1b2c3d-1765432100000**: skip
+FOLD	L0a1b2c3d-1765432100000=applies	`L0a1b2c3d-1765432100000`: applies
+FOLD	L0a1b2c3d-1765432100000=skip	`L0a1b2c3d-1765432100000: skip`
+FOLD	L0a1b2c3d-1765432100000=skip	[L0a1b2c3d-1765432100000]: skip
+FOLD	L0a1b2c3d-1765432100000=skip	[L0a1b2c3d-1765432100000] skip
+FOLD	L0a1b2c3d-1765432100000=applies	- [L0a1b2c3d-1765432100000] - applies
+FOLD	L0a1b2c3d-1765432100000=applies	- **L0a1b2c3d-1765432100000: applies.**
+FOLD	LVwf_1a2b3c4d-5e6#7=skip	**LVwf_1a2b3c4d-5e6#7: skip (no network).**
+FOLD	L0a1b2c3d-1765432100000=skip	`L0a1b2c3d-1765432100000: skip.`
+
+# ---------------------------------------------------------------- a reason, several ids
+
+FOLD	LVwf_1a2b3c4d-5e6#4=skip	LVwf_1a2b3c4d-5e6#4: skip (the retry path is not touched by this change)
+FOLD	LVwf_1a2b3c4d-5e6#25=applies	LVwf_1a2b3c4d-5e6#25: applies (docs claims get checked against the code before commit; added to todo)
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000: skip (see (a) and (b) in the plan)
+FOLD	L0a1b2c3d-1765432100000=skip	L0a1b2c3d-1765432100000: skip (no network here).
+FOLD	L1a2b3c4d-17=applies L1a2b3c4d-18=skip	L1a2b3c4d-17: applies, L1a2b3c4d-18: skip
+FOLD	L1a2b3c4d-17=skip L1a2b3c4d-18=skip	L1a2b3c4d-17: skip; L1a2b3c4d-18: skip
+FOLD	L1a2b3c4d-17=applies L1a2b3c4d-18=skip	L1a2b3c4d-17: applies L1a2b3c4d-18: skip
+FOLD	L1a2b3c4d-17=applies L1a2b3c4d-18=skip	L1a2b3c4d-17: applies (reworded the test), L1a2b3c4d-18: skip (no locks)
+FOLD	L1a2b3c4d-17=skip L1a2b3c4d-18=applies q9f8e7d6c=skip	- `L1a2b3c4d-17`: skip, `L1a2b3c4d-18`: applies, `q9f8e7d6c`: skip
+
+# ---------------------------------------------------------------- prose, plain words, other markup
+
+KEEP
+KEEP	Done: the retry path now backs off.
+KEEP	I checked L0a1b2c3d-1765432100000: applies to the retry path, so I changed it.
+KEEP	LVwf_1a2b3c4d-5e6#9: applies. The view must word the legend from the code that computes it.
+KEEP	L0a1b2c3d-1765432100000: skip. The workflow already did this.
+KEEP	- **L0a1b2c3d-1765432100000: applies.** The retry path backs off now.
+KEEP	LVwf_1a2b3c4d-5e6#8: applies — the readout models per-arm odds.
+KEEP	The agent answers with a note like `L123: applies`, which is a claim, not proof.
+KEEP	skip: true
+KEEP	  skip: false
+KEEP	Tests: skip
+KEEP	ci: skip
+KEEP	step: applies
+KEEP	- **Duplicate hidden checks:** skip, there is no scored benchmark here.
+KEEP	3. **Integrate:** apply the signature changes that cross groups.
+KEEP	v2: skip
+KEEP	Lab: skip
+KEEP	17: skip
+KEEP	> L0a1b2c3d-1765432100000: skip
+KEEP	| L0a1b2c3d-1765432100000 | skip |
+
+# ---------------------------------------------------------------- malformed: never folded into a meaning
+
+KEEP	L0a1b2c3d-1765432100000: applies-maybe
+KEEP	L0a1b2c3d-1765432100000: skipped
+KEEP	L0a1b2c3d-1765432100000: applies_now
+KEEP	L0a1b2c3d-1765432100000:
+KEEP	L0a1b2c3d-1765432100000
+KEEP	: skip
+KEEP	- : skip
+KEEP	L0a1b2c3d-1765432100000: — skip
+KEEP	L0a1b2c3d-1765432100000: applies (the reason never closes
+KEEP	L0a1b2c3d-1765432100000: app
+KEEP	L0a1b2c3d-1765432100000applies
+KEEP	L1a2b3c4d-17: applies, L1a2b3c4d-18
+KEEP	L1a2b3c4d-17: applies, L1a2b3c4d-18: maybe
+KEEP	L1a2b3c4d-17: skip: because nothing changed
+KEEP	L1:2: skip
+KEEP	-L0a1b2c3d-1765432100000: skip
+
+# ---------------------------------------------------------------- the fold over a text
+
+TEXT	Done.\nL1a2b3c4d-17: applies\nL1a2b3c4d-18: skip (no network)\nNext.\n
+WANT	Done.\nborg · 2 answered (1 applies)\nNext.\n
+
+TEXT	Done.\r\nL1a2b3c4d-17: applies\r\nL1a2b3c4d-18: skip\r\n
+WANT	Done.\r\nborg · 2 answered (1 applies)\r\n
+
+TEXT	Done.\nL1a2b3c4d-17: skip
+WANT	Done.\nborg · 1 answered (0 applies)
+
+TEXT	L1a2b3c4d-17: skip\nL1a2b3c4d-18: app
+WANT	borg · 1 answered (0 applies)\nL1a2b3c4d-18: app
+
+TEXT	L1a2b3c4d-17: applies, L1a2b3c4d-18: applies\n
+WANT	borg · 2 answered (2 applies)\n
+
+TEXT	L1a2b3c4d-17: skip\nL1a2b3c4d-18: applies-maybe\nL1a2b3c4d-19: skip\n
+WANT	borg · 1 answered (0 applies)\nL1a2b3c4d-18: applies-maybe\nborg · 1 answered (0 applies)\n
+
+TEXT	L1a2b3c4d-17: skip\n\nL1a2b3c4d-18: applies\n
+WANT	borg · 1 answered (0 applies)\n\nborg · 1 answered (1 applies)\n
+
+TEXT	The retry path backs off now.\n\n- L1a2b3c4d-17: applies (backoff)\n- `q9f8e7d6c`: skip\n- Tests: skip\n
+WANT	The retry path backs off now.\n\nborg · 2 answered (1 applies)\n- Tests: skip\n
+
+TEXT	No questions this turn.\nskip: true\n
+WANT	NONE
+
+TEXT
+WANT	NONE

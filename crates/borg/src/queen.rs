@@ -718,9 +718,10 @@ pub fn enabled() -> bool {
 
 /// The Stop hook's single call, after the conscience decided. `plan` reads the drone's last message
 /// (`harness::plan`), only once the queen is on; `prompts` the engineer's prompts this session, `selected` the lessons the
-/// conscience asked. Some(block once) when the queen was asked; its reason then carries the
-/// conscience's questions too.
-pub fn stop(session: &str, input: &Value, plan: &dyn Fn() -> String, prompts: &str, selected: &[&Challenge]) -> Option<Value> {
+/// conscience asked. Some(the canonical block, `harness::block`, once) when the queen was asked; its
+/// reason then carries the conscience's questions too, asked as the harness asks them (`fence`, its
+/// `Caps::declaration_fence`: conscience.rs `render_for`).
+pub fn stop(session: &str, input: &Value, plan: &dyn Fn() -> String, prompts: &str, selected: &[&Challenge], fence: bool) -> Option<Value> {
     if !learn::learning() || !enabled() {
         return None;
     }
@@ -734,9 +735,9 @@ pub fn stop(session: &str, input: &Value, plan: &dyn Fn() -> String, prompts: &s
         let asked = consider(&cp).ok()?;
         let reason = match selected.is_empty() {
             true => render(&asked),
-            false => format!("{}\n\n{}", conscience::render(selected), render(&asked)),
+            false => format!("{}\n\n{}", conscience::render_for(selected, fence), render(&asked)),
         };
-        (!asked.is_empty()).then(|| json!({"decision": "block", "reason": reason}))
+        (!asked.is_empty()).then(|| crate::harness::block(reason))
     }))
     .ok()
     .flatten()
@@ -1989,7 +1990,7 @@ mod tests {
         let later = format!("{TASK}\n{PUSH}");
         let sel = conscience::select(&cs, &later, 5);
         assert_eq!(sel.len(), 1);
-        assert!(conscience::render(&sel).contains("Never force-push main"));
+        assert!(conscience::render_for(&sel, false).contains("Never force-push main"));
         assert_eq!(known(&lesson_lines(&store.join("lessons.jsonl")), &asked[0].decision_key), Known::Resolved);
     }
 

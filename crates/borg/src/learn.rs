@@ -900,10 +900,15 @@ fn merged(old: &Lesson, e: &Episode, a: Answer, mut supersedes: Vec<String>) -> 
     }
 }
 
+/// The id of the lesson learned from the episode `episode` alone: `L` + the episode's id.
+pub(crate) fn lesson_id(episode: &str) -> String {
+    format!("L{episode}")
+}
+
 /// A new lesson from the episode alone.
 fn fresh(e: &Episode, a: Answer, supersedes: Vec<String>) -> Lesson {
     Lesson {
-        id: format!("L{}", e.id),
+        id: lesson_id(&e.id),
         origin_ms: e.ms,
         repo: e.repo.clone(),
         question: a.question,

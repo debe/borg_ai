@@ -143,7 +143,7 @@ pub fn place(l: &Lesson, e: &Episode, mine: bool, team: Option<&Lesson>) -> Plac
 /// history or supersession of the lesson it was merged into.
 fn own(l: &Lesson, e: &Episode) -> Lesson {
     Lesson {
-        id: format!("L{}", e.id),
+        id: crate::learn::lesson_id(&e.id),
         origin_ms: e.ms,
         repo: e.repo.clone(),
         question: l.question.clone(),

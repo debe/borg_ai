@@ -38,6 +38,11 @@
 // (`budgets`, harness/omp.rs `BUDGETS`): the extension asks for them until an answer carried them, and
 // uses FALLBACK, the same values, until then.
 //
+// On screen (display only, "on screen" below): a wake card is one dim row counting the messages and
+// questions its ids name, and where omp's renderer settings are on, the agent's declaration lines and
+// borg's refusals of tool calls are one row each; the footer says whether the session listens and how
+// many messages wait or were read.
+//
 // Fails open: a missing borg binary, a crash, a timeout or bad output is a no-op.
 // borg is found via $BORG_BIN, else `borg` on PATH. Plain erasable TypeScript, so omp (Bun) loads
 // it as an extension and `node --test` runs its contract test without a build step.
@@ -343,6 +348,414 @@ export function aborted(messages: unknown): boolean {
 	return false;
 }
 
+// ---------------------------------------------------------------- on screen
+//
+// What omp draws of borg's text; display only: the model's text and what borg learns stay as they are
+// (omp keeps each renderer's answer off both), and the session file keeps the wake card as sent, with its
+// ids in `details`, which omp never sends to the model. Each part is registered only where
+// omp has its API, and each fails open (undefined: omp draws as it would without borg):
+//   - a wake card (`borg-listen`) as one dim row, the full card once expanded (ctrl+o), every omp: the
+//     row counts the messages and questions the wake's ids name, which the card carries in `details`
+//     (omp hands them to the renderer, never to the model);
+//   - the agent's declaration lines (`L…: skip`, the borg-fold grammar below) as one
+//     `borg · N answered (k applies)` row: registerAssistantTextRenderer, omp 18.14.0+, drawn only while
+//     omp's `extensionRenderers.assistantText` is on (off by default; no extension can switch it on);
+//   - a tool call borg refused (a pause, a taken hand-off) as one row: registerTranscriptPresenter,
+//     omp 18.17.0+, only while `extensionRenderers.transcriptPresenters` is on (the same);
+//   - the footer (`ctx.ui.setStatus("borg", …)`, only with a UI): whether the session listens, the
+//     messages its held wakes name and how many borg's answers showed the model (`shown_ids`).
+// `borg doctor` says which of omp's two settings are on.
+// Cost: each renderer is O(the text it draws), one pass (foldText); the footer O(held wakes).
+
+// borg-fold:begin (a copy of adapters/conformance/fold.ts; tests/fixtures/declarations.txt holds it)
+type FoldVerdict = "applies" | "skip"
+type FoldTally = { answered: number; applies: number }
+
+/** The verdict words, longest first where one starts another. */
+const FOLD_WORDS: ReadonlyArray<readonly [string, FoldVerdict]> = [["applies", "applies"], ["apply", "applies"], ["skip", "skip"]]
+/** Protocol: borg's hashed ids, a head and lowercase hex digits of a FNV-1a key: a queen decision's
+ *  lesson (queen.rs `decision_key`), a question (`q`: veto.rs, queen.rs, reach.rs), an imported lesson
+ *  (`I`: assimilate_dir.rs). */
+const FOLD_HEX_IDS: ReadonlyArray<readonly [string, number]> = [["queen-", 16], ["q", 8], ["I", 12]]
+const FOLD_HEX = /^[0-9a-f]*$/
+/** A Freehand block's id (`~<scope>-T<call>`, `~<scope>-B<key>`). */
+const FOLD_SHARED = /^~[A-Za-z0-9]+-[TB][A-Za-z0-9_.#~-]+$/
+/** An expert claim's anchor, a release's first artifact (expert.rs `release_claims`): its label's
+ *  letters (a `+` or `#` run one `-`, `v` unlabelled), then two or three dot-separated numbers. */
+const FOLD_ANCHOR = /^[a-z]+(?:-[a-z]+)*-[0-9]+\.[0-9]+(?:\.[0-9]+)?$/
+const FOLD_DIGITS = /^[0-9]+$/
+const FOLD_RUN = /[A-Za-z0-9_.#~:-]/
+const FOLD_WS = /^\p{White_Space}$/u
+const FOLD_BULLET = /^(?:[-*+•]|[0-9]+[.)])(?=\p{White_Space})/u
+const FOLD_SEP = /[\]`*:\-–\p{White_Space}]/u
+const FOLD_WORDCHAR = /[\p{Alphabetic}\p{N}_-]/u
+
+function foldLower(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => c.toLowerCase())
+}
+
+/** `s` without the white space at its ends. */
+function foldTrim(s: string): string {
+  let [from, to] = [0, s.length]
+  while (from < to && FOLD_WS.test(s[from])) from++
+  while (to > from && FOLD_WS.test(s[to - 1])) to--
+  return s.slice(from, to)
+}
+
+/** learn.rs `transcript_id`'s shape: a session id's first 8 chars (a UUID's: Claude Code, Codex, omp; or
+ *  opencode's `ses_` and 4), `-`, and the episode's key. */
+const FOLD_TRANSCRIPT = /^(?:[0-9a-f]{8}|ses_[A-Za-z0-9]{4})-(.*)$/
+/** A tool call's key in an episode's id: `T` and the harness's id of the call. */
+const FOLD_CALL = /^T[A-Za-z0-9_.#~-]+$/
+/** A UUID, lowercase: a Claude Code, Codex or omp session's id, a Codex thread's. */
+const FOLD_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+/** A review finding's run that names no agent (review_fix.rs `finding_id`): a Claude Code workflow's
+ *  `runId` (`wf_` and a UUID's first 12 chars), an opencode session's id (`ses_` and 26 letters or
+ *  digits), an omp session's directory (`<time>_<session>`, its ISO time with `:` and `.` as `-`). */
+const FOLD_RUN_ID = /^(?:wf_[0-9a-f]{8}-[0-9a-f]{3}|ses_[A-Za-z0-9]{26}|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/
+/** A loose run's head before its session's UUID: Claude Code's plain sub-agents' (a Codex run has none). */
+const FOLD_LOOSE = /^agents-/
+/** A regret's episode (notes/regret.rs `id_of`): `R<commit10>-<fix10>`. */
+const FOLD_REGRET = /^R[0-9a-f]{10}-[0-9a-f]{10}$/
+/** The heads of a veto's and a moved correction's episode, before a prompt episode's id. */
+const FOLD_MOVED = /^(?:no|correct)-/
+
+/** learn.rs `transcript_id`'s shape: `<session8>-<ms>`, or with `calls` also `<session8>-T<call>`. */
+function foldIsTranscript(b: string, calls: boolean): boolean {
+  const key = FOLD_TRANSCRIPT.exec(b)?.[1]
+  return key !== undefined && (FOLD_DIGITS.test(key) || (calls && FOLD_CALL.test(key)))
+}
+
+/** A loose run's key after its `#`: `<agent>.<n>`, `<agent>` a Claude Code sub-agent's lowercase hex id
+ *  or a Codex thread's UUID. */
+function foldIsLooseKey(k: string): boolean {
+  const dot = k.indexOf(".")
+  const agent = k.slice(0, dot)
+  return dot > 0 && (FOLD_HEX.test(agent) || FOLD_UUID.test(agent)) && FOLD_DIGITS.test(k.slice(dot + 1))
+}
+
+/** A review finding's id after its episode's `V` (review_fix.rs `finding_id`): a run's `<run>#<n>`, or a
+ *  loose run's `<run>#<agent>.<n>`. */
+function foldIsFinding(f: string): boolean {
+  const hash = f.indexOf("#")
+  if (hash < 0) return false
+  const [run, k] = [f.slice(0, hash), f.slice(hash + 1)]
+  return FOLD_UUID.test(run.replace(FOLD_LOOSE, "")) ? foldIsLooseKey(k) : FOLD_RUN_ID.test(run) && FOLD_DIGITS.test(k)
+}
+
+/** An episode's id after its lesson's `L`, in one of its producers' shapes (fold.rs's grammar). */
+function foldIsEpisode(b: string): boolean {
+  const moved = FOLD_MOVED.exec(b)
+  if (moved) return foldIsTranscript(b.slice(moved[0].length), false)
+  return foldIsTranscript(b, true) || (b.startsWith("V") && foldIsFinding(b.slice(1))) || FOLD_REGRET.test(b) || FOLD_SHARED.test(b)
+}
+
+/** An expert claim: `<label>-<version>:<n>`. */
+function foldIsClaim(t: string): boolean {
+  const colon = t.lastIndexOf(":")
+  return colon > 0 && FOLD_ANCHOR.test(t.slice(0, colon)) && FOLD_DIGITS.test(t.slice(colon + 1))
+}
+
+/** Whether `t` is an id one of borg's producers makes: a digit, and one producer's shape. */
+function foldIsId(t: string): boolean {
+  if (!/[0-9]/.test(t)) return false
+  const hashed = FOLD_HEX_IDS.some(([h, n]) => t.length === h.length + n && t.startsWith(h) && FOLD_HEX.test(t.slice(h.length)))
+  return hashed || (t.startsWith("L") && foldIsEpisode(t.slice(1))) || FOLD_SHARED.test(t) || foldIsClaim(t)
+}
+
+/** `line` without a list bullet (`-`, `*`, `+`, `•`, `1.`, `1)`) and the space after it; a marker with no
+ *  space after it is not a bullet (`**bold**`, `-L0a1b2c3d-17`). */
+function foldUnbulleted(line: string): string {
+  const bullet = FOLD_BULLET.exec(line)
+  return bullet ? foldTrim(line.slice(bullet[0].length)) : line
+}
+
+/** `run` without the `:` and `-` it ends in. */
+function foldTrimSep(run: string): string {
+  let end = run.length
+  while (end > 0 && ":-".includes(run[end - 1])) end--
+  return run.slice(0, end)
+}
+
+/** A verdict word written onto its token's run (`L0a1b2c3d-17:applies`): the run before the word, and its verdict. */
+function foldAttached(run: string): [string, FoldVerdict] | undefined {
+  for (const [w, v] of FOLD_WORDS) {
+    const cut = run.length - w.length
+    if (cut > 0 && foldLower(run.slice(cut)) === w && ":-".includes(run[cut - 1])) return [run.slice(0, cut), v]
+  }
+  return undefined
+}
+
+/** A position in a trimmed, unbulleted line; it only moves forward. */
+class FoldCursor {
+  at = 0
+  readonly s: string
+  constructor(s: string) {
+    this.s = s
+  }
+
+  skip(f: (c: string) => boolean): number {
+    const from = this.at
+    while (this.at < this.s.length && f(this.s[this.at])) this.at++
+    return this.at - from
+  }
+
+  /** One item: an id, its separator and verdict, an optional reason, closing markup. */
+  item(): [string, FoldVerdict] | undefined {
+    this.skip((c) => c === "*" || c === "`" || c === "[")
+    const start = this.at
+    this.skip((c) => FOLD_RUN.test(c))
+    const run = this.s.slice(start, this.at)
+    const attached = foldAttached(run)
+    const id = foldTrimSep(attached ? attached[0] : run)
+    const verdict = attached ? attached[1] : this.verdict(id.length < run.length)
+    if (verdict === undefined || !foldIsId(id) || !this.reason()) return undefined
+    this.close()
+    return [id, verdict]
+  }
+
+  /** The closing markup after an item, a sentence's `.` first only when markup follows it
+   *  (`**L0a1b2c3d-17: applies.**`); a `.` alone is the line's (`nextItem`). */
+  close(): void {
+    const markup = (c: string | undefined) => c === "*" || c === "`"
+    if (this.s[this.at] === "." && markup(this.s[this.at + 1])) this.at++
+    this.skip(markup)
+  }
+
+  /** The separator and the verdict word after an id; `sepSeen`: the id's run already ended in one. */
+  verdict(sepSeen: boolean): FoldVerdict | undefined {
+    if (this.skip((c) => FOLD_SEP.test(c)) === 0 && !sepSeen) return undefined
+    const rest = this.s.slice(this.at)
+    const word = FOLD_WORDS.find(([w]) => foldLower(rest.slice(0, w.length)) === w)
+    if (word === undefined) return undefined
+    const after = rest.codePointAt(word[0].length)
+    if (after !== undefined && FOLD_WORDCHAR.test(String.fromCodePoint(after))) return undefined
+    this.at += word[0].length
+    return word[1]
+  }
+
+  /** An optional `(reason)`, balanced and closed on the line; false: one opens and never closes. */
+  reason(): boolean {
+    const back = this.at
+    this.skip((c) => FOLD_WS.test(c))
+    if (this.s[this.at] !== "(") {
+      this.at = back
+      return true
+    }
+    let depth = 0
+    for (let i = this.at; i < this.s.length; i++) {
+      depth += this.s[i] === "(" ? 1 : this.s[i] === ")" ? -1 : 0
+      if (depth === 0) {
+        this.at = i + 1
+        return true
+      }
+    }
+    return false
+  }
+
+  /** After an item: true when another follows, false at the line's end (or a final `.`), undefined
+   *  when anything else follows. */
+  nextItem(): boolean | undefined {
+    const gap = this.skip((c) => c === "," || c === ";" || FOLD_WS.test(c))
+    const rest = this.s.slice(this.at)
+    if (rest === "" || rest === ".") return false
+    return gap > 0 ? true : undefined
+  }
+}
+
+/** The ids `line` declares with their verdicts, when the whole line is a declaration line; else
+ *  undefined. `line` may keep its `\r` or `\n`. */
+function foldItems(line: string): Array<[string, FoldVerdict]> | undefined {
+  const c = new FoldCursor(foldUnbulleted(foldTrim(line)))
+  const out: Array<[string, FoldVerdict]> = []
+  for (;;) {
+    const item = c.item()
+    if (item === undefined) return undefined
+    out.push(item)
+    const more = c.nextItem()
+    if (more === undefined) return undefined
+    if (!more) return out
+  }
+}
+
+/** How many ids `line` answers and how many apply, when it is a declaration line. */
+function foldTally(line: string): FoldTally | undefined {
+  const items = foldItems(line)
+  return items && { answered: items.length, applies: items.filter(([, v]) => v === "applies").length }
+}
+
+/** The one line a run folds into. */
+function foldSummary(t: FoldTally): string {
+  return `borg · ${t.answered} answered (${t.applies} applies)`
+}
+
+/** `text` with each maximal run of consecutive declaration lines replaced by its summary, which ends as
+ *  the run's last line ended; every other line byte for byte. undefined: no line is a declaration. */
+function foldText(text: string): string | undefined {
+  let out = ""
+  let run: FoldTally = { answered: 0, applies: 0 }
+  let end = ""
+  let folded = false
+  const close = () => {
+    if (run.answered > 0) out += foldSummary(run) + end
+    run = { answered: 0, applies: 0 }
+  }
+  for (let at = 0; at < text.length; ) {
+    const nl = text.indexOf("\n", at)
+    const piece = text.slice(at, nl < 0 ? text.length : nl + 1)
+    at += piece.length
+    const line = piece.replace(/\r?\n$/, "")
+    const t = foldTally(line)
+    if (t === undefined) {
+      close()
+      out += piece
+      continue
+    }
+    run = { answered: run.answered + t.answered, applies: run.applies + t.applies }
+    end = piece.slice(line.length)
+    folded = true
+  }
+  close()
+  return folded ? out : undefined
+}
+// borg-fold:end
+
+/** `s` cut to `width` characters, an ellipsis last when cut. */
+function cut(s: string, width: number): string {
+	return s.length <= width ? s : `${s.slice(0, Math.max(0, width - 1))}…`;
+}
+
+/** A reply's text block as omp draws it: each run of the agent's declaration lines as one
+ *  `borg · N answered (k applies)` line. While `streaming`, the last line may still grow (`L1: skip`
+ *  into `L1: skipped …`) and is drawn as it is. undefined: nothing folds. */
+export function foldReply(text: string, streaming: boolean): string | undefined {
+	const whole = streaming ? text.lastIndexOf("\n") + 1 : text.length;
+	const folded = foldText(text.slice(0, whole));
+	return folded === undefined ? undefined : folded + text.slice(whole);
+}
+
+/** Display: the most of a wake card's first line its row shows when the card carries no ids (one an
+ *  older extension sent). */
+const WAKE_LINE_CHARS = 100;
+/** Display: the most a refused call's row shows (the tool and the refusal's first clause: a sender's
+ *  name, node and role, or a hand-off's id and taker). */
+const REFUSAL_CHARS = 120;
+
+// borg-wake:begin (a copy of adapters/conformance/wake.ts; wake.test.ts holds it)
+// Protocol: the id a wake (and an answer's `shown_ids`) names a detached check's question by, beside its
+// messages' ids: `L@<check>:<lesson>` (hook.rs `lesson_wake_id`); a message's id never starts so.
+const LESSON_WAKE_ID = /^L@[^:]+:./
+
+/** `n` `what`s, in words ("1 message", "2 questions"). */
+const counted = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`
+
+/** The row of the wakes sent in together, from the ids each names: its messages and its questions, each
+ *  id once (`borg: 1 message and 2 questions`); `borg: messages` when one names none (an older waiter's),
+ *  as nothing then says how many. O(ids). */
+function wakeWords(wakes: ReadonlyArray<readonly string[]>): string {
+  const distinct = new Set(wakes.flat())
+  const asked = [...distinct].filter((i) => LESSON_WAKE_ID.test(i)).length
+  const messages = distinct.size - asked
+  const said = [messages ? counted(messages, "message") : "", asked ? counted(asked, "question") : ""].filter(Boolean)
+  return wakes.every((w) => w.length) && said.length ? `borg: ${said.join(" and ")}` : "borg: messages"
+}
+// borg-wake:end
+
+/** The ids of each wake a card carries, as the extension put them in its `details` when it sent it
+ *  (`wakeIn`); undefined for any other details (a card an older extension sent). */
+function wakeIds(details: unknown): string[][] | undefined {
+	const ids = (details as { ids?: unknown } | null | undefined)?.ids;
+	const each = (w: unknown) => Array.isArray(w) && w.every((i) => typeof i === "string");
+	return Array.isArray(ids) && ids.every(each) ? (ids as string[][]) : undefined;
+}
+
+/** The row a wake card folds into: how many messages and questions its wakes' ids name (`details`, put
+ *  there when it was sent), never read from its text; a card without them shows its first line. O(content). */
+export function wakeLabel(content: string, details: unknown): string {
+	const ids = wakeIds(details);
+	return ids ? wakeWords(ids) : cut(content.trim().split("\n")[0], WAKE_LINE_CHARS);
+}
+
+/** What omp's renderers get: a theme with `fg` (19.x and 18.x alike), rows drawn at a width. */
+type Theme = { fg?: (color: string, text: string) => string };
+type Rows = { render(width: number): string[] };
+
+/** omp's renderer of a wake card (`borg-listen`): one dim row; undefined (omp's own card) once expanded,
+ *  so ctrl+o shows the whole wake. The message stays `display: true`: the turn it starts has a cause. */
+export function wakeRow(message: { content?: unknown; details?: unknown } | undefined, options: { expanded?: boolean } | undefined, theme: Theme | undefined): Rows | undefined {
+	const said = text(message?.content);
+	if (options?.expanded || !said.trim()) return undefined;
+	const row = `◈ ${wakeLabel(said, message?.details)}  (ctrl+o)`;
+	const dim = (s: string) => (typeof theme?.fg === "function" ? theme.fg("dim", s) : s);
+	return { render: (width: number) => [dim(cut(row, width))] };
+}
+
+/** The row a tool call borg refused folds into: the tool and the refusal's first clause (steer.rs
+ *  `pause_reason`, handoff/fence.rs: "This session is paused by …", "Hand-off … was taken by …"). */
+export function refusalLabel(tool: string, reason: string): string {
+	const said = reason.replace(/^\[borg\]\s*/, "");
+	const colon = said.indexOf(": ");
+	return cut(`borg refused ${tool}: ${colon > 0 ? said.slice(0, colon) : said}`, REFUSAL_CHARS);
+}
+
+/** What omp's presenters get (render-types.ts `TranscriptBlock`, the fields read here), and answer. */
+type Block = { type?: unknown; id?: unknown; toolName?: unknown; isError?: unknown; result?: unknown };
+type Presentation = undefined | { compact: { label: string } };
+
+/** omp's presenter of a transcript block: a tool call borg refused (`refused`: borg's reasons by tool
+ *  call id, the extension's own record; omp may ask again at any time) as one row once its error result
+ *  is in; anything else, or a call of an earlier omp run, is omp's to draw (undefined). */
+export function present(block: Block | undefined, refused: ReadonlyMap<string, string>): Presentation {
+	if (block?.type !== "toolCall" || block.isError !== true || !block.result) return undefined;
+	const why = refused.get(String(block.id));
+	return why === undefined ? undefined : { compact: { label: refusalLabel(String(block.toolName ?? "tool"), why) } };
+}
+
+/** Whether `id`, of a wake or of an answer's `shown_ids`, names a message rather than a question: what
+ *  the footer counts. */
+const isMessage = (id: string) => !LESSON_WAKE_ID.test(id);
+
+/** The footer's text: whether the session listens, the messages its held wakes name, and how many
+ *  messages borg's answers showed its model (`shown_ids`); messages only, never questions (`isMessage`).
+ *  undefined: nothing to say (the footer is cleared). */
+export function footer(listens: boolean, waiting: number, shown: number): string | undefined {
+	const parts = [listens ? "listening" : "", waiting ? `${waiting} message${waiting === 1 ? "" : "s"} waiting` : "", shown ? `${shown} read` : ""];
+	const said = parts.filter(Boolean);
+	return said.length ? `borg · ${said.join(" · ")}` : undefined;
+}
+
+/** The parts of omp's extension API the screen uses; each may be missing on an older omp. */
+type Screen = {
+	registerMessageRenderer?: unknown;
+	registerAssistantTextRenderer?: unknown;
+	registerTranscriptPresenter?: unknown;
+};
+
+/** `fn` that answers undefined instead of throwing: omp would report a throwing presenter. */
+function quiet<A extends unknown[], R>(fn: (...a: A) => R): (...a: A) => R | undefined {
+	return (...a: A) => {
+		try {
+			return fn(...a);
+		} catch {
+			return undefined;
+		}
+	};
+}
+
+/** Registers each of the extension's renderers whose API `pi` has (`refused`: the tool calls borg
+ *  refused, for the presenter); an omp without one, or one that refuses it, draws as before. */
+export function screen(pi: Screen, refused: ReadonlyMap<string, string>): void {
+	const register = (api: keyof Screen, ...args: unknown[]) => {
+		const fn = pi[api];
+		try {
+			if (typeof fn === "function") fn.apply(pi, args);
+		} catch {}
+	};
+	register("registerMessageRenderer", "borg-listen", quiet(wakeRow));
+	register("registerAssistantTextRenderer", quiet((c: { text?: unknown; streaming?: unknown }) => (typeof c?.text === "string" ? foldReply(c.text, c.streaming === true) : undefined)));
+	register("registerTranscriptPresenter", quiet((b: Block) => present(b, refused)));
+}
+
 export default function borg(pi: any): void {
 	// borg's budgets: FALLBACK until an answer carried them, asked for until then. At a stop borg sizes
 	// its model call from BORG_STOP_BUDGET_MS = stop_ms.
@@ -363,11 +776,24 @@ export default function borg(pi: any): void {
 	let asked = "";
 	// tool_call input by id: a denial (tool_approval_resolved) carries only the tool's name.
 	const calls = new Map<string, unknown>();
+	// The tool calls borg refused, their reasons by id, for the presenter: kept, as omp may draw the block
+	// again at any time; at most CALLS_KEPT, so a long paused session cannot grow it for the life of omp.
+	const refused = new Map<string, string>();
+	screen(pi, refused);
+	// The footer: omp's UI of the session it is drawn for, taken from a handler's context that has one.
+	let ui: { setStatus: (key: string, text: string | undefined) => void } | undefined;
+	let uiSession = "";
+	const look = (ctx: any) => {
+		if (ctx?.hasUI === true && typeof ctx.ui?.setStatus === "function") [ui, uiSession] = [ctx.ui, where(ctx).session_id];
+	};
 	const safe = (fn: (ev: any, ctx: any) => Promise<unknown>) => async (ev: any, ctx: any) => {
 		try {
+			look(ctx);
 			return await fn(ev, ctx);
 		} catch {
 			return undefined;
+		} finally {
+			paint(where(ctx).session_id);
 		}
 	};
 
@@ -396,13 +822,22 @@ export default function borg(pi: any): void {
 	const streams = new Map<string, ReturnType<typeof spawn>>();
 	// Each session's turn: whether omp runs one, the wakes held until it ends, and the messages its hooks
 	// handed the model (`shown`), cleared at its end: a later wake names only messages not shown when the
-	// waiter looked (listen.rs `news`), and the set never grows for the session's life.
-	type Turn = { busy: boolean; held: Wake[]; seen: Set<string> };
+	// waiter looked (listen.rs `news`), and the set never grows for the session's life. `read`: how many
+	// messages its hooks handed the model in all its turns, for the footer.
+	type Turn = { busy: boolean; held: Wake[]; seen: Set<string>; read: number };
 	const turns = new Map<string, Turn>();
 	const turn = (session: string) => {
 		let t = turns.get(session);
-		if (!t) turns.set(session, (t = { busy: false, held: [], seen: new Set() }));
+		if (!t) turns.set(session, (t = { busy: false, held: [], seen: new Set(), read: 0 }));
 		return t;
+	};
+	/** The footer of `session`, when omp draws one for it; fails open. */
+	const paint = (session: string) => {
+		if (!ui || session !== uiSession) return;
+		const t = turns.get(session);
+		try {
+			ui.setStatus("borg", footer(streams.has(session), t?.held.reduce((n, w) => n + w.ids.filter(isMessage).length, 0) ?? 0, t?.read ?? 0));
+		} catch {}
 	};
 	/** Whether the turn `t` handed the model every message the wake `w` names; never for one that names
 	 *  none (an older waiter's). */
@@ -412,7 +847,9 @@ export default function borg(pi: any): void {
 	const wakeIn = (session: string, wakes: Wake[]): boolean => {
 		const ids = wakes.flatMap((w) => w.ids);
 		try {
-			pi.sendMessage({ customType: "borg-listen", content: wakes.map((w) => w.wake).join("\n\n"), display: true }, { deliverAs: "nextTurn", triggerTurn: true });
+			// The ids ride in `details`, which omp hands the renderer and keeps from the model.
+			const details = { ids: wakes.map((w) => w.ids) };
+			pi.sendMessage({ customType: "borg-listen", content: wakes.map((w) => w.wake).join("\n\n"), display: true, details }, { deliverAs: "nextTurn", triggerTurn: true });
 			answerWake(streams.get(session), "sent", ids);
 			return true;
 		} catch {
@@ -435,7 +872,10 @@ export default function borg(pi: any): void {
 	const shown = (session: string, ids: Iterable<string>) => {
 		const t = turns.get(session);
 		if (!t) return;
-		for (const i of ids) t.seen.add(i);
+		for (const i of ids) {
+			if (!t.seen.has(i) && isMessage(i)) t.read++;
+			t.seen.add(i);
+		}
 		t.held = t.held.filter((w) => !allShown(t, w));
 	};
 	/** The session's waiter, unless one runs: its wakes go in as a custom message that starts the next
@@ -457,9 +897,11 @@ export default function borg(pi: any): void {
 					// The wake's own turn: a later wake waits for its end.
 					t.busy = wakeIn(session, [wake]);
 				}
+				paint(session);
 			},
 			() => {
 				if (child && streams.get(session) === child) streams.delete(session);
+				paint(session);
 			},
 		);
 		if (child && child.exitCode === null && child.signalCode === null) streams.set(session, child);
@@ -515,6 +957,8 @@ export default function borg(pi: any): void {
 			const out = await call("pre_tool", { ...where(ctx), tool_name: toolName(String(ev.toolName ?? "")), tool_input: toolInput(String(ev.toolName ?? ""), ev.input) }, "pre_ms");
 			const deny = (out as any)?.hookSpecificOutput;
 			if (deny?.permissionDecision === "deny" && typeof deny.permissionDecisionReason === "string") {
+				if (refused.size >= CALLS_KEPT) refused.delete(refused.keys().next().value as string);
+				refused.set(String(ev.toolCallId), deny.permissionDecisionReason);
 				return { block: true, reason: deny.permissionDecisionReason };
 			}
 			return undefined;

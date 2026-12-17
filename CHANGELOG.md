@@ -3,6 +3,31 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.15.2 (unreleased)
+
+### Changed
+
+- Borg's text takes less room on screen; the model reads the same text as before, and learning reads the
+  stored message. [On screen](https://github.com/debe/borg_ai/blob/main/docs/delivery.md#on-screen)
+- opencode: borg's questions and wakes show as one row, `borg: 2 questions on your last turn`,
+  `borg: 1 message and 2 questions`.
+- opencode 2.4.0 and later: a TUI plugin, `plugins/borg-tui/`, folds the agent's answers into one row;
+  opencode's questions ask for them in a ```` ```borg ```` block. Install and setup write it only for
+  such an opencode.
+- Claude Code 2.1.152 and later: a `MessageDisplay` hook folds the agent's answers into one row,
+  `borg · 3 answered (1 applies)`. Install writes it only for a Claude Code that has the event.
+- Claude Code 2.1.163 and later: a stop that asks again shows a neutral row, not the red
+  `Stop hook error`.
+- omp: a wake shows as one row, `borg: 1 message and 2 questions`, counted from the wake's ids, and the footer says
+  whether the session listens. With omp's renderer settings on, the agent's answers and refused tool
+  calls fold too; `borg doctor` says which are on.
+
+### Upgrading
+
+- `borg install all --apply` adds the display hook and the TUI plugin where the CLI is new enough. On omp,
+  `omp config set extensionRenderers.assistantText true` and
+  `omp config set extensionRenderers.transcriptPresenters true` turn on the two folds an extension cannot.
+
 ## 0.15.1 (2026-12-14)
 
 ### Added

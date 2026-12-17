@@ -14,7 +14,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{answer, borg, context, prompts, setup, state};
+use common::{answer, borg, context, no_round, prompts, setup, state};
 use serde_json::{Value, json};
 
 const HOOK: [(&str, &str); 3] = [("BORG_PREFILTER", "off"), ("BORG_EARLY", "off"), ("BORG_LEARN", "on")];
@@ -84,7 +84,7 @@ fn a_live_ask_from_before_the_upgrade_waiting_at_the_stop_is_handed_over_by_its_
     // The stop's model would grade Mdrain 3 again, were it shown.
     answer(&root, &[("Mdrain", 3)]);
     let out = stop(&root, "w1", "Done: the budget place is drained.", &HOOK);
-    assert!(!out.contains("block"), "{out}");
+    assert!(no_round(&out), "{out}");
     let p = prompts(&root);
     assert_eq!(p.len(), 1, "the stop asked its own model");
     assert!(!p[0].contains("[Mdrain] Does the Orion"), "decided already, so not in the stop's pool: {}", p[0]);
@@ -111,7 +111,7 @@ fn a_free_lesson_waiting_at_the_stop_is_decided_by_its_own_check_alone() {
     // The stop asks its model, which would grade Mdrain 2 again, were it shown.
     answer(&root, &[("Mdrain", 2)]);
     let out = stop(&root, "f1", "Done: the budget place is drained.", env);
-    assert!(!out.contains("block"), "{out}");
+    assert!(no_round(&out), "{out}");
     let p = prompts(&root);
     assert_eq!(p.len(), 1, "the stop asked its own model");
     assert!(!p[0].contains("[Mdrain] Does the Orion"), "decided already, so not in the stop's pool: {}", p[0]);

@@ -1,7 +1,8 @@
 //! The skill and the TS adapters live in `crates/borg/assets/`, inside the package that compiles them
-//! in; the repo's `skills/borg` and `adapters/{omp,opencode}/borg.ts` are symlinks to them, so the
-//! adapter tests, smoke scripts and docs keep their paths. A link replaced by a copy would drift: these
-//! tests fail then, and when what borg ships differs from what either path holds.
+//! in; the repo's `skills/borg`, `adapters/{omp,opencode}/borg.ts` and opencode's TUI plugin
+//! `adapters/opencode/tui/tui.tsx` are symlinks to them, so the adapter tests, smoke scripts and docs
+//! keep their paths. A link replaced by a copy would drift: these tests fail then, and when what borg
+//! ships differs from what either path holds.
 
 // Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -36,6 +37,9 @@ fn the_adapters_at_their_old_paths_are_the_shipped_ones() {
         assert_link(&old, &asset);
         assert_same(&old, &asset, shipped);
     }
+    let (old, asset) = ("adapters/opencode/tui/tui.tsx", "assets/adapters/opencode/tui/tui.tsx");
+    assert_link(old, asset);
+    assert_same(old, asset, opencode::TUI);
 }
 
 #[test]

@@ -16,7 +16,7 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -138,6 +138,9 @@ type Host = {
   listen(): Promise<void>
   /** The waiter's wakes the adapter sent into the session, in order. */
   wakes(): string[]
+  /** The rows the engineer's screen shows for borg's sends (a stop's questions, a wake), in order: what
+   *  the host draws in place of the text the model reads. */
+  rows(): string[]
   end(): Promise<void>
   close(): Promise<void>
 }
@@ -147,6 +150,9 @@ type Profile = {
   harness: "omp" | "opencode"
   /** The stop's time the adapter gives borg, in ms (its fallback budget). */
   stopMs: number
+  /** The rows the screen shows for a stop that asks one question: none where the host draws no
+   *  continuation (omp's is hidden), else the adapter's one row. */
+  stopRows: string[]
   installed: (home: string) => string; host: (mod: any, cwd: string, session: string) => Promise<Host> }
 
 const ompCall = (c: Call): [string, object] =>
@@ -169,11 +175,15 @@ const PROFILES: Profile[] = [
     name: "omp",
     harness: "omp",
     stopMs: adapterBudget("omp", "stop_ms"),
+    stopRows: [],
     installed: (home) => join(home, ".omp/agent/extensions/borg.ts"),
     host: async (mod, cwd, session) => {
       const h: Record<string, (ev: any, ctx: any) => Promise<any>> = {}
       const sent: any[] = []
-      mod.default({ on: (name: string, fn: any) => (h[name] = fn), sendMessage: (m: any) => sent.push(m) })
+      // omp's message renderers by custom type: omp hands one the message as sent, `details` included.
+      const renderers = new Map<string, (m: any, o: any, t: any) => any>()
+      const registerMessageRenderer = (type: string, fn: any) => renderers.set(type, fn)
+      mod.default({ on: (name: string, fn: any) => (h[name] = fn), sendMessage: (m: any) => sent.push(m), registerMessageRenderer })
       const ctx = { cwd, sessionManager: { getSessionId: () => session } }
       // omp sets stop_hook_active on the stop after a continuation it injected.
       let active = false
@@ -210,6 +220,7 @@ const PROFILES: Profile[] = [
           await h.tool_result({ type: "tool_result", toolName: "bash", toolCallId: "listen", input, content: [{ type: "text", text: said }], isError: false }, ctx)
         },
         wakes: () => sent.filter((m) => m.customType === "borg-listen").map((m) => m.content),
+        rows: () => sent.flatMap((m) => renderers.get(m.customType)?.(m, { expanded: false }, {})?.render(200) ?? []),
         end: async () => void (await h.session_shutdown({ type: "session_shutdown" }, ctx)),
         close: async () => {},
       }
@@ -219,6 +230,7 @@ const PROFILES: Profile[] = [
     name: "opencode 1.x",
     harness: "opencode",
     stopMs: adapterBudget("opencode", "stop_ms"),
+    stopRows: ["borg: 1 question on your last turn"],
     installed: (home) => join(home, ".config/opencode/plugins/borg.ts"),
     host: async (mod, cwd, session) => {
       let last = ""
@@ -253,7 +265,8 @@ const PROFILES: Profile[] = [
           last = text
           const n = prompts.length
           await hooks.event({ event: { type: "session.idle", properties: { sessionID: session } } })
-          const reason = prompts.length > n ? prompts[prompts.length - 1].body.parts[0].text : ""
+          // The part the model reads (the other, `ignored`, is the TUI's row).
+          const reason = prompts.length > n ? modelText(prompts[prompts.length - 1]) : ""
           // The continuation comes back as a marked user message, as opencode echoes it.
           if (reason) await say(reason, { borg: true })
           return reason
@@ -265,7 +278,9 @@ const PROFILES: Profile[] = [
           const said = execFileSync("borg", ["listen"], { cwd, encoding: "utf8", env: { ...process.env, OPENCODE_PID: String(process.pid) } })
           await hooks["tool.execute.after"]({ tool: "bash", sessionID: session, callID: "listen", args }, { title: "", output: said, metadata: { exit: 0 } })
         },
-        wakes: () => prompts.map((p) => p.body.parts[0].text).filter((t: string) => t.startsWith("[borg listen]")),
+        wakes: () => prompts.map(modelText).filter((t: string) => t.startsWith("[borg listen]")),
+        // The `ignored` part: the TUI draws it, the model never reads it.
+        rows: () => prompts.flatMap((p: any) => p.body.parts.filter((x: any) => x.ignored).map((x: any) => x.text)),
         end: async () => void (await hooks.event({ event: { type: "session.deleted", properties: { info: { id: session } } } })),
         close: async () => void (await hooks.dispose?.()),
       }
@@ -275,6 +290,7 @@ const PROFILES: Profile[] = [
     name: "opencode 2.x",
     harness: "opencode",
     stopMs: adapterBudget("opencode", "stop_ms"),
+    stopRows: ["borg: 1 question on your last turn"],
     installed: (home) => join(home, ".config/opencode/plugins/borg.ts"),
     host: async (mod, cwd, session) => {
       let last = ""
@@ -306,11 +322,10 @@ const PROFILES: Profile[] = [
         },
         stop: async (text) => {
           last = text
-          const n = f.prompts.length
+          // A synthetic input with a description (the TUI's row): it runs no prompt hook, so no echo.
+          const n = f.asks.length
           await f.emit("session.execution.succeeded", { sessionID: session })
-          const reason = f.prompts.length > n ? f.prompts[f.prompts.length - 1].text : ""
-          if (reason) await say(reason, { borg: true })
-          return reason
+          return f.asks.length > n ? f.asks[f.asks.length - 1].text : ""
         },
         listen: async () => {
           const input = { command: "borg listen" }
@@ -318,7 +333,9 @@ const PROFILES: Profile[] = [
           const said = execFileSync("borg", ["listen"], { cwd, encoding: "utf8", env: { ...process.env, OPENCODE_PID: String(process.pid) } })
           await f.hooks["tool.execute.after"]({ tool: "shell", sessionID: session, id: "listen", input, status: "completed", result: { output: said, metadata: { exit: 0 } } })
         },
-        wakes: () => f.prompts.map((p: any) => p.text).filter((t: string) => t.startsWith("[borg listen]")),
+        wakes: () => f.asks.map((p: any) => p.text).filter((t: string) => t.startsWith("[borg listen]")),
+        // A synthetic's `description`: the TUI's `◈` row.
+        rows: () => f.asks.map((p: any) => p.description),
         end: async () => {
           await f.emit("session.deleted", { sessionID: session })
           await settle()
@@ -328,6 +345,10 @@ const PROFILES: Profile[] = [
     },
   },
 ]
+
+/** What the model reads of a message opencode 1's plugin sent in: its `synthetic` part (the `ignored`
+ *  one is only the TUI's row). */
+const modelText = (p: any): string => p.body.parts.find((x: any) => x.synthetic)?.text ?? ""
 
 /** Installs `p`'s adapter into the world's HOME and starts a host on the *installed* file. */
 async function drone(w: ReturnType<typeof world>, p: Profile, session: string, cwd = w.cwd): Promise<Host> {
@@ -447,6 +468,25 @@ test("every adapter's numbers are named constants, each with its kind in the com
   }
 })
 
+/** The first wake line real borg's waiter (`borg listen --stream`, the binary itself, not the world's
+ *  PATH) says for `session`, as it would to an adapter; the waiter is then stopped as an engineer stops
+ *  one (SIGINT). Rejects after `ms` without one. */
+function realWake(w: ReturnType<typeof world>, session: string, ms = 20_000): Promise<string> {
+  const child = spawn(BORG, ["listen", "--stream", "--session", session, "--dir", w.cwd], { env: process.env, stdio: ["pipe", "pipe", "ignore"] })
+  return new Promise<string>((done, fail) => {
+    let rest = ""
+    const timer = setTimeout(() => fail(new Error(`no wake from borg's waiter in ${ms} ms`)), ms)
+    child.stdout.on("data", (d) => {
+      rest += d
+      const line = rest.split("\n").find((l) => l.startsWith('{"wake"') || /"wake":/.test(l))
+      if (line) (clearTimeout(timer), done(line))
+    })
+    child.on("close", () => (clearTimeout(timer), fail(new Error(`borg's waiter ended: ${rest}`))))
+  }).finally(() => {
+    child.kill("SIGINT")
+  })
+}
+
 for (const p of PROFILES) {
   test(`${p.name}: install is a dry run first, then idempotent and reversible`, () => {
     const w = world("install")
@@ -494,6 +534,7 @@ for (const p of PROFILES) {
     const reason = await h.stop(PLAN)
     assert.ok(Date.now() - started < p.stopMs, "inside the stop's budget")
     assert.match(reason, /\[Mdrain\]/, "one block with the lesson")
+    assert.deepEqual(h.rows(), p.stopRows, "the screen's row, counted from the lessons the stop asks")
     assert.equal(top(w, s).state, "waiting")
     assert.equal(await h.stop("Answered."), "", "one round per stop")
 
@@ -576,6 +617,41 @@ for (const p of PROFILES) {
       assert.deepEqual(h.wakes(), [wake("nobody shows it")], "only the wake whose message the model has not read (borg's answer names it, `shown_ids`)")
     } finally {
       // The session's end stops its waiter.
+      await h.end()
+      await h.close()
+    }
+    rmSync(w.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  // A real wake (borg's own waiter's line) with a message and a detached check's question: the model
+  // reads its text whole; the screen shows one row, counted from the ids the wake names, not its text.
+  test(`${p.name}: a real wake with a message and a detached check's question is one row counted from its ids`, async () => {
+    const w = world("wake-row")
+    process.env.BORG_ASYNC = "on"
+    const waiter = fakeWaiter(w)
+    const s = `conf-wake-row-${p.harness}`
+    const net = join(w.cwd, "src/net.rs")
+    const h = await drone(w, p, s)
+    try {
+      await h.prompt(PROMPT)
+      await h.listen()
+      await until(() => waiter.streams() === 1)
+      await h.tool({ kind: "read", path: net }, "c1")
+      await h.tool({ kind: "edit", path: net }, "c2")
+      assert.equal(await h.stop(PLAN), "", "no block: the check detached")
+      await until(() => w.state(s, "queued") !== "")
+      assert.match(w.state(s, "queued"), /^live Mdrain @[0-9a-f]{12}\n$/, "the detached check's question waits")
+      const told = JSON.parse(execFileSync("borg", ["tell", "--json", s, "the parser is merged"], { cwd: w.cwd, encoding: "utf8", env: process.env }))
+      const line = await realWake(w, s)
+      const wake = JSON.parse(line)
+      assert.ok(wake.ids.includes(told.id) && wake.ids.some((i: string) => i.startsWith("L@")), `borg's wake names the message and the question: ${line}`)
+      assert.ok(wake.wake.startsWith("[borg listen] 1 message") && wake.wake.includes("[Mdrain]"), `borg's wake says both: ${wake.wake}`)
+      writeFileSync(waiter.wake, `${line}\n`)
+      await until(() => h.wakes().length === 1)
+      assert.deepEqual(h.wakes(), [wake.wake], "the model reads the wake whole")
+      assert.equal(h.rows().length, 1, `one row: ${h.rows()}`)
+      assert.match(h.rows()[0], /^(?:◈ )?borg: 1 message and 1 question(?:  \(ctrl\+o\))?$/)
+    } finally {
       await h.end()
       await h.close()
     }

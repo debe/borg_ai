@@ -12,7 +12,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{borg, prompts, setup, state};
+use common::{borg, no_round, prompts, round, setup, state};
 use serde_json::{Value, json};
 
 const ENV: [(&str, &str); 2] = [("BORG_PREFILTER", "off"), ("BORG_LEARN", "on")];
@@ -60,7 +60,7 @@ fn an_early_lesson_is_asked_judged_at_the_next_stop_and_found_by_a_merged_correc
 
     hook(&root, "e1", "post_tool", json!({"tool_name": "Edit", "tool_input": {"file_path": "/x/net.rs", "old_string": "a", "new_string": "b"}}), &[]);
     answer(&root, &[], verdict("Mdrain", true));
-    assert!(!stop(&root, "e1", "Done: the budget place has its own consumer.", false, &[]).contains("block"));
+    assert!(no_round(&stop(&root, "e1", "Done: the budget place has its own consumer.", false, &[])));
     let p = prompts(&root);
     assert_eq!(p.len(), 1, "the judge rides on the Stop's one model call");
     assert!(p[0].contains("## Lessons from earlier in this session") && p[0].contains("[Mdrain] lesson:"), "{}", p[0]);
@@ -107,7 +107,7 @@ fn a_queued_lesson_is_asked_with_p_1_and_judged_for_its_channel() {
     hook(&root, "q1", "prompt", json!({"prompt": "Tidy the budget handling of the net"}), &off);
     // A 2: no block; the lesson waits for the next prompt. Nothing was delivered yet: nothing to judge.
     answer(&root, &[("Mdrain", 2)], json!([]));
-    assert!(!stop(&root, "q1", "Done: the budget place is drained.", false, &off).contains("block"));
+    assert!(no_round(&stop(&root, "q1", "Done: the budget place is drained.", false, &off)));
     assert!(!prompts(&root)[0].contains("## Questions asked earlier"), "{}", prompts(&root)[0]);
     assert!(!state(&root, "q1", "cost").contains("judge "), "{}", state(&root, "q1", "cost"));
     assert!(records(&root, "asked", "Mdrain").is_empty());
@@ -138,7 +138,7 @@ fn a_lesson_delivered_early_then_asked_at_a_stop_is_judged_for_each() {
     // The Stop's call judges the early delivery unchanged and grades the lesson 3: the block asks it.
     answer(&root, &[("Mdrain", 3)], verdict("Mdrain", false));
     let out = stop(&root, "a1", "Done: the reset arc stays.", false, &[]);
-    assert!(out.contains("block") && out.contains("[Mdrain]"), "{out}");
+    assert!(round(&out).is_some_and(|r| r.contains("[Mdrain]")), "{out}");
     assert_eq!(records(&root, "asked_ignored", "Mdrain"), [("early".to_string(), Value::Null)]);
     let channels: Vec<String> = records(&root, "asked", "Mdrain").into_iter().map(|(c, _)| c).collect();
     assert_eq!(channels, ["early", "stop"]);
@@ -186,7 +186,7 @@ fn a_free_delivery_after_a_block_never_pushes_its_questions_out_of_the_judge() {
     let grades: Vec<(String, u8)> = (0..8).map(|i| (format!("O{i}"), 3)).collect();
     let grades: Vec<(&str, u8)> = grades.iter().map(|(id, g)| (id.as_str(), *g)).collect();
     answer(&root, &grades, json!([]));
-    assert!(stop(&root, "f1", "Done: the Orion net budget place is fixed.", false, &off).contains("block"));
+    assert!(round(&stop(&root, "f1", "Done: the Orion net budget place is fixed.", false, &off)).is_some());
     let questions = asked_by(&root, "stop");
     assert!(questions.len() >= 8, "{questions:?}");
     stop(&root, "f1", "All of them apply; the rules are kept.", true, &off);
@@ -259,7 +259,7 @@ fn borg_learn_finds_free_deliveries_corrected_and_settles_the_rest_at_session_en
     // Mdrain early at the prompt; a Stop that does not block grades New and G0 2, handed over free next.
     assert!(hook(&root, "c1", "prompt", json!({"prompt": "Fix the Orion net: the budget place and its reset arc"}), &[]).contains("explicit consumer"));
     answer(&root, &[("New", 2), ("G0", 2)], json!([]));
-    assert!(!stop(&root, "c1", "Done: retries and the websocket handling too.", false, &[]).contains("block"));
+    assert!(no_round(&stop(&root, "c1", "Done: retries and the websocket handling too.", false, &[])));
     hook(&root, "c1", "prompt", json!({"prompt": "next: the invoices"}), &[]);
     assert_eq!(asked_by(&root, "early"), ["Mdrain"]);
     let mut queued = asked_by(&root, "queued");

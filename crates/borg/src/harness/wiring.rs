@@ -5,12 +5,15 @@
 //! order), re-running changes nothing, and uninstall removes only borg's own commands,
 //! `<…/borg> hook <harness> <event>`, recognised by the binary's name `borg`. A hook an older borg
 //! installed and this one does not (`retired`) goes at install and uninstall alike, so an upgrade
-//! needs nothing but the reinstall it already does.
+//! needs nothing but the reinstall it already does. A hook that needs a newer CLI (`since`,
+//! [`Harness::since`]) is written only when the CLI version the hooks are `Hooks::at` meets it, and
+//! taken out when it does not, so a reinstall after a downgrade removes it too.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use super::version::{self, Version};
 use super::{Harness, Wiring};
 
 /// One harness's command hooks: its name (in the command) and its event table.
@@ -25,6 +28,11 @@ pub struct Hooks {
     pub rewake: &'static [&'static str],
     /// (native event, canonical event) an older borg installed and this one removes.
     pub retired: &'static [(&'static str, &'static str)],
+    /// (canonical event, the first CLI version that has it) for the events that need one.
+    pub(crate) since: &'static [(&'static str, Version)],
+    /// The harness CLI's version, which `since` is compared with ([`Hooks::at`]); None: unknown, so no
+    /// event that needs a version is wanted.
+    cli: Option<Version>,
     /// The config file's name, for messages ("settings.json").
     pub file: String,
 }
@@ -65,7 +73,25 @@ impl Hooks {
     pub fn of(h: &dyn Harness) -> Option<Hooks> {
         let Wiring::CommandHooks { events, timeouts, rewake, retired, .. } = h.wiring() else { return None };
         let file = h.target(Path::new(""), &|_| None).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        Some(Hooks { harness: h.name(), events, timeouts, rewake, retired, file })
+        Some(Hooks { harness: h.name(), events, timeouts, rewake, retired, since: h.since(), cli: None, file })
+    }
+
+    /// These hooks for a CLI at version `cli` (None: unknown).
+    #[must_use]
+    pub(crate) fn at(self, cli: Option<Version>) -> Hooks {
+        Hooks { cli, ..self }
+    }
+
+    /// The first CLI version canonical event `ev`'s hook needs; None: any.
+    #[must_use]
+    pub(crate) fn gate(&self, ev: &str) -> Option<Version> {
+        self.since.iter().find(|(e, _)| *e == ev).map(|(_, v)| *v)
+    }
+
+    /// Whether `ev`'s hook belongs in the config for this CLI ([`version::meets`]).
+    #[must_use]
+    fn wants(&self, ev: &str) -> bool {
+        version::meets(self.cli, self.gate(ev))
     }
 
     pub fn command(&self, bin: &Path, event: &str) -> String {
@@ -150,44 +176,55 @@ impl Hooks {
         let hooks = m.entry("hooks").or_insert_with(|| json!({}));
         let Some(hooks) = hooks.as_object_mut() else { return Err(WiringError::HooksNotObject { file: self.file.clone() }) };
         for (event, ev) in self.events {
-            let want = self.entry(bin, ev);
-            let groups = hooks.entry(*event).or_insert_with(|| json!([]));
-            let Some(groups) = groups.as_array_mut() else { return Err(WiringError::EventNotArray { file: self.file.clone(), event }) };
-            let ours: Vec<Value> = groups
-                .iter()
-                .flat_map(|g| g.get("hooks").and_then(Value::as_array).cloned().unwrap_or_default())
-                .filter(|h| h.get("command").and_then(Value::as_str).and_then(|c| self.recognise(c)).is_some_and(|(_, e)| e == *ev))
-                .collect();
-            if ours == [want.clone()] {
-                continue; // already wired to this binary, with this timeout
+            if self.wants(ev) {
+                self.merge_event(hooks, event, ev, bin)?;
+            } else {
+                // A CLI too old for it, or of an unknown version: never written, and taken out.
+                self.remove_event(hooks, event, ev);
             }
-            if ours.len() == 1 {
-                // A stale binary or timeout: replace it where it stands, so no other hook changes position
-                // (Codex keys its trust by a hook's index).
-                if let Some(slot) = self.slot_of(groups, ev) {
-                    *slot = want;
-                    continue;
-                }
-            }
-            self.remove_borg(groups, ev); // none yet, or duplicates: exactly one, after everything else
-            groups.push(json!({"hooks": [want]}));
         }
         self.remove_retired(hooks);
         Ok((m != orig).then(|| render(m, text)))
     }
 
-    /// Removes borg's retired hooks; an event list they alone filled goes with them. How many went.
-    fn remove_retired(&self, hooks: &mut Map<String, Value>) -> usize {
-        let mut removed = 0;
-        for (event, ev) in self.retired {
-            let Some(groups) = hooks.get_mut(*event).and_then(Value::as_array_mut) else { continue };
-            let n = self.remove_borg(groups, ev);
-            if n > 0 && groups.is_empty() {
-                hooks.shift_remove(*event);
-            }
-            removed += n;
+    /// Exactly one borg hook for canonical event `ev` under native `event`, running `bin`.
+    fn merge_event(&self, hooks: &mut Map<String, Value>, event: &'static str, ev: &str, bin: &Path) -> Result<(), WiringError> {
+        let want = self.entry(bin, ev);
+        let groups = hooks.entry(event).or_insert_with(|| json!([]));
+        let Some(groups) = groups.as_array_mut() else { return Err(WiringError::EventNotArray { file: self.file.clone(), event }) };
+        let ours: Vec<Value> = groups
+            .iter()
+            .flat_map(|g| g.get("hooks").and_then(Value::as_array).cloned().unwrap_or_default())
+            .filter(|h| h.get("command").and_then(Value::as_str).and_then(|c| self.recognise(c)).is_some_and(|(_, e)| e == ev))
+            .collect();
+        if ours == [want.clone()] {
+            return Ok(()); // already wired to this binary, with this timeout
         }
-        removed
+        // A stale binary or timeout: replaced where it stands, so no other hook changes position (Codex
+        // keys its trust by a hook's index).
+        if let Some(slot) = (ours.len() == 1).then(|| self.slot_of(groups, ev)).flatten() {
+            *slot = want;
+            return Ok(());
+        }
+        self.remove_borg(groups, ev); // none yet, or duplicates: exactly one, after everything else
+        groups.push(json!({"hooks": [want]}));
+        Ok(())
+    }
+
+    /// Removes borg's hooks for canonical event `ev` under native `event`; an event list they alone
+    /// filled goes with them. How many went.
+    fn remove_event(&self, hooks: &mut Map<String, Value>, event: &str, ev: &str) -> usize {
+        let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else { return 0 };
+        let n = self.remove_borg(groups, ev);
+        if n > 0 && groups.is_empty() {
+            hooks.shift_remove(event);
+        }
+        n
+    }
+
+    /// Removes borg's retired hooks ([`Hooks::remove_event`]). How many went.
+    fn remove_retired(&self, hooks: &mut Map<String, Value>) -> usize {
+        self.retired.iter().map(|(event, ev)| self.remove_event(hooks, event, ev)).sum()
     }
 
     /// The config without borg's hooks (`Ok(None)`: there were none; `Ok(Some(None))`: nothing else
@@ -202,15 +239,7 @@ impl Hooks {
         }
         let mut m = self.parse(text)?;
         let Some(hooks) = m.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(None) };
-        let mut removed = 0;
-        for (event, ev) in self.events {
-            let Some(groups) = hooks.get_mut(*event).and_then(Value::as_array_mut) else { continue };
-            let n = self.remove_borg(groups, ev);
-            if n > 0 && groups.is_empty() {
-                hooks.shift_remove(*event);
-            }
-            removed += n;
-        }
+        let mut removed: usize = self.events.iter().map(|(event, ev)| self.remove_event(hooks, event, ev)).sum();
         removed += self.remove_retired(hooks);
         if removed == 0 {
             return Ok(None);
@@ -255,9 +284,18 @@ impl Hooks {
         self.retired.iter().filter(|(event, ev)| ours(event, ev)).map(|(_, ev)| *ev).collect()
     }
 
-    /// The canonical events missing from `wired`, in table order.
+    /// The canonical events missing from `wired` that belong in the config for this CLI
+    /// (`Hooks::wants`), in table order.
+    #[must_use]
     pub fn missing(&self, wired: &[(&'static str, PathBuf)]) -> Vec<&'static str> {
-        self.events.iter().map(|(_, e)| *e).filter(|e| !wired.iter().any(|(x, _)| x == e)).collect()
+        self.events.iter().map(|(_, e)| *e).filter(|e| self.wants(e) && !wired.iter().any(|(x, _)| x == e)).collect()
+    }
+
+    /// The events in `wired` whose hook needs a newer CLI than this one (or this one's version is
+    /// unknown), each with the version it needs, in `wired`'s order: what install would take out.
+    #[must_use]
+    pub(crate) fn unmet(&self, wired: &[(&'static str, PathBuf)]) -> Vec<(&'static str, Version)> {
+        wired.iter().filter_map(|(e, _)| self.gate(e).filter(|_| !self.wants(e)).map(|v| (*e, v))).collect()
     }
 }
 
@@ -369,6 +407,29 @@ mod tests {
         assert_eq!(down["hooks"].as_object().unwrap().keys().collect::<Vec<_>>(), ["SimStart"], "{down}");
         assert_eq!(k.missing(&k.wired(Some(&old))), Vec::<&str>::new(), "a retired hook is never missing");
         assert_eq!((k.leftover(Some(&old)), k.leftover(Some(&k.install(Some(&old), Path::new("/b/borg")).unwrap().unwrap()))), (vec!["start"], vec![]));
+    }
+
+    /// An event that needs a CLI version is written only for a CLI that meets it, taken out of one that
+    /// does not, missing only where it is wanted, and named by `unmet` where it is wired but not wanted.
+    #[test]
+    fn a_hook_that_needs_a_cli_version_follows_the_cli() {
+        const GATED: [(&str, Version); 1] = [("end", Version::new(2, 1, 152))];
+        let k = |cli| Hooks { since: &GATED, ..Hooks::of(&crate::harness::sim::Sim).unwrap() }.at(cli);
+        let (old, new) = (Some(Version::new(2, 1, 150)), Some(Version::new(2, 1, 152)));
+        let with = k(new).install(None, Path::new("/b/borg")).unwrap().unwrap();
+        assert!(with.contains("hook sim end"), "{with}");
+        assert_eq!(k(new).install(Some(&with), Path::new("/b/borg")).unwrap(), None, "then nothing to do");
+        for cli in [old, None] {
+            let without = k(cli).install(Some(&with), Path::new("/b/borg")).unwrap().unwrap();
+            assert!(!without.contains("hook sim end") && !without.contains("SimEnd"), "{cli:?}: taken out, its event list too: {without}");
+            assert_eq!(k(cli).install(None, Path::new("/b/borg")).unwrap().as_deref(), Some(without.as_str()), "{cli:?}: never written");
+            assert_eq!(k(cli).missing(&k(cli).wired(Some(&without))), Vec::<&str>::new(), "{cli:?}: not missing where not wanted");
+            assert_eq!(k(cli).unmet(&k(cli).wired(Some(&with))), [("end", Version::new(2, 1, 152))], "{cli:?}");
+            assert_eq!(k(new).missing(&k(new).wired(Some(&without))), ["end"], "{cli:?}: missing on a CLI that has it");
+            assert_eq!(k(cli).uninstall(Some(&with)).unwrap(), Some(None), "{cli:?}: uninstall takes it whatever the CLI");
+        }
+        assert_eq!(k(new).unmet(&k(new).wired(Some(&with))), Vec::<(&str, Version)>::new());
+        assert_eq!((k(None).gate("end"), k(None).gate("stop")), (Some(Version::new(2, 1, 152)), None));
     }
 
     /// Each refusal keeps its text, and nothing is merged: a binary not named borg, a config that is

@@ -532,7 +532,7 @@ pub struct Said {
 /// When the episode cannot be appended.
 pub fn record_correction(home: &Path, s: &Said) -> std::io::Result<Option<Episode>> {
     let e = Episode {
-        id: format!("{VIA}-{}-{}", s.session.chars().take(8).collect::<String>(), s.ms),
+        id: format!("{VIA}-{}", learn::transcript_id(&s.session, "", s.ms)),
         ms: s.ms,
         repo: s.repo.clone(),
         session: s.session.clone(),

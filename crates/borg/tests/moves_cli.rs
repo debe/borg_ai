@@ -69,7 +69,8 @@ fn hook(root: &Path, dir: &Path, event: &str, input: &Value) {
     use std::io::Write;
     let mut child = command(root, dir, &["hook", "claude", event]).stdin(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    child.wait_with_output().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "hook claude {event} exited {:?}", out.status);
 }
 
 /// Two team collectives: `corp` (work/app) and `oss` (oss/lib), each repo with this engineer's email.

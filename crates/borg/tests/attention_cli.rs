@@ -58,7 +58,7 @@ fn without_outcomes_the_prior_cut_asks_ranks_zero_to_ten() {
     let ids = twelve(&root);
     answer_ranked(&root, &ids);
     let out = turn(&root, "c1", PROMPT, &[], LAST, &env("on"));
-    assert!(out.contains("block"), "{out}");
+    assert!(round(&out).is_some(), "{out}");
     let mut got = asked(&root, "c1");
     got.sort();
     assert_eq!(got, ids[..11], "{}", state(&root, "c1", "ctx"));
@@ -98,7 +98,7 @@ fn checks_whose_needed_lesson_is_always_first_cut_to_rank_zero() {
     std::fs::write(root.join("store/collectives/corp/outcomes.jsonl"), outcomes).unwrap();
     answer(&root, &[("Mdrain", 3), ("New", 3)]);
     let out = turn(&root, "a1", PROMPT, &[], LAST, &env("on"));
-    assert!(out.contains("block"), "{out}");
+    assert!(round(&out).is_some(), "{out}");
     assert_eq!(asked(&root, "a1"), ["Mdrain"], "{}", state(&root, "a1", "ctx"));
     let line = attention(&root, "a1").unwrap();
     assert!(line.starts_with("k=1 n=30 alpha=0.3333 source=crc "), "{line}");

@@ -144,10 +144,11 @@ fn unindexed(model: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Writes each harness's changes (`install::write`); 1 if any failed.
+/// Writes each harness's changes under `t` (`install::write`, which tidies as `borg install` does); 1 if
+/// any failed.
 #[must_use]
-pub fn wire(wiring: &[super::Wire], stamp: &str) -> i32 {
-    wiring.iter().map(|(h, changes)| install::write(*h, changes, stamp)).max().unwrap_or(0)
+pub fn wire(wiring: &[super::Wire], t: &install::Targets, stamp: &str) -> i32 {
+    wiring.iter().map(|(h, changes)| install::write(*h, t, changes, stamp)).max().unwrap_or(0)
 }
 
 /// How many past corrections setup imports. Guard: setup ends within minutes, one model call per

@@ -144,7 +144,8 @@ impl Fx {
     fn hook(&self, event: &str, input: &Value, env: &[(&str, &str)]) {
         let mut child = self.command(&["hook", "claude", event], env).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-        child.wait().unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "hook claude {event} exited {status:?}");
     }
 
     fn episodes(&self) -> Vec<Value> {

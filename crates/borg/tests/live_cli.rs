@@ -12,7 +12,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{answer, borg_as, context, prompts, setup, state};
+use common::{answer, borg_as, context, no_round, prompts, round, setup, state};
 use serde_json::{Value, json};
 
 const ENV: [(&str, &str); 2] = [("BORG_PREFILTER", "off"), ("BORG_EARLY", "off")];
@@ -54,7 +54,7 @@ fn a_live_mode_left_set_behaves_like_no_mode() {
         assert!(prompts(&root).is_empty(), "{tag}: no model call during the turn");
         let out =
             hook(&root, harness, "m1", "stop", json!({"last_assistant_message": "I drop the budget token with a reset arc.", "stop_hook_active": false}), &env);
-        assert!(out.contains("block") && out.contains("[Mdrain]"), "{tag}: the stop makes its call: {out}");
+        assert!(round(&out).is_some_and(|r| r.contains("[Mdrain]")), "{tag}: the stop makes its call: {out}");
         assert_eq!(prompts(&root).len(), 1, "{tag}: one model call, the stop's");
         let ctx = state(&root, "m1", "ctx");
         assert!(!ctx.contains("live_covered") && !ctx.contains("#borg-live"), "{tag}: {ctx}");
@@ -80,7 +80,7 @@ fn a_stop_never_waits_for_the_session_lock_and_leaves_anothers_alone() {
     let started = Instant::now();
     let out = hook(&root, "omp", "b1", "stop", json!({"last_assistant_message": "I drop the budget token with a reset arc.", "stop_hook_active": false}), &env);
     let took = started.elapsed();
-    assert!(out.contains("block") && out.contains("[Mdrain]"), "the stop still checks: {out}");
+    assert!(round(&out).is_some_and(|r| r.contains("[Mdrain]")), "the stop still checks: {out}");
     // Live mode's stop waited a quarter of omp's 28 s (7 s) for a running check; none waits now.
     assert!(took < Duration::from_secs(6), "no wait for the lock: {took:?}");
     assert_eq!(std::fs::read_to_string(&lock).unwrap(), held, "another's lock is left as it was");
@@ -175,7 +175,7 @@ fn graded_2s_wait_for_the_next_prompt_on_omp() {
     answer(&root, &[("Mdrain", 2)]);
     let out =
         hook(&root, "omp", "q1", "stop", json!({"last_assistant_message": "I dropped the budget token with a reset arc.", "stop_hook_active": false}), &env);
-    assert!(!out.contains("block"), "a 2 does not block: {out}");
+    assert!(no_round(&out), "a 2 does not block: {out}");
     assert!(state(&root, "q1", "cost").contains("queued"), "{}", state(&root, "q1", "cost"));
     let next = context(&hook(&root, "omp", "q1", "prompt", json!({"prompt": "now the retries"}), &env));
     assert!(next.contains("drain the budget place"), "the 2 arrives with the next prompt: {next}");
@@ -191,7 +191,7 @@ fn a_stop_with_no_lesson_to_ask_and_none_to_judge_makes_no_model_call() {
     hook(&root, "claude", "n1", "prompt", json!({"prompt": "Tidy the budget handling"}), &env);
     hook(&root, "claude", "n1", "post_tool", json!({"tool_name": "Edit", "tool_input": {"file_path": "/x/net.rs", "new_string": "reset arc"}}), &env);
     let out = hook(&root, "claude", "n1", "stop", json!({"last_assistant_message": "Done.", "stop_hook_active": false}), &env);
-    assert!(!out.contains("block"), "{out}");
+    assert!(no_round(&out), "{out}");
     assert!(prompts(&root).is_empty(), "no model call: {:?}", prompts(&root));
     assert!(state(&root, "n1", "ctx").contains("#borg-skip empty"), "{}", state(&root, "n1", "ctx"));
     let _ = std::fs::remove_dir_all(root);

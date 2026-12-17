@@ -156,6 +156,7 @@ fn hook(root: &Path, store: &str, event: &str, input: &Value) -> Value {
     child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "hook claude {event} exited {:?}: {text}", out.status);
     if text.trim().is_empty() { Value::Null } else { serde_json::from_str(text.trim()).unwrap() }
 }
 
