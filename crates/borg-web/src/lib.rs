@@ -61,7 +61,7 @@ pub struct App {
 
 /// What `/api/ranking` serves of one collective: its ranking as `/api/select` serves it (borg top.rs
 /// `ranking`; `refused` says why a model file is refused, as `Selection::ranking_refused`) and the view
-/// of what the learned order does (borg rank_view.rs `view`).
+/// of the historical comparison (borg `rank_view.rs` `view`).
 struct Ranked {
     ranking: Option<top::Ranking>,
     refused: Option<String>,
@@ -684,11 +684,10 @@ struct RankingBody<'a> {
     view: &'a rank_view::RankView,
 }
 
-/// The collective's learned pool order: its ranking exactly as `/api/select` serves it (borg top.rs
-/// `Ranking`; null without a model file or for one refused, whose reason `ranking_refused` holds as
-/// `/api/select`'s does), and what the order does (borg
-/// rank_view.rs `RankView`: the live value against today's order, its running sum, every week of the
-/// pool log, the factors, the newest checks it filled and how it moved their lessons). Lessons are
+/// The collective's archived ranking, exactly as `/api/select` serves it (borg top.rs `Ranking`;
+/// null without a model file or for one refused, whose reason `ranking_refused` holds), and the
+/// historical comparison (borg `rank_view.rs` `RankView`). The log supplies the estimate against
+/// baseline, its running sum, weekly history and lesson positions even without the fit. Lessons are
 /// named by id; the page reads their questions from `/api/lessons`. Kept per collective until the files
 /// it reads change (`RankingCache`).
 async fn ranking_of(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
@@ -848,9 +847,9 @@ fn watched(home: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
         ("learning", vec![home.join("lessons.jsonl"), home.join("stats.jsonl"), stats::events_path(home)]),
         // The selection summary's cache, and the outcome log whose tail it folds on every read; the pool
         // log its miss causes fold (borg pools.rs); the store's ranking the view shows (borg top.rs
-        // `ranking`), written by a refit after the summary and deleted by an erase.
+        // `ranking`), which an erase can delete.
         ("select", vec![home.join(borg::select::summary::CACHE), home.join("outcomes.jsonl"), borg::pools::path(home), borg::rank::path(home)]),
-        // The learned order's view (borg rank_view.rs): the pool log, the verdicts it joins, the model,
+        // The historical comparison (borg rank_view.rs): the pool log, the verdicts it joins, the archive,
         // and the lessons and the engineers' corrections that cost a pool line logged without its
         // members' tokens (borg rank.rs `Costs`), which decide both orders' take sets.
         (RANKING, vec![borg::pools::path(home), home.join("outcomes.jsonl"), borg::rank::path(home), home.join("lessons.jsonl"), home.join("episodes.jsonl")]),
@@ -1161,8 +1160,7 @@ mod tests {
     }
 
     /// The page refetches the selection when its summary cache, the outcome log the summary folds, the
-    /// pool log or the store's ranking changes; the cache, the pool log and the ranking alone change no
-    /// other view.
+    /// pool log or the archived ranking changes. The pool log and archive also affect the ranking view.
     #[test]
     fn the_selection_view_follows_its_summary_and_the_outcomes() {
         let home = std::env::temp_dir().join(format!("borg-web-watch-select-{}", std::process::id()));
@@ -1180,7 +1178,7 @@ mod tests {
         std::fs::write(borg::pools::path(&home), "{}\n").unwrap();
         let pooled = fingerprint(&home);
         assert_eq!(changed(&logged, &pooled), ["select", RANKING]);
-        // The ranking a refit writes after the summary, and an erase deletes.
+        // Adding or erasing a ranking archive affects both views.
         std::fs::write(borg::rank::path(&home), "{}").unwrap();
         let ranked = fingerprint(&home);
         assert_eq!(changed(&pooled, &ranked), ["select", RANKING]);

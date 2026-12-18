@@ -236,7 +236,7 @@ pub const DEBUG: &[Command] = &[
             ("[--dir DIR | --file FILE] [--json]", "off-policy estimates of the belief's hand-set weights"),
             (
                 "--store DIR [--store DIR ...] [--since MS] [--until MS] [--model FILE | --fit-before MS] [--json]",
-                "the learned ranking's value against today's order, off-policy",
+                "compare a learned ranking with the baseline offline, off-policy",
             ),
         ],
         &[],

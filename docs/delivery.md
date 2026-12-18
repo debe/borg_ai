@@ -164,9 +164,8 @@ yield. The checks therefore also collect, at no cost to the fixed rule's quality
   the judge's floor: what it calls a change that would have happened anyway. A route's value is its
   lift over not delivering. Placebo results never reach the beliefs, trust, statistics, the team file
   or the offline estimates.
-- **Tail sample.** When the pool's budget leaves lessons out (below), up to two of them, drawn
-  uniformly, are graded after the pool under every policy, so the yield of the positions past the
-  budget is measured.
+- **Tail sample.** Under either policy, a uniform sample from beyond the prefix measures yield past
+  the cut. Its size depends on the budget and the cost of the lessons left out (see *The pool* below).
 - **What the session had.** Each graded record names the applies the session already had, or had
   waiting in its queue from another check (`nofree`). The delivery rates leave them out, since a drop
   as given before or queued twice says nothing about whether a lesson the session lacks arrives, and a
@@ -277,7 +276,7 @@ count for, of them its controls and those the gate refused, how often each s was
 in force, and, once due, the readout below. They also count the checks whose routes differ from the
 fixed rule's under the current fit, on evidence or by a played draw.
 
-The model is refitted at the end of `borg learn`, which every session end starts, never in a hook. A
+The delivery model is refitted at the end of `borg learn`, which every session end starts, never in a hook. A
 hook reads a summary of the outcome log cached beside the lessons (`select-summary.json`, local, never
 synced) and folds in only the lines added since. A store's learned checks decide one at a time: a
 learned check reloads the summary, decides and writes its record under
@@ -298,26 +297,32 @@ fixed rule for good: `borg status`, `borg top` and borg web say `REVERTED`, and 
 (`<store>/select-reverted`) stays until the engineer deletes it. Deleting it lets the policy learn
 again, until the monitor trips again.
 
-**The pool.** The model call reads up to 12,000 tokens of lessons (`BORG_STOP_POOL_TOKENS` sets it for
-every check), one line each: the question, the consequence and, by default, the engineer's correction
-it was learned from (`BORG_LESSON_LINE=a2`; `a1` without it). When the eligible lessons do not all fit,
-the check explores, whatever the policy (0.7.7; `BORG_BOUNDARY=off` turns it off):
-- the fill order (the shortlist, then word match × weight × trust, then newest first; or the
-  collective's learned order, today's re-sorted by its model and anchored on it,
-  [Ranking the pool](learning.md#ranking-the-pool)) fills the first 85% of the budget;
-- the **tail sample** then draws as many of the lessons that left out as fit in 15% of the budget at
-  their mean size, at least two, uniformly, each at the exact chance k / n;
+**The pool.** The whole-pool budget starts at 12,000 tokens (`BORG_STOP_POOL_TOKENS` sets it for
+every check). Each lesson takes one line: the question, the consequence and, by default, the engineer's
+correction it was learned from (`BORG_LESSON_LINE=a2`; `a1` without it). If all eligible lessons fit,
+the model sees them all. Otherwise both synchronous and detached checks use the same [baseline
+order](learning.md#ranking-the-pool), regardless of the delivery policy:
+
+- the deterministic prefix gets 85% of the budget. Borg considers the shortlist (up to 30 word matches
+  plus vector hits), other matches by relevance × weight × trust, then the newest remaining lessons.
+  It skips a lesson that no longer fits and continues with the next;
+- the **tail sample** draws k of the n lessons left out, uniformly without replacement. Each has
+  chance k / n. Borg divides 15% of the token budget (rounded down) by the remaining lessons' mean
+  token cost (rounded up), takes the whole number of lessons that fit, and raises that to two if
+  needed, never past n. There is no tail sample if the prefix is empty;
 - the **boundary draw** fills the rest of the budget from the remaining ones, favouring those the fill
   order met first: each draw weighs a lesson by e^(−i/τ) at its place i past the prefix, τ the lessons a
   plain fill of that rest would place, skipping one that no longer fits.
 
+`BORG_BOUNDARY=off` gives the prefix the whole budget, disables the boundary draw and keeps a tail
+sample of up to two. `BORG_STOP_POOL=shortlist` bypasses the whole pool and these draws.
+
 The model sees the prefix in store order, then the boundary's lessons, then the tail's. The check's
 record keeps `shown` and `tokens` for the prefix, so the pool's yield by position means what it did;
-the draws' tokens are its `xtokens`, logged beside them. The latency fit reads `tokens` alone, the size
-a budget is predicted at: the draws grow with the store, not the budget. Each lesson's chance to be
-shown is logged with the pool (the chance of the boundary draw estimated from 512 seeded replays of both
-draws), so the yield past the budget is measured without bias ([The pool log](learning.md#the-pool-log)).
-The session's `.cost` file reads `tail=<n> boundary=<n>` on the pool line. Under
+the draws' tokens are its `xtokens`, logged beside them. The latency fit reads `tokens` alone.
+[The pool log](learning.md#the-pool-log) records each lesson's chance of being shown. The tail chance
+is exact; Borg estimates the boundary chance given a miss in the tail from 512 seeded replays of both
+draws. The session's `.cost` pool line gives `boundary=<n>` and, for a nonempty tail, `tail=<n>`. Under
 the fixed rule the budget stays 12,000 tokens. Under the learned policy, once its gate is open or an
 engineer set a budget, the pool may shrink where the yield of its last fill positions buys nothing,
 and it grows past 12,000 only on a gain above 0, with the tail sample's yield of the positions it

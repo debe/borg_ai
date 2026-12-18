@@ -307,21 +307,25 @@ draw from its usefulness.
     not whether their point came up; even an outcome model that knew every delivery would narrow the
     interval by a fifth. A blind judge was built and reviewed, then stopped at $0.
 
-**Next.** Ranking is the main hand-set part of delivery (relevance × frequency × usefulness × trust,
-fixed early cutoffs), and the off-policy estimate is the instrument to replace it:
-- **Built (Slice R1, 2026-12-10): value per token, live, per collective, reverted by its measured
-  value.** Each collective fits its own ranking at the session end (I3's prior sd and lesson effects,
-  anchored on today's fill order, shortlist included) and uses it by default once it has a change to
-  learn from; the pool's random draws stay, so every refit values the learned orders that filled the
-  pools against today's, and an interval below 0 from at least 4 differing sessions reverts the
-  collective to today's order while that evidence stays in the newest 256 sessions. Fit before the
-  off-policy test's window and valued on it, R1's own form gained +0.21 changes per check
-  [+0.01, +0.49] over today's 0.57 (+38%). A held-out log-likelihood gate was built first and dropped:
-  it kept today's order on both stores. `borg debug ope --store` is the estimate in Rust, valuing a
-  model only out of sample. Only live use can tell whether the grader treats more, shorter lessons in
-  the same tokens the same way.
-- **The early and queued channels** keep today's order; early deliveries log their ranking features so
-  the next slice can learn the early order the same way.
+**Pool ranking: learned order retired.** Both detached and synchronous checks use the [baseline
+order](learning.md#ranking-the-pool). The separate delivery policy still learns at session end.
+
+- **What ran (Slice R1, 2026-12-10).** Each collective fit its own ranking at session end, anchored on
+  the baseline fill order, shortlist included. A held-out log-likelihood gate was tried first and
+  dropped: it kept baseline on both stores. The deployed rule instead marked a fit reverted when the
+  upper end of the 95% interval for logged minus baseline was strictly below zero and at least four
+  of the newest 256 sessions had a nonzero total difference. That rule is now historical only.
+- **Earlier replay.** Fit before the off-policy test's window and valued on it, R1's estimate was
+  +0.21 changes per check [+0.01, +0.49] over the baseline's 0.57 (+38%). That historical replay split
+  by check time only: a later verdict on an earlier check could enter the fit. `--fit-before` now cuts
+  off verdicts as well as checks; the number above predates that correction.
+- **Evidence after rollout.** On 341 checks from 20 sessions in the team store, the rolling learned
+  orders were estimated at −0.237 changes per check versus baseline (95% session bootstrap −0.734 to
+  +0.241). The initial model frozen at rollout was estimated at −0.031 (−0.361 to +0.293). Both
+  intervals include zero. These off-policy estimates neither establish harm nor trigger the former
+  revert rule. Retiring the feature was a product decision, not a statistical revert.
+- **Early and queued delivery** keep their existing order. Early deliveries still log ranking features
+  for offline analysis.
 - **Relevance at the check stays the bottleneck:** no ranking tells which lessons will change the work.
 - Pool budgets cannot be judged by replay until it reproduces the live and queued channels (0.75 and
   0.57 against the 0.80 anchor).

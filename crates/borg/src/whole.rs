@@ -5,10 +5,9 @@
 //! Allowed means what the shortlist already honours: not done this session and not of another system
 //! (the caller's pool), in scope for where the session works (`conscience::in_scope`), not superseded,
 //! and not dormant unless a strong word match recalls it (`conscience::rank_scoped`). When the allowed
-//! lessons exceed the budget, the shortlist's order picks which fit: the Stop shortlist first (BM25 top
-//! plus vector hits), then the rest by BM25, then lessons no word matches, newest first. Whatever is
-//! picked is shown in store order, so the lesson block stays the same from turn to turn (a stable
-//! prompt prefix for caching).
+//! lessons exceed the budget, the baseline fill considers the Stop shortlist first (BM25 top plus vector
+//! hits), then the remaining matches by relevance × weight × trust, then the rest newest first. The
+//! model sees this prefix in store order for caching, followed by the boundary and tail draws.
 
 use std::collections::HashSet;
 
@@ -230,14 +229,8 @@ pub fn fill_order<'a>(eligible: &[&'a Challenge], first: Vec<&'a Challenge>, ran
     first.into_iter().chain(ranked.iter().map(|(_, c)| *c)).chain(rest).filter(|c| allowed.contains(c.id.as_str()) && met.insert(c.id.as_str())).collect()
 }
 
-/// The lessons of `order` a fill takes within `tokens`, each while its `cost` still fits, and the ones
-/// it drops, in order. O(n).
-pub fn take<'a>(order: Vec<&'a Challenge>, tokens: usize, cost: &dyn Fn(&Challenge) -> usize) -> (Vec<&'a Challenge>, Vec<&'a Challenge>) {
-    let (picked, dropped, _) = take_met(order, tokens, cost);
-    (picked, dropped)
-}
-
-/// `take`, and each lesson of the picked then the dropped, its place in `order` (`Filled::met`). O(n).
+/// Take each lesson of `order` while its `cost` still fits within `tokens`. Return the picked and
+/// dropped lessons in order, and each one's place in `order` (`Filled::met`). O(n).
 fn take_met<'a>(order: Vec<&'a Challenge>, tokens: usize, cost: &dyn Fn(&Challenge) -> usize) -> (Vec<&'a Challenge>, Vec<&'a Challenge>, Vec<usize>) {
     let (mut picked, mut dropped) = (Vec::new(), Vec::new());
     let (mut picked_at, mut dropped_at) = (Vec::new(), Vec::new());
@@ -381,7 +374,7 @@ impl Explored<'_> {
 /// `eligible` that fits in B is shown as `select_filled` shows it, with nothing drawn. Otherwise the
 /// deterministic prefix fills ⌊(1 − s)·B⌋; the tail sample draws k of the n lessons it left
 /// (`tail`, from `seed`) first; the boundary then fills the rest of B from the remaining ones
-/// (from `seed` ^ "boundary"), favouring those the fill met first. At s = 0 the prefix is today's fill and
+/// (from `seed` ^ "boundary"), favouring those the fill met first. At s = 0 the prefix gets all of B and
 /// the boundary is empty: a greedy fill leaves no dropped lesson that fits what remains. No tail beside
 /// an empty prefix: the boundary alone fills B then, and a pool that shows nothing has no sample (it
 /// alone would pay for a call the budget does not); `chances` replays the same rule.

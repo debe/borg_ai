@@ -1,6 +1,6 @@
-//! The learned ranking (Slice R1): per store, the order a check fills its pool in, learned from that
-//! store's own outcomes and anchored on today's order (conscience.rs `rank_raw_in`: score = relevance ×
-//! weight × trust / `trust::NEUTRAL`).
+//! Offline ranking and archived models. The learned order uses a store's own outcomes and is anchored
+//! on the baseline (`today`: conscience.rs `rank_raw_in`, score = relevance × weight × trust /
+//! `trust::NEUTRAL`). Hooks always fill in baseline order; session end does not fit a ranking.
 //!
 //! **The model.** P(the work changes | shown) = σ(β₀ + Σₖ βₖ·(xₖ − cₖ) + u_lesson), x the eight
 //! `features` (`NAMES`), c their weighted means over the training rows (`RankModel::center`), u the
@@ -11,32 +11,21 @@
 //! estimator: I3's learned key was P / tokens, unanchored, with every prior (the intercept's too) at
 //! N(0, 2.5²), no lesson weight among its features, trust linear and no forgetting or negative sampling.
 //! So I3's +0.30 changes per check out of sample is not this model's value; this model's own is what
-//! `borg debug ope --store DIR --fit-before MS` measures (rank_ope.rs), and the live monitor below.
+//! `borg debug ope --store DIR --fit-before MS` estimates (`rank_ope.rs`).
 //!
-//! **Used, and reverted by its measured value.** A store's fit is its learned order wherever it has a
-//! change and a non-change label to fit on and the fit converged (`fit_rows`); the prior (today's
-//! order) only without them or when the fit fails. The burden is on the evidence against it: every
-//! refit (`refit`) values the learned orders that filled the store's pools against today's on the same
-//! random draws (rank_ope.rs `monitor`: logged − today over the checks a learned order filled in the
-//! newest `FIT_SESSIONS` sessions, and only those, 95% session bootstrap), and where that is measurably
-//! worse (its upper bound below 0, from at least `REVERT_SESSIONS` sessions whose difference is not 0)
-//! the model is `reverted`: the hooks fill in today's order (`RankModel::in_use`). **The revert's rule,
-//! stated once here:** it holds while the learned-filled checks still in the newest `FIT_SESSIONS`
-//! sessions revert (`reverts`), and lifts at the first refit where they do not. Nothing times it out
-//! and nothing a reverted store does moves it: its pools fill in today's order, which the monitor does
-//! not read, so the interval changes only as learned-filled sessions age out of that window. With fewer
-//! left it widens, and it can lift while some worse sessions remain (fewer than `REVERT_SESSIONS`, or an
-//! interval that reaches 0 again); once none is left there is nothing against the learned order. That
-//! refit's model (fit on the newer sessions) then fills the pools again: a retry without a timer.
+//! **Historical comparison.** The pool log records which order filled each check. `monitor_from` in
+//! `rank_ope.rs` compares learned-filled checks with baseline on the same draws, using a session bootstrap.
+//! The former revert criterion (`reverts`) and saved `value` and `reverted` fields describe that history;
+//! none of them controls the current order.
 //!
 //! **The key** is the odds of a change per token, e^(η − ln tokens). With every coefficient at its
 //! prior mean it is e^(β₀ − Σ meanₖ·cₖ + u) × score: without lesson effects today's score order
-//! exactly. The live order reads it as its departure from that (`RankModel::ratio`, `anchored`). Why
+//! exactly. The learned target reads it as its departure from that (`RankModel::ratio`, `anchored`). Why
 //! odds, not P / tokens: under the logistic link P / tokens = 1 / (tokens +
 //! e^−(η − ln tokens)) at the prior means, which orders by tokens wherever P is not small; the odds are
 //! P / (1 − P), within 11% of P for P ≤ 0.1, and keep the anchor exact at any intercept.
 //!
-//! **The order a pool fills in** (`anchored`) is anchored on today's fill, not on the score alone:
+//! **The learned order** (`anchored`) is anchored on today's fill, not on the score alone:
 //! today's fill (whole.rs `select_filled`) hoists its shortlist head (BM25's top 30, then the vector
 //! hits) ahead of the rest of the ranking, and the vector hits there sit above lessons that score more.
 //! Each lesson's anchor (`anchors`) is its score where today's order ranks by it, and for a hoisted
@@ -64,13 +53,6 @@
 //! their verdicts, to the prediction of a session that began before them. Every positive
 //! is kept and the negatives are sampled by a hash of (session, check, lesson) at a rate weighted back
 //! (`NEG_TARGET`): unbiased for the logistic model, and it bounds the fit's time.
-//!
-//! **Where it runs.** `fit` and `refresh` run detached (`borg learn` at a session end), never in a hook;
-//! a hook only `load`s `rank-model.json`, local beside the store like `select-summary.json`, never
-//! synced. A missing or unusable file means no model: today's path. A lesson the fit has not seen (new,
-//! imported or moved in) ranks on its features at u = 0 with or without a refit; an import or a move
-//! changes neither file the fit reads, so the ranking follows a changed store as new sessions' verdicts
-//! arrive, at the half-life the prequential choice picks.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -129,8 +111,8 @@ pub const NEG_TARGET: usize = 10_000;
 /// A logged or live lesson's features (`NAMES`).
 pub type Features = [f64; K];
 
-/// What `features` reads of a lesson at a check, from the live pool (`Member::of`) or from its pool
-/// log row (`logged`).
+/// What `features` reads of a lesson, from early telemetry or a wording replay (`Member::of`), or
+/// from a pool log row (`logged`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Member {
     /// Today's score (conscience.rs `rank_raw_in`, after scope, dormant recall and successors; `score_of`
@@ -175,8 +157,7 @@ pub fn score_of(relevance: f64, w: f64, trust: f64) -> f64 {
 
 /// The features of `m` at a check whose best score is `top` (the relative score's base), whatever
 /// their values: a score of 0 gives non-finite ln terms (`features` refuses them). The one place they
-/// are computed: the live key, the training rows and the replay's arms (wording_replay.rs `features`)
-/// all read them from here.
+/// are computed for early telemetry, offline training and replay (`wording_replay.rs` `features`).
 /// - `ln_bm25`: ln of the relevance, score × `NEUTRAL` / (w × trust);
 /// - `ln_w`, `ln_trust`: ln w, ln(trust / `NEUTRAL`), so the four ln terms sum to ln(score) +
 ///   ln(tokens);
@@ -326,12 +307,10 @@ pub struct RankModel {
     /// (rank_ope.rs values a stored model only there).
     #[serde(default)]
     pub trained_ms: i64,
-    /// The value of the orders that filled the store's pools against today's, as the refit measured it
-    /// (rank_ope.rs `monitor`); None before a learned order filled a pool the fit read.
+    /// Saved estimate of logged − baseline at fit time, if measured. The log's current window may differ.
     #[serde(default)]
     pub value: Option<Monitor>,
-    /// That value is measurably worse than today's (`reverts`): the hooks fill in today's order
-    /// (`in_use`) while that evidence stays in the newest `FIT_SESSIONS` sessions (the module doc's rule).
+    /// Whether the model was marked reverted when saved (`reverts`).
     #[serde(default)]
     pub reverted: bool,
     /// Newton converged; the fit's wall time; when it was written (epoch ms).
@@ -381,29 +360,8 @@ impl RankModel {
         self.coef == MEANS && self.lessons.values().all(|u| *u == 0.0)
     }
 
-    /// Why the hooks fill this store's pools in today's order, None where they fill them in this
-    /// model's (`in_use`): at its prior, without a change and a non-change label (`Today::NoLabel`) or
-    /// after a fit that failed (`Today::FitFailed`, `converged` false: `fit_rows` keeps no fit that did
-    /// not converge, `or_prior`); else `Today::Reverted` once its measured value is worse (`reverted`).
-    /// O(L).
-    #[must_use]
-    pub fn today_because(&self) -> Option<Today> {
-        if self.is_prior() {
-            return Some(if self.converged { Today::NoLabel } else { Today::FitFailed });
-        }
-        self.reverted.then_some(Today::Reverted)
-    }
-
-    /// Whether the hooks fill the store's pools in this model's order (hook.rs `pool`): learned and not
-    /// reverted. The one predicate the hook, `borg status`, the web, the refit's stats event and `borg
-    /// debug ope` read. O(L).
-    #[must_use]
-    pub fn in_use(&self) -> bool {
-        self.today_because().is_none()
-    }
-
     /// The coefficients off their prior mean (`MEANS`) by more than their posterior sd: how many features
-    /// move the order from today's (`borg status`, the refit's stats event); 0 at the prior. Display:
+    /// differ from baseline (`borg status`); 0 at the prior. Display:
     /// |z| > 1, one posterior sd; the key reads every coefficient as fit, moved or not. O(K).
     #[must_use]
     pub fn moved(&self) -> usize {
@@ -440,7 +398,7 @@ impl RankModel {
         (self.effect(lesson) + dev).exp()
     }
 
-    /// The order this model fills a pool in (`anchored`): `today` holds each lesson of today's fill order
+    /// The offline target's order (`anchored`): `today` holds each lesson of the baseline fill order
     /// (its `Member` at its today score, and its id), `top` the check's best score. Each lesson's ratio
     /// is taken at its anchor, not at its score: for a lesson today's fill hoists above higher-scoring
     /// ones (a vector hit past BM25's head) that is the key of a lesson scoring its anchor, so a model
@@ -503,11 +461,9 @@ impl RankModel {
     }
 }
 
-/// The value of the learned orders that filled a store's pools against today's (rank_ope.rs
-/// `monitor`): logged − today in changes per check with its 95% session-bootstrap interval, over the
-/// checks a learned order filled among those the refit read (the first at `since_ms`), how many checks
-/// and sessions, and of the sessions those whose difference is not 0 (`differed`, `REVERT_SESSIONS`; 0
-/// in a file from before it, which reverts nothing).
+/// Historical logged − baseline estimate in changes per check and its 95% session-bootstrap interval
+/// (`rank_ope.rs` `monitor_from`). Only learned-filled checks count. `differed` counts sessions with a
+/// nonzero difference, or 0 in a file from before that count was stored.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Monitor {
     pub since_ms: i64,
@@ -520,20 +476,8 @@ pub struct Monitor {
     pub hi: f64,
 }
 
-/// Why a store with a model fills its pools in today's order (`RankModel::today_because`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Today {
-    /// No change and non-change label to fit on: the prior.
-    NoLabel,
-    /// The fit failed (a singular system, a number that is not finite, Newton short of its optimum;
-    /// `fit_rows`, `or_prior`): the prior.
-    FitFailed,
-    /// The orders a learned model filled measured worse than today's (`RankModel::reverted`).
-    Reverted,
-}
-
-/// Sessions with a nonzero difference the monitor needs before its interval can revert a store
-/// (`reverts`). Method: a session bootstrap's interval is only as wide as its resamples can vary. With
+/// Differing sessions required by the historical revert rule (`reverts`). A session bootstrap's
+/// interval is only as wide as its resamples can vary. With
 /// one session every resample is that session, so its interval has width 0 and one unlucky draw (one
 /// changed lesson at a small chance, −1/π) would revert the store. A resample misses all of k sessions
 /// that differ with chance about e^−k, so the 97.5th percentile can reach 0 only while e^−k > 2.5%; from
@@ -541,11 +485,8 @@ pub enum Today {
 /// below that whether it reverts would depend on how many sessions measured nothing.
 pub const REVERT_SESSIONS: u32 = 4;
 
-/// Whether the measured value `v` of the learned orders reverts a store to today's (module doc): its
-/// 95% interval lies below 0, so the learned orders that filled the store's pools measurably lost
-/// changes against today's on the same draws, from at least `REVERT_SESSIONS` sessions whose difference
-/// is not 0. Method: the monitor's own interval, no further margin; None (no learned order filled a
-/// pool the refit read) reverts nothing. O(1).
+/// Reproduce the former revert criterion: the upper limit of the 95% interval was below zero and
+/// at least `REVERT_SESSIONS` sessions differed. For historical analysis only. O(1).
 #[must_use]
 pub fn reverts(v: Option<&Monitor>) -> bool {
     v.is_some_and(|v| v.differed >= REVERT_SESSIONS && v.hi < 0.0)
@@ -626,15 +567,14 @@ pub fn stored(home: &Path) -> Result<Option<RankModel>, RankError> {
     }
 }
 
-/// The store's model for a hook: None when it is missing or unusable (today's path then; never an
-/// error in a hook; `stored` says why). O(file).
+/// The store's archived model, or None if missing or unusable (`stored` says why). O(file).
 #[must_use]
 pub fn load(home: &Path) -> Option<RankModel> {
     read(&path(home)).ok()
 }
 
 /// Writes `m` as the store's model, through a temporary file and a rename: only a model `read` takes
-/// back (`RankModel::check`), so no refit writes a file every later `load` refuses.
+/// back (`RankModel::check`).
 ///
 /// # Errors
 ///
@@ -645,78 +585,6 @@ pub fn write(home: &Path, m: &RankModel) -> Result<(), RankError> {
     let io = |source| RankError::Io { path: p.clone(), source };
     let bytes = serde_json::to_vec(m).map_err(|e| io(std::io::Error::other(e)))?;
     crate::update::write_atomic(&p, &bytes).map_err(io)
-}
-
-/// What `refit` left as the store's model: the one it fit and wrote (`fitted`), or one a concurrent
-/// refit fit on a newer pool log and wrote first, kept (`fitted` false).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Refit {
-    pub model: RankModel,
-    pub fitted: bool,
-}
-
-/// Fits the store `home`'s model on its newest `FIT_SESSIONS` sessions (`fit`), measures over the same
-/// checks the value of the orders that filled its pools against today's (rank_ope.rs `monitor`, read
-/// by `borg status` and the web's Conscience tab), reverts it where that is worse (`reverts`, module
-/// doc), and writes it (`write`): one read of the pool log.
-/// Detached only (`borg learn`). Refits of two sessions that end together fit unordered, then compare
-/// and write under the model's lock (`<file>.lock`, live.rs `hold_serialized`, which no hook takes; a
-/// hook's `load` reads the renamed file whole without it): one that finds a model fit on a newer pool
-/// log already written (its `trained_ms` later) keeps that one and returns it, not fitted. Without the
-/// lock (it cannot be taken) the compare and write run unlocked, and the next refit corrects a model
-/// an older log overwrote.
-///
-/// # Errors
-///
-/// As `fit` and `write`.
-pub fn refit(home: &Path) -> Result<Refit, RankError> {
-    let started = std::time::Instant::now();
-    let log = logged(home, Some(crate::select::policy::FIT_SESSIONS), None)?;
-    let mut m = fit_log(&log, started);
-    m.value = crate::rank_ope::monitor(&log);
-    m.reverted = reverts(m.value.as_ref());
-    let _held = crate::live::hold_serialized(&path(home));
-    if let Some(newer) = load(home).filter(|old| old.trained_ms > m.trained_ms) {
-        return Ok(Refit { model: newer, fitted: false });
-    }
-    write(home, &m)?;
-    Ok(Refit { model: m, fitted: true })
-}
-
-/// The store `home`'s refit at a session end (`borg learn`), detached from any hook: `refit` where it
-/// holds a pool log (nothing to fit without one: no file, today's order), counted when this refit fit
-/// the model it returns (stats.rs `RANK_FIT`: `n` the rows, `dur_ms` the fit, `why` `learned` where the
-/// hooks use it (`RankModel::in_use`), else `reverted` or `today`, `text` its half-life, moved
-/// coefficients and positives, and the shown rows left out for want of tokens); a newer model a
-/// concurrent refit wrote is returned and not counted again. Fails quietly (a note on stderr): the
-/// model it had stays.
-pub fn refresh(home: &Path) -> Option<RankModel> {
-    if !crate::pools::path(home).exists() {
-        return None;
-    }
-    match refit(home) {
-        Ok(Refit { model, fitted: false }) => Some(model),
-        Ok(Refit { model: m, fitted: true }) => {
-            crate::stats::count(home, crate::stats::RANK_FIT, "", |e| {
-                e.n = u64::from(m.rows);
-                e.dur_ms = m.fit_ms;
-                e.why = match m.today_because() {
-                    None => "learned",
-                    Some(Today::Reverted) => "reverted",
-                    Some(Today::NoLabel | Today::FitFailed) => "today",
-                }
-                .into();
-                let half = m.half_life.map_or("none".to_string(), |h| h.to_string());
-                let untokened = if m.untokened > 0 { format!(", {} rows without tokens", m.untokened) } else { String::new() };
-                e.text = format!("half-life {half}, {} of {K} moved, {} positives{untokened}", m.moved(), m.positives);
-            });
-            Some(m)
-        }
-        Err(e) => {
-            eprintln!("borg: the ranking was not refit: {e}");
-            None
-        }
-    }
 }
 
 // ---- the pool log ----
@@ -968,6 +836,7 @@ impl PoolLine<'_> {
 struct VerdictLine<'a> {
     #[serde(borrow)]
     kind: Cow<'a, str>,
+    ms: Option<i64>,
     #[serde(default, borrow)]
     session: Cow<'a, str>,
     #[serde(default, borrow)]
@@ -980,9 +849,9 @@ struct VerdictLine<'a> {
 
 /// Per session of `sessions` (the ones the fit reads), per check, the lessons whose final verdict in
 /// `text` (an outcome log) is a change: each (session, check, lesson)'s verdicts in log order folded by
-/// select/summary.rs `fold_final` (the rule wording_replay.rs `finals` joins by too); another session's
-/// verdicts are skipped before they are held. O(R).
-fn changed_in(text: &str, sessions: &HashMap<&str, u32>) -> Changed {
+/// select/summary.rs `fold_final` (the rule `wording_replay.rs` `finals` joins by too). For a historical
+/// fit, filter before folding: a later verdict can replace an earlier one in either direction. O(R).
+fn changed_in(text: &str, sessions: &HashMap<&str, u32>, before: Option<i64>) -> Changed {
     use crate::select::summary::{Label, fold_final};
     let mut last: HashMap<Key, Label> = HashMap::new();
     for line in text.lines() {
@@ -991,7 +860,7 @@ fn changed_in(text: &str, sessions: &HashMap<&str, u32>) -> Changed {
             continue;
         }
         let Ok(o) = serde_json::from_str::<VerdictLine>(line) else { continue };
-        if !sessions.contains_key(o.session.as_ref()) {
+        if !sessions.contains_key(o.session.as_ref()) || before.is_some_and(|cut| o.ms.is_none_or(|ms| ms >= cut)) {
             continue;
         }
         let (session, check) = (&o.session, &o.check);
@@ -1023,7 +892,7 @@ fn read_or_empty(path: &Path) -> Result<String, RankError> {
 
 /// The pool log of the store `home` (`Log`): the checks of its newest `sessions` sessions (all with
 /// None) before `before` (epoch ms, all with None), each eligible lesson with its features' inputs and
-/// its verdict joined from the outcomes. A lesson's score is today's (`score_of` its `rel`, else its
+/// its final verdict, even if judged later. A lesson's score is today's (`score_of` its `rel`, else its
 /// `bm25q` on a line before R1). Its tokens come from the line's `tokens` column, else from the cost of
 /// the wording the line names (`Costs`), else 0 (`rows` counts those it leaves out). Two passes: the
 /// sessions from each line's leading fields (jsonl.rs `lead`), then a borrowed parse of the kept lines.
@@ -1034,6 +903,11 @@ fn read_or_empty(path: &Path) -> Result<String, RankError> {
 /// `Io` when the pool log, the outcomes or (for a line without tokens) the lessons file exist but
 /// cannot be read.
 pub fn logged(home: &Path, sessions: Option<usize>, before: Option<i64>) -> Result<Log, RankError> {
+    read_log(home, sessions, before, None)
+}
+
+/// `--until` ends the set of checks to score; only `--fit-before` also freezes the verdicts.
+fn read_log(home: &Path, sessions: Option<usize>, before: Option<i64>, verdicts_before: Option<i64>) -> Result<Log, RankError> {
     let pools = read_or_empty(&crate::pools::path(home))?;
     let lessons_file = home.join("lessons.jsonl");
     // A line's session and ms from its leading fields (pools.rs writes them first); None for a line
@@ -1067,25 +941,39 @@ pub fn logged(home: &Path, sessions: Option<usize>, before: Option<i64>) -> Resu
     if order.is_empty() {
         return Ok(log);
     }
-    let changed = changed_in(&read_or_empty(&crate::outcome::path_beside(&lessons_file))?, &tick);
-    let mut lesson_at: HashMap<String, u32> = HashMap::new();
-    let mut cost: Option<Costs> = None;
-    for line in pools.lines() {
-        if !head(line).is_some_and(|(s, ms)| tick.contains_key(s.as_ref()) && before.is_none_or(|b| ms < b)) {
-            continue;
-        }
-        let Ok(p) = serde_json::from_str::<PoolLine>(line) else {
+    let changed = changed_in(&read_or_empty(&crate::outcome::path_beside(&lessons_file))?, &tick, verdicts_before);
+    let kept = pools.lines().filter_map(|line| {
+        let (s, ms) = head(line)?;
+        let &session = tick.get(s.as_ref())?;
+        before.is_none_or(|b| ms < b).then_some((session, line))
+    });
+    read_checks(log, kept, &changed, &lessons_file)
+}
+
+/// Second pass: decode only the selected checks, costing old lines from the store on demand.
+fn read_checks<'a>(mut log: Log, kept: impl Iterator<Item = (u32, &'a str)>, changed: &Changed, lessons_file: &Path) -> Result<Log, RankError> {
+    let mut lesson_at = HashMap::new();
+    let mut cost = None;
+    for (session, line) in kept {
+        let Some(p) = serde_json::from_str::<PoolLine>(line).ok().filter(|p| !p.failed && p.aligned()) else {
             log.skipped += 1;
             continue;
         };
-        let Some(&t) = tick.get(p.session.as_ref()) else { continue };
-        if p.failed || !p.aligned() {
-            log.skipped += 1;
-            continue;
-        }
         if p.tokens.is_empty() && cost.is_none() {
-            cost = Some(Costs::of(&lessons_file)?);
+            cost = Some(Costs::of(lessons_file)?);
         }
+        log.checks.push(LoggedCheck::from_pool(p, session, changed, cost.as_ref(), &mut lesson_at));
+    }
+    let mut names = vec![String::new(); lesson_at.len()];
+    for (id, i) in lesson_at {
+        names[i as usize] = id;
+    }
+    log.lessons = names;
+    Ok(log)
+}
+
+impl LoggedCheck {
+    fn from_pool(p: PoolLine<'_>, session: u32, changed: &Changed, cost: Option<&Costs>, lesson_at: &mut HashMap<String, u32>) -> Self {
         let here = changed.get(p.session.as_ref()).and_then(|by| by.get(p.check.as_ref()));
         let rel = if p.rel.is_empty() { &p.bm25q } else { &p.rel };
         let scores: Vec<f64> = (0..p.ids.len()).map(|j| score_of(rel[j], p.w[j], p.trust[j])).collect();
@@ -1103,7 +991,7 @@ pub fn logged(home: &Path, sessions: Option<usize>, before: Option<i64>) -> Resu
                 };
                 let tokens = match p.tokens.get(j) {
                     Some(t) => *t as usize,
-                    None => cost.as_ref().map_or(0, |c| c.get(p.ver.get(j).map_or("", |v| &**v), id)),
+                    None => cost.map_or(0, |c| c.get(p.ver.get(j).map_or("", |v| &**v), id)),
                 };
                 let member =
                     Member { score: scores[j], w: p.w[j], trust: p.trust[j], act: p.act[j], q: p.q[j], vector: p.flags[j] & crate::pools::VECTOR != 0, tokens };
@@ -1123,8 +1011,8 @@ pub fn logged(home: &Path, sessions: Option<usize>, before: Option<i64>) -> Resu
             let tokens: Vec<usize> = members.iter().map(|m| m.member.tokens).collect();
             rebuilt_fill(p.prefix, room, &ranks, &tokens)
         };
-        log.checks.push(LoggedCheck {
-            session: t,
+        Self {
+            session,
             check: p.check.into_owned(),
             ms: p.ms,
             rank: p.rank.map(Cow::into_owned),
@@ -1135,14 +1023,8 @@ pub fn logged(home: &Path, sessions: Option<usize>, before: Option<i64>) -> Resu
             fill,
             today: p.today,
             moved: p.moved,
-        });
+        }
     }
-    let mut names = vec![String::new(); lesson_at.len()];
-    for (id, i) in lesson_at {
-        names[i as usize] = id;
-    }
-    log.lessons = names;
-    Ok(log)
 }
 
 impl Log {
@@ -1274,9 +1156,8 @@ pub(crate) fn kish(w: impl IntoIterator<Item = f64>) -> f64 {
 
 /// The model `r` supports (module doc): `glmm::eb` under `spec` (every feature's prior sd fixed at
 /// `PRIOR_SD` around `MEANS`, the lesson effects' spread by EM), its half-life by prequential
-/// likelihood (`glmm::half_life`, over the time slices of `Log::slice`), refit on the aged weights. No
-/// gate: the fit is the store's learned order, and its measured value reverts it (`refit`,
-/// `reverts`). The prior (`RankModel::prior`, today's order) without a positive and a negative label
+/// likelihood (`glmm::half_life`, over the time slices of `Log::slice`), refit on the aged weights.
+/// The prior (`RankModel::prior`, baseline order) without a positive and a negative label
 /// (Method: the likelihood has no direction then) or when a fit fails (`or_prior`: a singular system, a
 /// number that is not finite, or Newton stopped short of its optimum; `converged` false). O(Newton
 /// steps × rows × K²).
@@ -1306,11 +1187,8 @@ pub fn fit_rows(r: &Rows) -> RankModel {
     or_prior(fitted, m)
 }
 
-/// The fit `fitted` where it succeeded, else `prior` (today's order) marked `converged` false
-/// (`Today::FitFailed`): no fit at all (a singular system), a number that is not finite (`check`), or a
-/// fit Newton did not take to its optimum (glmm.rs `Est::converged`: `MAX_NEWTON` steps, or a step
-/// that could not improve while still large), whose coefficients are not the estimate's. So a model that
-/// fills the pools always converged, and `converged` false always means today's order. O(K + L).
+/// Keep `fitted` only if Newton converged and the model validates. Otherwise return the prior marked
+/// `converged` false, distinct from a prior due to single-class labels. O(K + L).
 fn or_prior(fitted: Option<RankModel>, mut prior: RankModel) -> RankModel {
     match fitted {
         Some(fit) if fit.converged && fit.check().is_ok() => fit,
@@ -1345,15 +1223,15 @@ fn from_est(est: &Est<D, F>, r: &Rows, h: Option<u32>, ess: f64) -> RankModel {
     m
 }
 
-/// The store `home`'s model (module doc), fit on its newest `FIT_SESSIONS` sessions' checks before
-/// `before` (epoch ms; None: all) (`fit_log`). Detached only.
+/// The store `home`'s model, fit on its newest `FIT_SESSIONS` sessions. A historical fit uses only
+/// checks and verdicts timestamped strictly before `before` (epoch ms; None: all). Offline only.
 ///
 /// # Errors
 ///
 /// `Io` when the pool log or the outcomes exist but cannot be read.
 pub fn fit(home: &Path, before: Option<i64>) -> Result<RankModel, RankError> {
     let started = std::time::Instant::now();
-    let log = logged(home, Some(crate::select::policy::FIT_SESSIONS), before)?;
+    let log = read_log(home, Some(crate::select::policy::FIT_SESSIONS), before, before)?;
     Ok(fit_log(&log, started))
 }
 
@@ -1538,12 +1416,11 @@ pub(crate) mod tests {
     }
 
     /// Strong synthetic evidence (vector +1.5 on 12,000 rows) moves its coefficient there and leaves the
-    /// ones it does not support near their means, within their posterior sds; with no gate the fit is the
-    /// store's learned order.
+    /// ones it does not support near their means, within their posterior sds.
     #[test]
     fn strong_evidence_moves_a_coefficient() {
         let strong = fit_rows(&rows(&synthetic(1, 30, 4, 100, |_| (1.5, 0.0)), usize::MAX));
-        assert!(strong.positives > 200 && strong.converged && strong.in_use(), "{strong:?}");
+        assert!(strong.positives > 200 && strong.converged && !strong.is_prior(), "{strong:?}");
         assert!((strong.coef[VECTOR] - 1.5).abs() < 0.4, "vector {}", strong.coef[VECTOR]);
         assert!((strong.coef[VECTOR] - MEANS[VECTOR]) / strong.sd[VECTOR] > 10.0, "{strong:?}");
         // The rest within three posterior sds of their means (the fixed prior leaves `relative`, which
@@ -1566,58 +1443,46 @@ pub(crate) mod tests {
         }
     }
 
-    /// No positive label, or no negative one: the prior, its key today's order, and the hooks fill in
-    /// today's order for want of a label (`Today::NoLabel`).
+    /// A single label class yields the prior, not a convergence failure.
     #[test]
     fn no_positive_is_the_prior() {
         let mut log = synthetic(4, 5, 2, 20, |_| (0.0, 0.0));
         log.checks.iter_mut().flat_map(|c| c.members.iter_mut()).for_each(|m| m.changed = false);
         let m = fit_rows(&rows(&log, usize::MAX));
-        assert!(m.is_prior() && m.rows == 200 && m.positives == 0);
+        assert!(m.is_prior() && m.converged && m.rows == 200 && m.positives == 0);
         assert_eq!(m.hash, RankModel::prior().hash);
-        assert_eq!((m.today_because(), m.in_use()), (Some(Today::NoLabel), false));
         log.checks.iter_mut().flat_map(|c| c.members.iter_mut()).for_each(|m| m.changed = true);
         let all = fit_rows(&rows(&log, usize::MAX));
-        assert!(all.is_prior() && all.positives == 200 && all.today_because() == Some(Today::NoLabel), "{all:?}");
+        assert!(all.is_prior() && all.converged && all.positives == 200, "{all:?}");
     }
 
-    /// The one predicate the hook reads (`in_use`): a learned model, unless reverted; the prior never;
-    /// a failed fit says so.
     #[test]
-    fn a_reverted_model_is_not_in_use() {
-        let mut m = RankModel { lessons: [("A".to_string(), 1.0)].into(), ..RankModel::prior() };
-        assert_eq!((m.in_use(), m.today_because()), (true, None));
+    fn the_former_revert_required_four_differing_sessions_and_a_strictly_negative_upper_limit() {
         let worse = Monitor { since_ms: 1, checks: 40, sessions: 9, differed: 6, mean: -0.4, lo: -0.7, hi: -0.1 };
         let unsure = Monitor { hi: 0.2, ..worse };
         assert!(reverts(Some(&worse)) && !reverts(Some(&unsure)) && !reverts(None));
-        // Below `REVERT_SESSIONS` sessions that differ the interval cannot resolve its tail: one session,
-        // or three, never revert, however far below 0; a file from before `differed` reads 0.
-        for differed in [0, 1, REVERT_SESSIONS - 1] {
+        assert!(!reverts(Some(&Monitor { hi: 0.0, ..worse })));
+        for differed in [0, 1, 3] {
             assert!(!reverts(Some(&Monitor { differed, ..worse })), "{differed}");
         }
-        assert!(reverts(Some(&Monitor { differed: REVERT_SESSIONS, ..worse })));
-        m.reverted = true;
-        assert_eq!((m.in_use(), m.today_because()), (false, Some(Today::Reverted)));
-        let failed = RankModel { converged: false, ..RankModel::prior() };
-        assert_eq!(failed.today_because(), Some(Today::FitFailed));
+        assert!(reverts(Some(&Monitor { differed: 4, ..worse })));
     }
 
-    /// A fit Newton did not take to its optimum never fills the pools: `fit_rows` keeps the prior, marked
-    /// not converged, so `converged` false means today's order (`Today::FitFailed`) and a model in use
-    /// always converged. A converged fit is kept as it is; no fit at all is the failed prior too.
+    /// A converged fit is kept as it is; a failed or non-converged fit leaves the marked prior.
     #[test]
     fn a_fit_that_did_not_converge_is_the_failed_prior() {
         let base = RankModel { sessions: 7, rows: 40, positives: 3, ..RankModel::prior() };
         let mut fit = RankModel { lessons: [("A".to_string(), 1.0)].into(), coef: [1.2, 1.0, 1.0, 1.0, 0.1, 0.0, 0.0, 0.0], ..base.clone() };
         fit.hash = fit.content_hash();
         assert_eq!(or_prior(Some(fit.clone()), base.clone()), fit);
-        assert!(fit.in_use());
+        assert!(fit.converged && !fit.is_prior());
         let short = RankModel { converged: false, ..fit };
         assert!(short.check().is_ok(), "finite and hashed: only its convergence fails it");
         let kept = or_prior(Some(short), base.clone());
-        assert!(kept.is_prior() && !kept.converged && kept.today_because() == Some(Today::FitFailed), "{kept:?}");
+        assert!(kept.is_prior() && !kept.converged, "{kept:?}");
         assert_eq!((kept.sessions, kept.rows, kept.positives), (7, 40, 3), "what it read stays");
-        assert_eq!(or_prior(None, base.clone()).today_because(), Some(Today::FitFailed));
+        let failed = or_prior(None, base);
+        assert!(failed.is_prior() && !failed.converged);
     }
 
     /// Negatives are sampled by their hash at the rate that keeps about the target, weighted back so
@@ -1650,8 +1515,9 @@ pub(crate) mod tests {
         m.reverted = true;
         write(&d, &m).unwrap();
         assert_eq!(read(&path(&d)).unwrap(), m);
-        assert_eq!(load(&d), Some(m.clone()));
-        assert!(load(&d).is_some_and(|l| l.reverted && !l.in_use()), "the revert survives the file");
+        let saved = load(&d).unwrap();
+        assert!(saved.reverted, "the historical flag survives the file");
+        assert_eq!(saved, m);
         let text = std::fs::read_to_string(path(&d)).unwrap();
         // A file written before the revert, by the held-out gate: its `ard` and `preq` are not read, and
         // without `reverted` it is not reverted.
@@ -1787,10 +1653,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The live features and the logged row's agree for a lesson that supersedes another too: its score is
-    /// today's, which takes the hidden lesson's word match (conscience.rs `rank_raw_in`), and the pool log
-    /// records that relevance (`rel`), not its own word match (`bm25q`), so the training row is the live
-    /// key's (pools.rs `Rows::of` on `conscience::rank_raw`'s ranking).
+    /// A successor takes the hidden lesson's word match (conscience.rs `rank_raw_in`). The pool log
+    /// records that relevance (`rel`), not its own word match (`bm25q`), so the training row recovers
+    /// the features at the check (pools.rs `Rows::of` on `conscience::rank_raw`'s ranking).
     #[test]
     fn a_logged_row_of_a_successor_reproduces_the_live_features() {
         let mut p = lesson("P", 1, 1.0, NEUTRAL);
@@ -1806,8 +1671,7 @@ pub(crate) mod tests {
         let eligible = crate::whole::eligible(&cs, &ranked, "");
         assert!(!eligible.iter().any(|c| c.id == "P"), "the premise: P is hidden behind S");
         let e = crate::whole::explore(eligible, Vec::new, &ranked, usize::MAX / 2, 0.0, 1);
-        let at =
-            crate::pools::Scored { challenges: &cs, raw: &raw, ranked: &ranked, budget: usize::MAX / 2, cost: &crate::whole::cost, before: Default::default() };
+        let at = crate::pools::Scored { challenges: &cs, raw: &raw, ranked: &ranked, budget: usize::MAX / 2, cost: &crate::whole::cost };
         let rows = crate::pools::Rows::of(&e, at);
         let j = rows.rows.iter().position(|c| c.id == "S").unwrap();
         assert!(rows.rel[j] > rows.bm25q[j], "the successor's relevance is P's word match: {} vs {}", rows.rel[j], rows.bm25q[j]);

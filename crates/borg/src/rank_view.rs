@@ -1,8 +1,6 @@
-//! The web's ranking view (borg-web `/api/ranking`): what the learned pool order (rank.rs) does in one
-//! store, from one read of its whole pool log (rank.rs `logged`), at 0 tokens. It reads, never changes,
-//! a ranking, and computes nothing the estimator (rank_ope.rs) does not: every value is that module's
-//! `sets` and `ipw` (logged and today's order on the same random draws), and the live value is its
-//! `monitor` over the refit's window.
+//! The web's ranking view (borg-web `/api/ranking`): historical comparisons from one read of a store's
+//! whole pool log (rank.rs `logged`), at 0 tokens. Every estimate uses `rank_ope.rs` `sets` and `ipw`
+//! (logged and baseline order on the same random draws), independent of any archived model.
 //!
 //! **Which checks.** The estimator's: a pool check not failed whose remainder is not empty (more
 //! eligible lessons than the prefix took), the only checks where an order other than the logged one can
@@ -10,9 +8,9 @@
 //! `learned_filled`).
 //!
 //! **What it holds** (`RankView`):
-//! - `value`: the refit's live measure (rank_ope.rs `monitor`: logged − today per check over the
-//!   learned-filled checks of the newest `FIT_SESSIONS` sessions, 95% session bootstrap at `RESAMPLES`)
-//!   and today's order's own changes per check on those very checks, for "+x% over today's";
+//! - `value`: logged − baseline per check over the learned-filled checks of the newest `FIT_SESSIONS`
+//!   sessions (`rank_ope.rs` `monitor_from`, 95% session bootstrap at `RESAMPLES`) and the baseline
+//!   estimate on those very checks;
 //! - `cumulative`: the running sum of logged − today over every learned-filled check (of those valued,
 //!   as `value`'s) since the first, in time order, one point per session end (its last such check), each
 //!   with a 95% session-bootstrap interval of the sum (`cumulative`);
@@ -46,8 +44,8 @@ pub const CHECKS: usize = 40;
 /// lesson.
 pub const SEEN: u32 = 3;
 
-/// The refit's live measure (module doc): rank.rs `Monitor`'s mean, interval, checks, sessions and
-/// differing sessions, and `today`, today's order's mean changes per check on those very checks.
+/// The current window's historical estimate (module doc): rank.rs `Monitor`'s mean, interval, checks,
+/// sessions and differing sessions, and `today`, the baseline mean on those checks.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Live {
     pub mean: f64,
@@ -138,8 +136,8 @@ pub struct Lesson {
     pub out: u32,
 }
 
-/// The view (module doc). Without a model (rank.rs `load`: none, or one the hooks refuse) `factors` is
-/// empty, while `value` still measures the learned-filled checks the log holds (rank_ope.rs `monitor`
+/// The view (module doc). Without a readable archive (rank.rs `load`) `factors` is empty, while
+/// `value` still measures the learned-filled checks the log holds (`rank_ope.rs` `monitor_from`
 /// reads the logged and today's take sets, never the model); without a learned-filled check in the
 /// newest `FIT_SESSIONS` sessions `value` is None; without one in the whole log `since_ms` is None and
 /// `cumulative`, `checks` and `lessons` are empty.
@@ -164,7 +162,7 @@ struct Valued {
 }
 
 /// The view of the store `home` (module doc): one read of its whole pool log and outcomes (rank.rs
-/// `logged`), its model as the hooks read it (rank.rs `load`: fail-open, a refused file is no model).
+/// `logged`), and its archived model if readable (rank.rs `load`).
 /// O(file + checks × n log n + `RESAMPLES` × (sessions + points)).
 ///
 /// # Errors
@@ -178,7 +176,7 @@ pub fn view(home: &Path) -> Result<RankView, RankError> {
 /// The view of the pool log `log` under the store's `model` (`view`).
 fn view_of(log: &rank::Log, model: Option<&RankModel>) -> RankView {
     let prior = RankModel::prior();
-    // The refit's window: the newest `FIT_SESSIONS` sessions (rank.rs `refit`).
+    // The historical comparison uses the newest `FIT_SESSIONS` sessions, not the saved fit's dates.
     let first = u32::try_from(log.sessions.len().saturating_sub(crate::select::policy::FIT_SESSIONS)).unwrap_or(u32::MAX);
     let mut valued: Vec<Valued> = Vec::new();
     for (at, c) in log.checks.iter().enumerate().filter(|(_, c)| c.members.len() > c.prefix) {
@@ -557,16 +555,15 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The live value is the refit's monitor (rank_ope.rs `monitor` over the refit's read, which the
-    /// refit writes into the model), with today's value per check on those very checks; the running sum
-    /// ends at mean × checks, one point per session, and both are deterministic.
+    /// The window includes every learned-filled check here: its estimate agrees with the monitor,
+    /// the running sum ends at mean × checks, and both are deterministic.
     #[test]
-    fn the_live_value_is_the_refits_monitor_and_the_running_sum_ends_at_its_total() {
-        let d = store("live");
+    fn the_window_estimate_matches_the_monitor_and_the_running_sum_ends_at_its_total() {
+        let d = store("window");
         with_model(&d);
         let v = view(&d).unwrap();
         let window = rank::logged(&d, Some(crate::select::policy::FIT_SESSIONS), None).unwrap();
-        let m = rank_ope::monitor(&window).unwrap();
+        let m = rank_ope::monitor_from(&window, 0).unwrap();
         let live = v.value.unwrap();
         assert_eq!((live.mean, live.lo, live.hi, live.checks, live.sessions, live.differed), (m.mean, m.lo, m.hi, m.checks, m.sessions, m.differed));
         // a: logged {E, A} 1, today {A, B, D} 4 (B at π 0.25); b: logged 1 (E), today 0.
@@ -580,7 +577,6 @@ mod tests {
         // Every session differs by −2 over its two checks: each resample's sum is −1 per check, exactly.
         assert!(v.cumulative.iter().all(|p| p.lo == p.v && p.hi == p.v), "{:?}", v.cumulative);
         assert_eq!(view(&d).unwrap(), v, "deterministic");
-        assert_eq!(rank::refit(&d).unwrap().model.value, Some(m), "the refit's own measure");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -721,7 +717,7 @@ mod tests {
         }
     }
 
-    /// Without a model there is no factor, but the live value, the weeks and the learned-filled checks
+    /// Without a model there is no factor, but the window estimate, the weeks and the learned-filled checks
     /// still show from the log (an erase or a VERSION bump leaves the log's evidence); without a
     /// learned-filled check nothing of the learned order shows.
     #[test]
@@ -733,7 +729,7 @@ mod tests {
         let end = v.cumulative.last().unwrap();
         assert!(live.checks == 8 && (end.v - live.mean * f64::from(live.checks)).abs() < 1e-12, "{live:?}");
         assert_eq!((v.weeks.len(), v.checks.len(), v.cumulative.len(), v.since_ms), (2, 8, 4, Some(MONDAY + WEEK)));
-        // A refused model file is no model (fail-open, as the hooks read it).
+        // An unreadable archive also leaves the log's evidence intact.
         std::fs::write(rank::path(&d), "{").unwrap();
         assert_eq!(view(&d).unwrap(), v);
         std::fs::remove_dir_all(&d).unwrap();
@@ -752,20 +748,21 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A reverted store keeps showing the evidence that reverted it: the live value below 0 and the
-    /// model's factors. Once that evidence leaves the refit's newest `FIT_SESSIONS` sessions the live
-    /// value is gone, while the running sum and the listed checks, over the whole log, keep it.
+    /// A saved revert does not hide the factors or the history. Once the learned-filled checks leave
+    /// the newest `FIT_SESSIONS` sessions, only the window estimate disappears.
     #[test]
-    fn a_reverted_store_shows_its_evidence_until_it_leaves_the_window() {
+    fn a_saved_revert_and_check_history_outlive_the_window() {
         let d = tmp("view-revert");
         let k = rank::REVERT_SESSIONS as i64;
         let mut pools: Vec<String> = (0..k).map(|i| learned_line(&format!("s{i}"), &format!("c{i}"), 100 + i)).collect();
         let outcomes: Vec<String> = (0..k).map(|i| changed(&format!("s{i}"), &format!("c{i}"), &["C", "E", "B"])).collect();
         std::fs::write(d.join("pools.jsonl"), pools.join("\n") + "\n").unwrap();
         std::fs::write(d.join("outcomes.jsonl"), outcomes.join("\n") + "\n").unwrap();
-        with_model(&d);
-        let m = rank::refit(&d).unwrap().model;
+        let window = rank::logged(&d, Some(crate::select::policy::FIT_SESSIONS), None).unwrap();
+        let value = rank_ope::monitor_from(&window, 0);
+        let m = RankModel { value, reverted: rank::reverts(value.as_ref()), ..with_model(&d) };
         assert!(m.reverted, "{m:?}");
+        rank::write(&d, &m).unwrap();
         let v = view(&d).unwrap();
         let live = v.value.unwrap();
         assert!(live.hi < 0.0 && live.mean == -3.0 && live.today == 4.0 && live.checks == 4, "{live:?}");
@@ -776,6 +773,7 @@ mod tests {
         let v = view(&d).unwrap();
         assert!(v.value.is_none(), "{:?}", v.value);
         assert_eq!((v.cumulative.len(), v.cumulative.last().map(|p| p.v), v.checks.len(), v.since_ms), (4, Some(-12.0), 4, Some(100)));
+        assert_eq!(rank::load(&d), Some(m));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

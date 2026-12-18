@@ -266,9 +266,7 @@ fn a_restatement_after_an_older_tagged_record_sets_aside_the_latest_prompt() {
     assert!(!skipped.contains(veto[0]["id"].as_str().unwrap()), "the older veto is not set aside: {skipped}");
 }
 
-/// A lesson move fits no ranking (rank.rs): the fit reads only a store's pool log and outcomes, which a
-/// move leaves as they were, so the command returns without one and the next session end refits each
-/// store as usual; the moved lesson ranks in its new store at no lesson effect meanwhile.
+/// A lesson move fits no ranking in either store, even when both have pool logs.
 #[test]
 fn a_lesson_move_fits_no_ranking() {
     let root = setup("rank");

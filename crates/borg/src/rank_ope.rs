@@ -14,10 +14,10 @@
 //! - `logged`: the order that filled the pool, today's or a model's (`LoggedCheck::rank`), as the fill
 //!   met the lessons (rank.rs `LoggedCheck::fill_order`: pools.rs `fill`, rebuilt for a line without
 //!   it), never the line's `ids` order, which is the prefix then what it dropped;
-//! - `today`: today's fill order (rank.rs `LoggedCheck::today_order`: the fill order under today's
-//!   order, the logged places under a learned one), its shortlist head (BM25's top 30, then the vector
-//!   hits) first, as the hook fills it; so logged and today are one set at a check today's order filled;
-//! - `learned`: today's fill order re-sorted by the model as the hook does it (rank.rs `anchored`, the
+//! - `today`: the baseline fill order (rank.rs `LoggedCheck::today_order`: the fill order under the
+//!   baseline, the logged places under a learned order), shortlist first. Logged and today are one set
+//!   on baseline checks;
+//! - `learned`: the baseline fill re-sorted offline by the model (rank.rs `anchored`, the
 //!   model's `ratio`), so at the prior it is `today` exactly.
 //!
 //! **The value** of a target at a check: Σ Y/π over its lessons that were shown, Y 1 when the lesson's
@@ -33,16 +33,15 @@
 //! today's.
 //!
 //! **The model** per store: a file (`--model`), one fit on the store's checks before a cutoff
-//! (`--fit-before MS`, rank.rs `fit`; the checks valued start there), else the store's own
-//! (`rank-model.json`; the checks valued start after the newest one its fit read, `trained_ms`, so no
-//! model is valued on the verdicts it was fit to), else the prior (today's order: learned equals today).
-//! A `--model` file is valued wherever asked: the readout says so ("file: out of sample only if fit
-//! before --since").
+//! (`--fit-before MS`, rank.rs `fit`; only verdicts recorded before MS enter the fit, while the
+//! checks valued start there and keep their final verdicts even past `--until`), else the store's own
+//! (`rank-model.json`; the checks valued start after the newest one its fit read, `trained_ms`), else
+//! the prior (baseline: learned equals today). A `--model` file is valued wherever asked and may be
+//! in sample.
 //!
-//! **The monitor** (`monitor`, at every refit, rank.rs `refit`): logged − today over the checks the
-//! refit read that a learned order filled, and only those. Model-free: the order that filled each pool
-//! against today's, valued on the same draws; `borg status` and the web's Conscience tab show it, and
-//! an interval below 0 from enough sessions reverts the store to today's order (rank.rs `reverts`).
+//! **The historical comparison** (`monitor_from`): logged − today over checks a learned order filled,
+//! and only those. Model-free: both orders are valued on the same draws. The web's Conscience tab
+//! computes this estimate from the log; `borg status` reports the estimate saved with an archived fit.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -67,7 +66,7 @@ pub enum Source {
     Stored,
     /// A model file (rank.rs `read`).
     File(PathBuf),
-    /// Fit on the store's checks before this epoch ms (rank.rs `fit`); the checks valued start there.
+    /// Fit on the store's checks and verdicts before this epoch ms (rank.rs `fit`); scoring starts there.
     FitBefore(i64),
 }
 
@@ -101,10 +100,8 @@ pub struct CheckValue {
     pub sums: [Sums; 3],
 }
 
-/// The learned target's model as used: where it came from ("file", "fit", "stored" or "prior"), its
-/// hash, whether its order is today's (rank.rs `RankModel::is_prior`: learned equals today), whether
-/// the hooks fill the pools in it (rank.rs `RankModel::in_use`: false when reverted), its half-life,
-/// sessions and positives (rank.rs `RankModel`), and the cutoff it was fit before.
+/// The offline target ("file", "fit", "stored" or "prior"). `today` identifies the prior, whose order
+/// equals the baseline. `in_use` stays false for every source, including a non-prior fit.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelInfo {
     pub source: &'static str,
@@ -253,7 +250,7 @@ impl ModelInfo {
             source,
             hash: m.hash.clone(),
             today: m.is_prior(),
-            in_use: m.in_use(),
+            in_use: false,
             half_life: m.half_life,
             sessions: m.sessions,
             positives: m.positives,
@@ -406,23 +403,10 @@ pub(crate) fn learned_filled(c: &rank::LoggedCheck) -> bool {
     c.rank.as_deref().is_some_and(crate::pools::learned_rank)
 }
 
-/// The monitor of a store's pool log `log` (module doc): logged − today in changes per check with its
-/// 95% interval (`RESAMPLES` resamples, as the readout: the interval decides a revert, rank.rs
-/// `reverts`; O(`RESAMPLES` × checks), milliseconds at the refit), over the checks a learned order
-/// filled (`learned_filled`) and nothing else, so a reverted store's checks, which today's order fills,
-/// never dilute the evidence against it; None before one did. `differed` counts the sessions whose
-/// difference is not 0 (rank.rs `REVERT_SESSIONS`). Model-free: the learned target is the prior's. Read
-/// at every refit (rank.rs `refit`, over the checks it fit on, one read of the log), shown by `borg
-/// status` and the web's Conscience tab, never computed there. O(checks × n log n).
-#[must_use]
-pub fn monitor(log: &rank::Log) -> Option<rank::Monitor> {
-    monitor_from(log, 0)
-}
-
-/// `monitor` over the checks of the sessions from `first` on (an index into `Log::sessions`, oldest
-/// first): the refit's window (its newest `FIT_SESSIONS` sessions) read out of a log of every session,
-/// so the web's ranking view (rank_view.rs) shows the refit's very measure from its one read of the
-/// whole log. O(checks × n log n).
+/// Logged − baseline in changes per check among learned-filled checks from session index `first`
+/// (oldest first). The web reads the newest `FIT_SESSIONS` sessions out of the whole log this way.
+/// None without a valued learned-filled check. The 95% interval resamples sessions (`RESAMPLES`);
+/// `differed` counts sessions with a nonzero difference. No model file needed.
 #[must_use]
 pub(crate) fn monitor_from(log: &rank::Log, first: u32) -> Option<rank::Monitor> {
     let keep = |c: &rank::LoggedCheck| c.session >= first && learned_filled(c);
@@ -523,20 +507,21 @@ fn render(s: &Summary) -> String {
         "ranking value off-policy: {} checks with a remainder in {} sessions; IPW changes per check, 95% session bootstrap ({} resamples)\n",
         s.checks, s.sessions, s.resamples
     );
+    out.push_str("today = baseline; learned = offline comparison only\n");
     for v in &s.stores {
         let m = &v.model;
-        let half = m.half_life.map_or("none".into(), |h| h.to_string());
-        let order = match (m.today, m.in_use) {
-            (true, _) => "today's order".to_string(),
-            (false, true) => format!("learned, half-life {half}"),
-            (false, false) => format!("learned, half-life {half}, reverted: the hooks fill today's order"),
+        let order = if m.today {
+            "prior (baseline order)".to_string()
+        } else {
+            let half = m.half_life.map_or("none".into(), |h| h.to_string());
+            format!("learned, half-life {half}")
         };
         // Whether learned is valued out of sample (module doc, `range`).
         let sample = match (m.source, m.fit_before) {
             (_, Some(ms)) => format!("out of sample: fit before {ms}, valued from there"),
             ("stored", None) => format!("out of sample: valued after its fit's newest check ({})", m.trained_ms),
             ("file", None) => "a model file: in sample on any valued check its fit read".into(),
-            _ => "learned is today's".into(),
+            _ => "no archived model".into(),
         };
         let by: Vec<String> = v.by_rank.iter().map(|(r, n)| format!("{r} {n}")).collect();
         out.push_str(&format!(
@@ -716,6 +701,7 @@ pub(crate) mod tests {
         let spec = Spec { home: d.clone(), since: None, until: Some(900), model: Source::File(model) };
         let s = summary(&[spec], 200).unwrap();
         assert_eq!((s.checks, s.sessions, s.stores[0].without_remainder), (2, 2, 1));
+        assert!(!s.stores[0].model.today && !s.stores[0].model.in_use, "the file is a non-prior offline target");
         assert_eq!((s.stores[0].without_support, s.stores[0].shown_without_support), (1, 0), "F: π 0, not shown");
         let c1 = &s.per_check[0];
         // logged E A C B D: E 35, A 40 (75), C no, B no (105), D no → {E, A}: E 1.
@@ -740,7 +726,11 @@ pub(crate) mod tests {
         // --since leaves s1 out; the readout as text names every part.
         let later = summary(&[Spec { home: d.clone(), since: Some(150), until: Some(900), model: Source::Stored }], 200).unwrap();
         assert_eq!((later.checks, later.stores[0].model.source), (1, "prior"));
+        assert!(later.stores[0].model.today && !later.stores[0].model.in_use);
+        assert!(render(&later).contains("prior (baseline order)"));
         let text = render(&s);
+        assert!(text.contains("today = baseline; learned = offline comparison only"), "{text}");
+        assert!(text.contains("learned, half-life none") && !text.contains("reverted"), "{text}");
         assert!(text.contains("learned - today: +0.000") && text.contains("logged - today: -1.500") && text.contains("a model file"), "{text}");
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -784,6 +774,7 @@ pub(crate) mod tests {
         assert_eq!(s.stores[0].since, Some(151));
         assert!(s.per_check.iter().all(|c| c.ms > 150) && s.checks == 2, "{:?}", s.per_check);
         assert_eq!((s.stores[0].model.source, s.stores[0].model.trained_ms), ("stored", 150));
+        assert!(!s.stores[0].model.today && !s.stores[0].model.in_use);
         assert!(render(&s).contains("out of sample: valued after its fit's newest check (150)"), "{}", render(&s));
         // A later --since stands.
         let s = summary(&[Spec { home: d.clone(), since: Some(500), until: None, model: Source::Stored }], 100).unwrap();
@@ -791,62 +782,47 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The monitor, model-free: logged − today over the checks a learned order filled and only those (c1
-    /// at 100: −3; c3 and c4, which today's order or a line before R1 filled, are not read), none before
-    /// a learned order filled one; the refit writes it into the model, which `borg status` reads. One
-    /// session that differs does not revert (`REVERT_SESSIONS`).
+    /// Only c1 (−3 at 100) was learned-filled. A single session never met the former revert criterion.
     #[test]
-    fn the_refit_measures_logged_against_today_since_the_switch() {
+    fn the_historical_estimate_measures_only_learned_filled_checks() {
         let d = hand_store("monitor");
         let log = rank::logged(&d, None, None).unwrap();
-        let m = monitor(&log).unwrap();
+        let m = monitor_from(&log, 0).unwrap();
         assert_eq!((m.since_ms, m.checks, m.sessions, m.differed), (100, 1, 1, 1));
         assert!((m.mean + 3.0).abs() < 1e-12 && m.lo == m.mean && m.hi == m.mean, "one session: an interval of width 0, {m:?}");
-        let mut today = log.clone();
+        let mut today = log;
         today.checks.iter_mut().for_each(|c| c.rank = Some(crate::pools::TODAY.into()));
-        assert_eq!(monitor(&today), None);
-        let fit = rank::refit(&d).unwrap();
-        assert!(fit.fitted && !fit.model.reverted, "one session never reverts: {fit:?}");
-        assert_eq!(fit.model.value, Some(m));
+        assert_eq!(monitor_from(&today, 0), None);
+        let window = rank::logged(&d, Some(crate::select::policy::FIT_SESSIONS), None).unwrap();
+        let value = monitor_from(&window, 0);
+        assert_eq!(value, Some(m));
+        let reverted = rank::reverts(value.as_ref());
+        assert!(!reverted, "one session never sufficed");
+        rank::write(&d, &RankModel { value, reverted, ..c_first() }).unwrap();
         assert_eq!(rank::load(&d).unwrap().value, Some(m));
         let r = crate::top::ranking(&d, None).unwrap().unwrap();
         assert_eq!(r.value.map(|v| (v.mean, v.n)), Some((m.mean, 1)));
-        // A concurrent refit that read a newer pool log wrote its model first: this one keeps it, and
-        // says it did not fit it, so `refresh` counts no second `rank_fit`.
-        let newer = RankModel { trained_ms: i64::MAX, ..c_first() };
-        rank::write(&d, &newer).unwrap();
-        assert_eq!(rank::refit(&d).unwrap(), rank::Refit { model: newer.clone(), fitted: false });
-        assert_eq!(rank::load(&d), Some(newer.clone()));
-        let fits = || crate::stats::events(&d).iter().filter(|e| e.kind == crate::stats::RANK_FIT).count();
-        let before = fits();
-        assert_eq!(rank::refresh(&d), Some(newer));
-        assert_eq!(fits(), before, "a kept model is not counted as a fit");
-        std::fs::remove_file(rank::path(&d)).unwrap();
-        assert!(rank::refresh(&d).is_some());
-        assert_eq!(fits(), before + usize::from(crate::learn::learning()), "a fit is counted once");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A store whose learned-filled checks measure worse than today's (−3 changes per check in each of
-    /// six sessions, so the interval lies below 0) is reverted at the refit: the model is kept, the hooks
-    /// read it as not in use (hook.rs `pool`: today's order) and `borg status` says why. Once the newest
-    /// `FIT_SESSIONS` sessions hold no check a learned order filled (here that many later sessions today's
-    /// order filled), the monitor has nothing against it and the next refit no longer reverts.
+    /// The saved decision for six sessions at −3 stays in the archive even when the log's window no
+    /// longer contains any of the evidence.
     #[test]
-    fn measured_worse_reverts_until_the_evidence_ages_out() {
+    fn the_saved_revert_outlives_the_window_estimate() {
         let d = tmp("revert");
         let mut pools: Vec<String> = (0..6).map(|i| learned_line(&format!("s{i}"), &format!("c{i}"), 100 + i)).collect();
         let outcomes: Vec<String> = (0..6).map(|i| changed(&format!("s{i}"), &format!("c{i}"), &["C", "E", "B"])).collect();
         std::fs::write(d.join("pools.jsonl"), pools.join("\n") + "\n").unwrap();
         std::fs::write(d.join("outcomes.jsonl"), outcomes.join("\n") + "\n").unwrap();
-        let m = rank::refit(&d).unwrap().model;
-        let v = m.value.unwrap();
+        let window = rank::logged(&d, Some(crate::select::policy::FIT_SESSIONS), None).unwrap();
+        let v = monitor_from(&window, 0).unwrap();
         assert!(v.hi < 0.0 && (v.mean + 3.0).abs() < 1e-12 && v.checks == 6 && v.differed == 6, "{v:?}");
-        assert!(m.reverted && !m.in_use(), "{m:?}");
-        let stored = rank::load(&d).unwrap();
-        assert!(stored.reverted && !stored.in_use() && stored.today_because() == Some(rank::Today::Reverted));
+        let reverted = rank::reverts(Some(&v));
+        assert!(reverted);
+        rank::write(&d, &RankModel { value: Some(v), reverted, ..c_first() }).unwrap();
         let r = crate::top::ranking(&d, None).unwrap().unwrap();
-        assert!(!r.learned && r.because.as_deref().is_some_and(|b| b.starts_with("the learned order measured worse: -3.00")), "{r:?}");
+        assert!(r.reverted && !r.learned);
+        assert_eq!(r.value.map(|e| (e.mean, e.n)), Some((-3.0, 6)));
         // FIT_SESSIONS later sessions, each a check today's order filled whose pool fit.
         let n = crate::select::policy::FIT_SESSIONS as i64;
         pools.extend((0..n).map(|i| {
@@ -854,20 +830,18 @@ pub(crate) mod tests {
             line(&session, &check, 1_000 + i, 100, 2, &["A", "B"], &[1, 1], &[1.0, 1.0], &[1.0, 1.0], &[0, 0], &[10, 10], "today")
         }));
         std::fs::write(d.join("pools.jsonl"), pools.join("\n") + "\n").unwrap();
-        let m = rank::refit(&d).unwrap().model;
-        assert!(m.value.is_none() && !m.reverted, "the evidence aged out of the newest sessions: {m:?}");
-        assert!(!rank::load(&d).unwrap().reverted);
+        let window = rank::logged(&d, Some(crate::select::policy::FIT_SESSIONS), None).unwrap();
+        assert_eq!(monitor_from(&window, 0), None, "the evidence aged out of the newest sessions");
+        let archived = rank::load(&d).unwrap();
+        assert!(archived.reverted);
+        assert_eq!(archived.value, Some(v));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A revert holds while its evidence stays in the window, whatever today's order fills meanwhile:
-    /// `REVERT_SESSIONS` sessions a learned order filled measure −3 each and revert the store; then the
-    /// reverted store's checks, each a pool today's order filled with a remainder (logged = today, a
-    /// difference of 0), never enter the monitor, so they neither dilute its mean nor lift its upper
-    /// bound to 0. It lifts at the first refit where the learned-filled sessions still in the newest
-    /// `FIT_SESSIONS` no longer revert: here once the oldest left and three remain.
+    /// Baseline checks do not dilute the historical estimate. Once the oldest differing session leaves
+    /// the window, the three that remain no longer meet the former four-session criterion.
     #[test]
-    fn a_revert_holds_while_its_evidence_stays_in_the_window() {
+    fn the_historical_rule_counts_only_differing_sessions_in_the_window() {
         let d = tmp("revert-holds");
         let k = rank::REVERT_SESSIONS as i64;
         let mut pools: Vec<String> = (0..k).map(|i| learned_line(&format!("s{i}"), &format!("c{i}"), 100 + i)).collect();
@@ -875,24 +849,19 @@ pub(crate) mod tests {
         std::fs::write(d.join("outcomes.jsonl"), outcomes.join("\n") + "\n").unwrap();
         let today =
             |i: i64| line(&format!("t{i}"), &format!("d{i}"), 1_000 + i, 100, 1, &["A", "C"], &[1, 3], &[1.0, 0.5], &[1.0, 2.0], &[0, 0], &[60, 60], "today");
-        let refit = |pools: &[String]| {
+        let measure = |pools: &[String]| {
             std::fs::write(d.join("pools.jsonl"), pools.join("\n") + "\n").unwrap();
-            rank::refit(&d).unwrap().model
+            let window = rank::logged(&d, Some(crate::select::policy::FIT_SESSIONS), None).unwrap();
+            monitor_from(&window, 0).unwrap()
         };
-        let first = refit(&pools);
-        let v = first.value.unwrap();
-        assert!(first.reverted && v.checks == 4 && v.differed == 4 && (v.mean + 3.0).abs() < 1e-12, "{v:?}");
-        // Every session but the learned ones today's: all of them still in the window.
+        let first = measure(&pools);
+        assert!(rank::reverts(Some(&first)) && first.checks == 4 && first.differed == 4 && (first.mean + 3.0).abs() < 1e-12, "{first:?}");
         let n = crate::select::policy::FIT_SESSIONS as i64;
         pools.extend((0..n - k).map(today));
-        let held = refit(&pools);
-        assert!(held.reverted, "today-filled checks do not undo the revert: {held:?}");
-        assert_eq!(held.value, first.value, "nor enter the monitor");
-        // One session more: the oldest learned one leaves the window, three remain, and it lifts.
+        assert_eq!(measure(&pools), first, "baseline checks do not enter the estimate");
         pools.push(today(n));
-        let lifted = refit(&pools);
-        let v = lifted.value.unwrap();
-        assert!(!lifted.reverted && v.checks == 3 && v.differed == 3, "{lifted:?}");
+        let remaining = measure(&pools);
+        assert!(!rank::reverts(Some(&remaining)) && remaining.checks == 3 && remaining.differed == 3, "{remaining:?}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -988,6 +957,7 @@ pub(crate) mod tests {
         let s = summary(std::slice::from_ref(&spec), 100).unwrap();
         assert_eq!(s.stores[0].model.hash, rank::fit(&d, Some(cut)).unwrap().hash);
         assert_eq!(s.stores[0].model.fit_before, Some(cut));
+        assert!(!s.stores[0].model.in_use);
         assert_eq!(s.stores[0].since, Some(cut));
         assert!(s.per_check.iter().all(|c| c.ms >= cut) && s.checks == 60, "{}", s.checks);
         // A change on a valued check does not reach the fit.
@@ -996,6 +966,37 @@ pub(crate) mod tests {
         std::fs::write(d.join("outcomes.jsonl"), more.join("\n") + "\n").unwrap();
         let again = summary(&[spec], 100).unwrap();
         assert_eq!(again.stores[0].model.hash, s.stores[0].model.hash);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A later judgement of an old check must not teach the frozen model, even in the same session.
+    /// The held-out check, by contrast, is scored with its final verdict after the window closed.
+    #[test]
+    fn fit_before_freezes_training_verdicts_but_until_only_bounds_checks() {
+        let d = tmp("late-verdict");
+        let pools = [learned_line("s", "train", 10), learned_line("s", "test", 20)];
+        std::fs::write(d.join("pools.jsonl"), pools.join("\n")).unwrap();
+        let verdict = |check: &str, kind: &str, lessons: &[&str], ms: i64| {
+            serde_json::json!({"session": "s", "check": check, "kind": kind, "lessons": lessons, "ms": ms}).to_string()
+        };
+        let file = d.join("outcomes.jsonl");
+        let early = verdict("train", crate::outcome::CHANGED, &["E"], 19);
+        std::fs::write(&file, &early).unwrap();
+        let frozen = rank::fit(&d, Some(20)).unwrap();
+        let outcomes = [
+            early,
+            verdict("train", crate::outcome::IGNORED, &["E"], 20),
+            verdict("train", crate::outcome::CHANGED, &["B", "C"], 21),
+            r#"{"session":"s","check":"train","kind":"asked_then_changed","lessons":["A"]}"#.into(),
+            verdict("test", crate::outcome::CHANGED, &["B"], 31),
+        ];
+        std::fs::write(&file, outcomes.join("\n")).unwrap();
+        let spec = Spec { home: d.clone(), since: None, until: Some(30), model: Source::FitBefore(20) };
+        let s = summary(&[spec], 100).unwrap();
+        assert_eq!(s.stores[0].model.positives, 1, "only E was a known change before the split");
+        assert_eq!(s.stores[0].model.hash, frozen.hash);
+        assert_eq!((s.checks, s.means[LOGGED], s.means[TODAY]), (1, 0.0, 4.0), "test B at 1/4 in the baseline only");
+        assert_eq!(rank::fit(&d, None).unwrap().positives, 4, "without a cutoff: train A, B, C and test B");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

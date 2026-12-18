@@ -1559,11 +1559,10 @@ fn early_top(ranked: &[(f64, &conscience::Challenge)], topics: &[String]) -> Opt
 }
 
 /// Each of `delivered`'s ranking features at an early delivery (rank.rs `features`, 4 decimals as
-/// outcome.rs `round_p`), beside its propensity, for the next slice's learned early order (outcome.rs
-/// `features`); the order early delivery takes stays today's. Its score in `pool` (`early_pool`'s,
-/// today's score over the work), the relative score's base `top` (`early_top`), no vector hit (early
-/// delivery reads no vectors), its line's tokens (whole.rs `cost`), and q 0: this hook reads no outcome
-/// log (the fit rebuilds q at the record's ms, outcome.rs `features`). None for a lesson without (a
+/// outcome.rs `round_p`), beside its propensity for offline analysis (outcome.rs `features`). Early
+/// delivery still uses its own order. Record the score in `pool`, the relative score's base `top`
+/// (`early_top`), no vector hit, the line's tokens (whole.rs `cost`) and q 0: this hook reads no outcome
+/// log for these features. None for a lesson without a finite score (a
 /// standing lesson, whose infinite score ranks it ahead of any match). O(delivered × pool).
 fn early_features(pool: &[(f64, &conscience::Challenge)], top: f64, delivered: &[&conscience::Challenge]) -> Vec<Option<Vec<f64>>> {
     let at = crate::rank::CheckAt { early: true, top, vector: &[], q: None };
@@ -2403,13 +2402,6 @@ struct Work<'a> {
     /// `refresh`): what sizes the pool before the model call, and what a decision by a policy that reads
     /// no gate reads; a learned decision reads it again, under the store's decision lock (`decide`).
     summary: &'a crate::select::summary::Summary,
-    /// The store's ranking (rank.rs `load`, beside the lessons file, read once at the check's start):
-    /// None, or a model the hooks do not use (rank.rs `RankModel::in_use`: at its prior, or reverted by
-    /// its measured value), is today's order (`pool`).
-    rank: Option<&'a crate::rank::RankModel>,
-    /// When its stop ran (a detached check's job's `stop_ms`): what a learned order reads of the outcomes
-    /// is what came before it, read once for the order and the pool log (pools.rs `before`).
-    stop_ms: i64,
 }
 
 impl Work<'_> {
@@ -2549,53 +2541,25 @@ fn pool<'a>(session: &str, w: &Work<'a>, text: &str) -> Result<Pool<'a>, Verdict
         // asks again and again); the same costs fill the pool, replay its chances and log its tokens.
         let costs: std::collections::HashMap<&str, usize> = eligible.iter().map(|c| (c.id.as_str(), crate::whole::cost(c))).collect();
         let cost = |c: &conscience::Challenge| costs.get(c.id.as_str()).copied().unwrap_or_else(|| crate::whole::cost(c));
-        // The store's learned order where the store uses it (rank.rs `RankModel::in_use`: learned, not
-        // reverted by its measured value) and only where its pool row lands in the model's own store (a
-        // detached check with learning on, the outcomes beside the lessons it reads: `records_reach_gate`,
-        // as the selection policy guards a learned decision); elsewhere no row would record or measure the
-        // order that filled the pool, and today's order fills it.
-        let model = w.rank.filter(|m| m.in_use() && w.detached.is_some() && records_reach_gate(&lessons_path()));
-        // The outcomes before the stop (pools.rs `before`), read here only for a learned order the budget
-        // lets choose, whose key reads Q: then its Q and the pool log's `q` and `mv` are one value. Every
-        // other pool's log reads them after the check's answer (pools.rs `pooled`), off its path.
-        let cut = costs.values().sum::<usize>() > tokens;
-        let before = (model.is_some() && cut).then(|| {
-            let ids: std::collections::HashSet<&str> = eligible.iter().map(|c| c.id.as_str()).collect();
-            crate::pools::before(&graded_log(), session, w.stop_ms, &ids)
-        });
-        let no_q = std::collections::HashMap::new();
-        let q = before.as_ref().map_or(&no_q, |b| &b.q);
-        // The store's learned order (rank.rs, `learned_explore`) only where it changes what is shown: a
-        // learned model and a pool the budget cuts. Otherwise today's path, as before.
-        let learned = model.and_then(|m| learned_explore(m, &eligible, &ranked, (tokens, s, seed), &shortlist_now, q, &cost).map(|l| (m, l)));
-        let (e, learned) = match learned {
-            Some((m, l)) => (l.e, Some((m, l.moved, l.today))),
-            None => (crate::whole::explore_with(eligible, || shortlist_now(&ranked), &ranked, tokens, s, seed, &cost), None),
-        };
+        let e = crate::whole::explore_with(eligible, || shortlist_now(&ranked), &ranked, tokens, s, seed, &cost);
         let sampled = if e.tail.is_empty() { String::new() } else { format!(" tail={}", e.tail.len()) };
-        let order = learned.as_ref().map_or(String::new(), |(m, moved, _)| format!(" rank={} moved={}", m.hash, u8::from(*moved)));
         log_cost(
             session,
             &format!(
-                "pool mode=all eligible={n} shown={} budget={}{sampled} boundary={}{order}",
+                "pool mode=all eligible={n} shown={} budget={}{sampled} boundary={}",
                 e.filled.shown.len(),
                 if e.filled.fell { "full" } else { "fits" },
                 e.boundary.len()
             ),
         );
-        // A detached check logs its pool (pools.rs), with the order that filled it; a stop's own check
-        // (BORG_ASYNC=off) adds nothing.
+        // Only a detached check logs its pool (pools.rs).
         let rows = w.detached.map(|_| {
-            let at = crate::pools::Scored { challenges: w.challenges, raw: &raw, ranked: &ranked, budget: tokens, cost: &cost, before };
-            let mut rows = crate::pools::Rows::of(&e, at);
-            if let Some((m, moved, today)) = learned {
-                rows.filled_by(&m.hash, moved, &today);
-            }
-            rows
+            let at = crate::pools::Scored { challenges: w.challenges, raw: &raw, ranked: &ranked, budget: tokens, cost: &cost };
+            crate::pools::Rows::of(&e, at)
         });
-        let mut shown = e.filled.shown.clone();
-        shown.extend(e.boundary.iter().chain(&e.tail).map(|(_, c)| *c));
         let crate::whole::Explored { filled, tail, pt, boundary, .. } = e;
+        let mut shown = filled.shown;
+        shown.extend(boundary.iter().chain(&tail).map(|(_, c)| *c));
         (shown, n, filled.order, tail, pt, boundary, tokens, rows)
     } else {
         let list = shortlist_now(&conscience::rank_scoped(w.challenges, text, w.scope_text));
@@ -2613,70 +2577,6 @@ fn pool<'a>(session: &str, w: &Work<'a>, text: &str) -> Result<Pool<'a>, Verdict
         return Err(Verdict::Skip("empty".into()));
     }
     Ok(Pool { shortlist, eligible, order, tail, pt, boundary, budget, whole, judging, rows, text: text.to_string() })
-}
-
-/// What a learned order filled (`learned_explore`): the pool, whether its prefix holds other lessons
-/// than today's order puts there (the log's `moved`), and today's fill order (the log's `today`).
-struct Learned<'a> {
-    e: crate::whole::Explored<'a>,
-    moved: bool,
-    today: Vec<&'a conscience::Challenge>,
-}
-
-/// The pool of `eligible` in the store's learned order `m` (rank.rs) where the order changes what is
-/// shown: None when the eligible lessons fit the budget (today's path then, `pool`). `at` holds the
-/// budget B, the exploration share s and the draws' seed. The order is today's fill (whole.rs
-/// `fill_order`: today's shortlist head, BM25's top `SHORTLIST` then the vector hits, then `ranked`, then
-/// the rest newest first) re-sorted by the model, anchored on it (rank.rs `RankModel::anchored`: each
-/// lesson's today score lifted to keep today's order, times the model's `ratio` at that anchor), so at
-/// the model's prior, or under any model whose key rises with the score alone, the fill is today's
-/// exactly, and a hoisted vector hit moves past a neighbour only by its other features' evidence. The prefix
-/// fills greedily within ⌊(1 − s)·B⌋ and the boundary and tail draw over what it left as under today's
-/// order (whole.rs `explore_with`, at `cost`), so the chances the pool log records are this order's. The
-/// features (rank.rs `features`, the one place they are computed) read today's score, the vector hits
-/// of today's shortlist (hoisted, so the flag is known for every candidate, as the pool log's `VECTOR`
-/// flags them), and each lesson's Q before the stop `q` (pools.rs `before`, the value the log records).
-/// `moved` compares the prefix with today's at the same budget and share (no draws). O(L log L).
-fn learned_explore<'a>(
-    m: &crate::rank::RankModel,
-    eligible: &[&'a conscience::Challenge],
-    ranked: &[(f64, &'a conscience::Challenge)],
-    (tokens, s, seed): (usize, f64, u64),
-    shortlist: &Shortlist<'_, 'a>,
-    q: &std::collections::HashMap<String, f64>,
-    cost: &dyn Fn(&conscience::Challenge) -> usize,
-) -> Option<Learned<'a>> {
-    use std::collections::{HashMap, HashSet};
-    if eligible.iter().map(|c| cost(c)).sum::<usize>() <= tokens {
-        return None;
-    }
-    let list = shortlist(ranked);
-    // The shortlist is `ranked`'s top `SHORTLIST`, then the vector hits it added (vectors.rs `extended`).
-    let vector: Vec<String> = list.iter().skip(ranked.len().min(crate::vectors::SHORTLIST)).map(|c| c.id.clone()).collect();
-    let today = crate::whole::fill_order(eligible, list, ranked);
-    let score: HashMap<&str, f64> = ranked.iter().map(|(s, c)| (c.id.as_str(), *s)).collect();
-    let scores: Vec<f64> = today.iter().map(|c| score.get(c.id.as_str()).copied().unwrap_or(0.0)).collect();
-    // The relative score's base: the best score among the eligible lessons, as the pool log's `top`.
-    let top = scores.iter().copied().fold(0.0, f64::max);
-    let at = crate::rank::CheckAt { early: false, top, vector: &vector, q: Some(q) };
-    let members: Vec<(crate::rank::Member, &str)> =
-        today.iter().zip(&scores).map(|(c, s)| (crate::rank::Member::of(&at, *s, c, cost(c)), c.id.as_str())).collect();
-    let keyed: Vec<(f64, &'a conscience::Challenge)> = m.anchored(&members, top).into_iter().map(|(i, k)| (k, today[i])).collect();
-    let e = crate::whole::explore_with(eligible.to_vec(), Vec::new, &keyed, tokens, s, seed, cost);
-    let (today_prefix, _) = crate::whole::take(today.clone(), crate::whole::prefix_tokens(tokens, s), cost);
-    let ids = |v: &[&'a conscience::Challenge]| -> HashSet<&'a str> { v.iter().map(|c| c.id.as_str()).collect() };
-    let moved = ids(&e.filled.order) != ids(&today_prefix);
-    Some(Learned { e, moved, today })
-}
-
-/// Today's shortlist of a ranking (`pool`'s `shortlist_now`: BM25's top `vectors::SHORTLIST`, then the
-/// vector hits it added).
-type Shortlist<'s, 'a> = dyn Fn(&[(f64, &'a conscience::Challenge)]) -> Vec<&'a conscience::Challenge> + 's;
-
-/// The store's ranking for a check (rank.rs `load`, beside the lessons file the check reads): None when
-/// there is none or it cannot be used, which is today's order. Fails open.
-fn rank_model() -> Option<crate::rank::RankModel> {
-    lessons_path().parent().and_then(crate::rank::load)
 }
 
 /// A check's model call (`call`): the answer (None: failed), how long it took, and how it was asked.
@@ -3482,7 +3382,6 @@ fn on_stop(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
     let check_id = crate::select::check_id(session, "stop", started_ms, std::process::id());
     // Folds the log's new tail and saves it, so the next check reads only what came after.
     let summary = crate::select::summary::refresh(&lessons_path());
-    let rank = rank_model();
     let work = Work {
         all: &all,
         judged: &judged,
@@ -3500,8 +3399,6 @@ fn on_stop(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
         edits: None,
         check: &check_id,
         summary: &summary,
-        rank: rank.as_ref(),
-        stop_ms: started_ms,
     };
     let out = match stop_select(h, session, input, &work) {
         Ok(selected) => stop_ask(h, session, input, selected, &check_id),
@@ -3672,7 +3569,6 @@ pub(crate) fn run_job(job: &crate::check_async::Job) -> Option<crate::check_asyn
     conscience::with_corrections(&lessons_path(), &mut challenges);
     let context = format!("{state}{}", job.message);
     let summary = crate::select::summary::refresh(&lessons_path());
-    let rank = rank_model();
     let model = std::env::var("BORG_PREDICT_MODEL").unwrap_or_default();
     let work = Work {
         all: &all,
@@ -3691,8 +3587,6 @@ pub(crate) fn run_job(job: &crate::check_async::Job) -> Option<crate::check_asyn
         edits: job.edits,
         check: &job.check,
         summary: &summary,
-        rank: rank.as_ref(),
-        stop_ms: job.stop_ms,
     };
     let text = conscience::work_text(&context);
     let pool = match pool(session, &work, &text) {
@@ -4160,194 +4054,65 @@ mod tests {
         (cs, work)
     }
 
-    /// `learned_explore` at share `BOUNDARY_SHARE`, seed 7, no Q, each line at `whole::cost`.
-    fn learned_at<'c>(
-        m: &crate::rank::RankModel,
-        eligible: &[&'c conscience::Challenge],
-        ranked: &[(f64, &'c conscience::Challenge)],
-        budget: usize,
-        shortlist: &Shortlist<'_, 'c>,
-    ) -> Option<Learned<'c>> {
-        learned_explore(m, eligible, ranked, (budget, crate::whole::BOUNDARY_SHARE, 7), shortlist, &std::collections::HashMap::new(), &crate::whole::cost)
-    }
-
-    fn ids(v: &[&conscience::Challenge]) -> Vec<String> {
-        v.iter().map(|c| c.id.clone()).collect()
-    }
-
-    /// A learned order (here one lesson's effect) fills the prefix by its key, today's fill order behind
-    /// it, and says whether the prefix moved; the draws past it keep their exact chances (those of this
-    /// order). A learned key that keeps today's prefix moves nothing; a pool that fits takes today's path.
-    #[test]
-    fn a_learned_order_fills_the_prefix_by_its_key() {
-        let (cs, work) = ranked_store(20, 12);
-        let ranked = conscience::rank(&cs, &work);
-        let eligible = crate::whole::eligible(&cs, &ranked, "");
-        let budget = 6 * crate::whole::cost(&cs[0]);
-        let today = crate::whole::explore(eligible.clone(), || top(&ranked), &ranked, budget, crate::whole::BOUNDARY_SHARE, 7);
-        assert!(!ids(&today.filled.order).contains(&"L11".to_string()), "the premise: today's prefix leaves L11 out");
-        let mut m = crate::rank::RankModel { lessons: [("L11".to_string(), 30.0)].into(), ..crate::rank::RankModel::prior() };
-        m.hash = m.content_hash();
-        let l = learned_at(&m, &eligible, &ranked, budget, &top).unwrap();
-        assert!(l.moved);
-        assert_eq!(l.e.filled.order[0].id, "L11", "the key fills first");
-        assert_eq!(ids(&l.e.filled.order[1..]), ids(&today.filled.order[..l.e.filled.order.len() - 1]), "then today's order");
-        assert_eq!(ids(&l.today), ids(&crate::whole::fill_order(&eligible, top(&ranked), &ranked)), "today's fill order, for the log");
-        // The chances are this order's: L11, then today's fill order without it.
-        let order: Vec<(f64, &conscience::Challenge)> =
-            l.today.iter().filter(|c| c.id == "L11").chain(l.today.iter().filter(|c| c.id != "L11")).map(|c| (0.0, *c)).collect();
-        assert_eq!(l.e.chances(), crate::whole::explore(eligible.clone(), Vec::new, &order, budget, crate::whole::BOUNDARY_SHARE, 7).chances());
-        // An effect on the lesson today puts first keeps today's prefix: nothing moved.
-        let mut first = crate::rank::RankModel { lessons: [(ranked[0].1.id.clone(), 1.0)].into(), ..crate::rank::RankModel::prior() };
-        first.hash = first.content_hash();
-        let l = learned_at(&first, &eligible, &ranked, budget, &top).unwrap();
-        assert!(!l.moved);
-        assert_eq!(ids(&l.e.filled.order), ids(&today.filled.order));
-        assert!(learned_at(&m, &eligible, &ranked, usize::MAX / 2, &top).is_none(), "a pool that fits takes today's path");
-    }
-
-    /// The anchor is today's fill, its shortlist head included: with vector hits below rank 30 hoisted
-    /// into the head (in the vector index's order, not the score's), the prior fills exactly as today's
-    /// `explore` does, chances and all, and a model a hair off its prior (small effects on every lesson,
-    /// a slight `vector` and `act` coefficient) keeps the same prefix: nothing moved. A model whose
-    /// evidence is strong (`vector` + 3) still moves them.
-    #[test]
-    fn a_learned_order_is_anchored_on_todays_fill_with_its_vector_hits() {
-        // Each lesson's line a word longer than the last, so no two scores tie (a tie has no margin).
-        let cs: Vec<conscience::Challenge> = (0..60)
-            .map(|i| conscience::Challenge {
-                id: format!("L{i:02}"),
-                question: format!("Does the topic{i} handler keep its topic{i} invariant{}?", " and its limits".repeat(i + 1)),
-                consequence: format!("topic{i} breaks"),
-                origin_ms: i as i64,
-                weight: 1.0,
-                trust: crate::trust::NEUTRAL,
-                ..Default::default()
-            })
-            .collect();
-        let work: String = (0..50).map(|i| format!("topic{i} ")).collect();
-        let ranked = conscience::rank(&cs, &work);
-        assert!(ranked.windows(2).all(|w| w[0].0 > w[1].0), "the premise: no two scores tie");
-        assert!(ranked.len() >= 45, "the premise: 45 lessons ranked");
-        // Five vector hits from ranks 41 to 45, in the index's order (reversed by score).
-        let hits: Vec<&conscience::Challenge> = ranked[40..45].iter().rev().map(|(_, c)| *c).collect();
-        let head: Vec<&conscience::Challenge> = top(&ranked).into_iter().chain(hits.iter().copied()).collect();
-        let eligible = crate::whole::eligible(&cs, &ranked, "");
-        // The prefix ⌊(1 − s)·B⌋ holds the head exactly.
-        let budget = (head.iter().map(|c| crate::whole::cost(c)).sum::<usize>() as f64 / (1.0 - crate::whole::BOUNDARY_SHARE)).ceil() as usize;
-        let today = crate::whole::explore(eligible.clone(), || head.clone(), &ranked, budget, crate::whole::BOUNDARY_SHARE, 7);
-        let prefix = ids(&today.filled.order);
-        assert!(hits.iter().all(|h| prefix.contains(&h.id)), "the premise: today's prefix holds the vector hits");
-        let prior = learned_at(&crate::rank::RankModel::prior(), &eligible, &ranked, budget, &|_| head.clone()).unwrap();
-        assert_eq!(ids(&prior.e.filled.order), prefix, "the prior fills as today, byte for byte");
-        assert_eq!(ids(&prior.e.filled.dropped), ids(&today.filled.dropped));
-        assert_eq!(prior.e.chances(), today.chances());
-        assert!(!prior.moved);
-        let mut near = crate::rank::RankModel::prior();
-        near.lessons = cs.iter().enumerate().map(|(i, c)| (c.id.clone(), (i % 5) as f64 * 1e-4)).collect();
-        near.coef[crate::rank::VECTOR] = 1e-4;
-        near.coef[crate::rank::ACT] = 1e-4;
-        near.hash = near.content_hash();
-        let l = learned_at(&near, &eligible, &ranked, budget, &|_| head.clone()).unwrap();
-        assert!(!l.moved, "a model a hair off its prior moves nothing");
-        assert_eq!(ids(&l.e.filled.order), prefix);
-        let mut strong = crate::rank::RankModel::prior();
-        strong.coef[crate::rank::VECTOR] = -3.0;
-        strong.hash = strong.content_hash();
-        let l = learned_at(&strong, &eligible, &ranked, budget, &|_| head.clone()).unwrap();
-        assert!(l.moved && hits.iter().any(|h| !ids(&l.e.filled.order).contains(&h.id)), "strong evidence against vector hits moves them out");
-    }
-
-    /// The pool log names the order that filled each pool, so the readout rebuilds it (rank_ope.rs
-    /// `sets`): a pool filled live, logged (pools.rs `Rows::of`, `pooled`) and read back (rank.rs
-    /// `logged`). Under today's order logged and today take one set; under a learned order the model that
-    /// filled it takes the logged set. Both pools' prefixes skip a lesson (picked then dropped is not the
-    /// fill order).
+    /// A skip-greedy prefix takes a lesson after dropping another. The log lists the prefix first,
+    /// but the readout must recover the order the fill encountered, not that list.
     #[test]
     fn the_readout_rebuilds_the_order_that_filled_the_pool() {
         let (cs, work) = ranked_store(20, 12);
         let raw = conscience::raw(&cs, &work);
         let ranked = conscience::rank_raw(&cs, raw.clone(), "");
         let eligible = crate::whole::eligible(&cs, &ranked, "");
-        let mut m = crate::rank::RankModel { lessons: [("L11".to_string(), 30.0)].into(), ..crate::rank::RankModel::prior() };
-        m.hash = m.content_hash();
-        let skipped = |e: &crate::whole::Explored| e.filled.met.windows(2).any(|w| w[0] > w[1]);
-        let today_at = |budget| crate::whole::explore(eligible.clone(), || top(&ranked), &ranked, budget, crate::whole::BOUNDARY_SHARE, 7);
-        // The first budget (in tokens past 3 lines) at which both prefixes skip a lesson and the model moved its prefix.
-        let budget = (3 * crate::whole::cost(&cs[0])..20 * crate::whole::cost(&cs[0]))
-            .find(|&b| skipped(&today_at(b)) && learned_at(&m, &eligible, &ranked, b, &top).is_some_and(|l| l.moved && skipped(&l.e)))
-            .expect("the premise: a budget at which each prefix skips a lesson");
-        let today = today_at(budget);
-        let learned = learned_at(&m, &eligible, &ranked, budget, &top).unwrap();
+        let (budget, e) = (3 * crate::whole::cost(&cs[0])..20 * crate::whole::cost(&cs[0]))
+            .map(|b| (b, crate::whole::explore(eligible.clone(), || top(&ranked), &ranked, b, crate::whole::BOUNDARY_SHARE, 7)))
+            .find(|(_, e)| e.filled.met.windows(2).any(|w| w[0] > w[1]))
+            .expect("a budget at which the prefix skips a lesson");
         let d = std::env::temp_dir().join(format!("borg-hook-fill-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let (applied, pending, none) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
-        let (lessons, outcomes) = (d.join("lessons.jsonl"), d.join("outcomes.jsonl"));
-        for (check, e, by) in [("today", &today, None), ("learned", &learned.e, Some(&learned))] {
-            let at = crate::pools::Scored { challenges: &cs, raw: &raw, ranked: &ranked, budget, cost: &crate::whole::cost, before: Default::default() };
-            let mut rows = crate::pools::Rows::of(e, at);
-            if let Some(l) = by {
-                rows.filled_by(&m.hash, l.moved, &l.today);
-            }
-            let c = crate::pools::Check {
-                session: "s",
-                check,
-                idx: 0,
-                stop_ms: 1,
-                line: "",
-                model: "",
-                prompt_hash: "",
-                failed: false,
-                applied: &applied,
-                pending: &pending,
-                text: &work,
-                scope_text: "",
-                challenges: &cs,
-                delivered: &none,
-                in_play: &none,
-                lessons: &lessons,
-                outcomes: &outcomes,
-            };
-            let line = serde_json::to_string(&crate::pools::pooled(&rows, &c)).unwrap();
-            crate::learn::append_line(&crate::pools::path(&d), &line).unwrap();
-        }
-        let log = crate::rank::logged(&d, None, None).unwrap();
-        let names = |c: &crate::rank::LoggedCheck, set: &[usize]| -> Vec<String> {
-            let mut v: Vec<String> = set.iter().map(|&i| log.lessons[c.members[i].lesson as usize].clone()).collect();
-            v.sort();
-            v
+        let at = crate::pools::Scored { challenges: &cs, raw: &raw, ranked: &ranked, budget, cost: &crate::whole::cost };
+        let rows = crate::pools::Rows::of(&e, at);
+        let none = std::collections::HashSet::new();
+        let c = crate::pools::Check {
+            session: "s",
+            check: "baseline",
+            idx: 0,
+            stop_ms: 1,
+            line: "",
+            model: "",
+            prompt_hash: "",
+            failed: false,
+            applied: &[],
+            pending: &[],
+            text: &work,
+            scope_text: "",
+            challenges: &cs,
+            delivered: &none,
+            in_play: &none,
+            lessons: &d.join("lessons.jsonl"),
+            outcomes: &d.join("outcomes.jsonl"),
         };
-        let [t, l] = [&log.checks[0], &log.checks[1]];
-        let st = crate::rank_ope::sets(t, &log.lessons, &crate::rank::RankModel::prior());
-        assert_eq!(names(t, &st[0]), names(t, &st[1]), "today's order filled it: logged is today");
-        let sl = crate::rank_ope::sets(l, &log.lessons, &m);
-        assert_eq!(names(l, &sl[0]), names(l, &sl[2]), "the model that filled it: logged is learned");
+        let line = serde_json::to_string(&crate::pools::pooled(&rows, &c)).unwrap();
+        crate::learn::append_line(&crate::pools::path(&d), &line).unwrap();
+        let log = crate::rank::logged(&d, None, None).unwrap();
+        let check = &log.checks[0];
+        let order = crate::whole::fill_order(&eligible, top(&ranked), &ranked);
+        let replay = check.fill_order().into_iter().map(|i| &log.lessons[check.members[i].lesson as usize]);
+        assert!(replay.eq(order.iter().map(|c| &c.id)), "the encounter order survives the log round trip");
+        let [logged, baseline, _] = crate::rank_ope::sets(check, &log.lessons, &crate::rank::RankModel::prior());
+        assert_eq!(logged, baseline);
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Instructions and CPU time of a check's pool ordering, today's and a learned model's
-    /// (`BORG_POOL_BENCH_MODE=today|learned`), over the lessons file `BORG_POOL_BENCH_STORE`, `_ITERS`
-    /// times, a work text naming 60 of its lessons, today's budget, the lines costed once as `pool` does.
-    /// The model moves `vector`, `relative` and `q` and has an effect on every third lesson; the Q values
-    /// are given (the one read of the outcomes, pools.rs `before`, is measured apart, and both paths of a
-    /// detached check make it). Run single core, e.g. under `taskset -c 3`, or under callgrind with
-    /// `--toggle-collect='*bench_order*'`.
+    /// Instructions and CPU time of the baseline fill over `BORG_POOL_BENCH_STORE`, `_ITERS` times,
+    /// with work naming 60 lessons and the lines costed once as `pool` does. Run on one core or under
+    /// callgrind with `--toggle-collect='*bench_order*'`.
     #[test]
     #[ignore = "a benchmark on a store copy"]
     fn pool_order_benchmark() {
         let path = PathBuf::from(std::env::var("BORG_POOL_BENCH_STORE").expect("BORG_POOL_BENCH_STORE"));
         let iters: usize = std::env::var("BORG_POOL_BENCH_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-        let learned = std::env::var("BORG_POOL_BENCH_MODE").is_ok_and(|v| v == "learned");
         let cs = conscience::load_store_unweighted(&path, None);
         let work: String = cs.iter().step_by((cs.len() / 60).max(1)).take(60).map(|c| format!("{}\n", c.question)).collect();
-        let mut m = crate::rank::RankModel::prior();
-        m.coef[crate::rank::VECTOR] = 1.5;
-        m.coef[crate::rank::RELATIVE] = 0.5;
-        m.coef[crate::rank::Q] = 0.3;
-        m.lessons = cs.iter().step_by(3).enumerate().map(|(i, c)| (c.id.clone(), (i % 7) as f64 * 0.1 - 0.3)).collect();
-        m.hash = m.content_hash();
-        let q: std::collections::HashMap<String, f64> = cs.iter().step_by(2).map(|c| (c.id.clone(), 0.2)).collect();
         let raw = conscience::raw(&cs, &work);
         let ranked = conscience::rank_raw(&cs, raw, "");
         let eligible = crate::whole::eligible(&cs, &ranked, "");
@@ -4355,34 +4120,17 @@ mod tests {
         assert!(eligible.iter().map(|c| crate::whole::cost(c)).sum::<usize>() > tokens, "the budget cuts the pool");
         let costs: std::collections::HashMap<&str, usize> = eligible.iter().map(|c| (c.id.as_str(), crate::whole::cost(c))).collect();
         let cost = |c: &conscience::Challenge| costs.get(c.id.as_str()).copied().unwrap_or(0);
-        // One check's ordering, today's or the model's: what callgrind counts (`--toggle-collect='*bench_order*'`).
         #[inline(never)]
         fn bench_order<'c>(
-            m: Option<&crate::rank::RankModel>,
             eligible: &[&'c conscience::Challenge],
             ranked: &[(f64, &'c conscience::Challenge)],
             (tokens, seed): (usize, u64),
-            q: &std::collections::HashMap<String, f64>,
             cost: &dyn Fn(&conscience::Challenge) -> usize,
         ) -> usize {
-            match m {
-                Some(m) => {
-                    learned_explore(m, eligible, ranked, (tokens, crate::whole::BOUNDARY_SHARE, seed), &top, q, cost).map_or(0, |l| l.e.filled.order.len())
-                }
-                None => {
-                    crate::whole::explore_with(eligible.to_vec(), || top(ranked), ranked, tokens, crate::whole::BOUNDARY_SHARE, seed, cost).filled.order.len()
-                }
-            }
+            crate::whole::explore_with(eligible.to_vec(), || top(ranked), ranked, tokens, crate::whole::BOUNDARY_SHARE, seed, cost).filled.order.len()
         }
-        let shown: usize = (0..iters).map(|i| bench_order(learned.then_some(&m), &eligible, &ranked, (tokens, i as u64), &q, &cost)).sum();
-        eprintln!(
-            "lessons {} eligible {} ranked {} iters {iters} mode {} prefix {}",
-            cs.len(),
-            eligible.len(),
-            ranked.len(),
-            if learned { "learned" } else { "today" },
-            shown / iters.max(1)
-        );
+        let shown: usize = (0..iters).map(|i| bench_order(&eligible, &ranked, (tokens, i as u64), &cost)).sum();
+        eprintln!("lessons {} eligible {} ranked {} iters {iters} prefix {}", cs.len(), eligible.len(), ranked.len(), shown / iters.max(1));
     }
 
     #[test]

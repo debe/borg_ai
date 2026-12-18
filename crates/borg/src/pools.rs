@@ -2,15 +2,13 @@
 //! other orders would have ranked the same lessons, one line per check in `pools.jsonl` beside the
 //! store's outcomes.
 //!
-//! The stop pool fills its budget in today's order (whole.rs `select_filled`: the shortlist, then BM25 ×
-//! weight × trust, then newest first), or, where the store's ranking learned one, in that order anchored on
-//! today's (rank.rs `anchored`; `rank` names the order, `today` each lesson's place in today's). Whether
+//! The stop pool fills its budget in baseline order (whole.rs `select_filled`: the shortlist, then
+//! relevance × weight × trust, then newest first). Older lines can name a learned order instead. Whether
 //! another order finds more of what the judge applies can only be measured on lessons the model was
-//! shown, so each check logs, per eligible lesson (`Pooled::ids`: the prefix, then what it dropped;
-//! `fill` each one's place in the fill order), its role (prefix, boundary draw, tail sample, not shown),
-//! its exact chance to be shown (`pi`: 1 in the prefix, pt + (1 − pt)·π_b past it, whole.rs `explore`) and the scores of the
-//! candidate orders the pre-registered switch test compares (internal evaluation "learn-retrieval", not
-//! published):
+//! shown, so each detached whole-pool check with learning on logs every eligible lesson (`Pooled::ids`:
+//! the prefix, then what it dropped; `fill` each one's place in the fill order), its role (prefix,
+//! boundary draw, tail sample, not shown), its chance to be shown (`pi`: 1 in the prefix, otherwise
+//! `pt + (1 − pt)·π_b` with `π_b` estimated by whole.rs `Explored::chances`) and scores for offline analysis:
 //!
 //! - `bm25q`: today's word match (conscience.rs `raw`), before weight and trust; `w`, `trust`, `act`:
 //!   the memory weight, the authors' trust, the activation behind the weight (memory.rs).
@@ -27,14 +25,12 @@
 //! - `rrf`: reciprocal rank fusion of bm25f, cue, mv (bm25f where mv is null) and q over the rows the
 //!   model was shown (E7): Σ 1/(60 + rank), ranks 1-based, ties at their mean, a missing score last.
 //!
-//! - `rel`: the relevance today's score used (after scope, dormant recall and successors), `tokens`: the
-//!   line's tokens (whole.rs `cost`): what the learned ranking's features read (rank.rs `logged`).
+//! - `rel`: the baseline relevance (after scope, dormant recall and successors), `tokens`: the line's
+//!   cost (whole.rs `cost`).
 //!
-//! **Logged, and read by the ranking.** `bm25q` (through `rel`), `w`, `trust`, `act`, `q` and the
-//! `VECTOR` flag are the learned ranking's features (rank.rs `features`), fit at the session end, never
-//! in a hook; the other scores reach neither the pool, its order nor the prompt (the shadow-purity test
-//! pins it). Local: never synced (borg-mesh
-//! `SYNCED`), never shared, kept whole until that test reads it (its size is in `borg status`). Nothing
+//! Offline fits use `rel`, `w`, `trust`, `act`, `q`, `tokens` and the `VECTOR` flag (rank.rs `features`).
+//! The shadow scores never change the pool or the prompt. Local: never synced (borg-mesh `SYNCED`),
+//! never shared (its size is in `borg status`). Nothing
 //! with learning off. The miss causes in `borg status` and `borg web` fold from it (`misses`).
 
 use std::collections::{HashMap, HashSet};
@@ -130,12 +126,11 @@ pub struct Pooled {
     pub flags: Vec<u8>,
     /// The grade the model gave each lesson it applied, 0 for the rest: the miss causes' positives.
     pub grade: Vec<u8>,
-    /// The order that filled the prefix (Slice R1): `TODAY`, or the hash of the store's ranking model
-    /// that ordered it (rank.rs `RankModel::hash`, hook.rs `learned_explore`); empty in lines from before.
+    /// The order that filled the prefix: `TODAY`, a historical model's hash (rank.rs `RankModel::hash`),
+    /// or empty in lines from before the order was logged.
     #[serde(default)]
     pub rank: String,
-    /// Under a model's order: whether its prefix holds other lessons than today's order puts there at the
-    /// same budget, share and seed. False under today's.
+    /// Historical learned orders: did the prefix differ from baseline at the same budget and share?
     #[serde(default)]
     pub moved: bool,
     /// Each lesson's line tokens at the check (whole.rs `cost`), aligned with `ids`; empty in lines from
@@ -147,9 +142,8 @@ pub struct Pooled {
     /// features read (rank.rs `logged`); `bm25q` is the word match before them. Empty before R1.
     #[serde(default)]
     pub rel: Vec<f64>,
-    /// Under a model's order, each lesson's place in today's fill order (whole.rs `fill_order`), so an
-    /// estimate can replay today's order on the same draws (rank_ope.rs); empty under today's, whose
-    /// fill order is `fill`.
+    /// Historical learned orders: each lesson's place in baseline order, for replay on the same draws
+    /// (`rank_ope.rs`). Empty under the baseline, whose order is `fill`.
     #[serde(default)]
     pub today: Vec<u32>,
     /// Each lesson's place in the order that filled the pool (whole.rs `Filled::met`: the order the
@@ -161,22 +155,19 @@ pub struct Pooled {
     pub fill: Vec<u32>,
 }
 
-/// `Pooled::rank` of a pool today's order filled (conscience.rs `rank_raw_in`'s score, whole.rs
-/// `select_filled`).
+/// Wire name of the baseline order (conscience.rs `rank_raw_in`, whole.rs `select_filled`).
 pub const TODAY: &str = "today";
 
 /// Whether a pool line's `rank` (`Pooled::rank`) names a learned order: a model's hash, neither `TODAY`
 /// nor empty (a line from before R1). The one predicate of "a learned order filled this check", for
-/// `borg status`'s count (`Misses::learned`) and the refit's monitor (rank_ope.rs `monitor`). O(1).
+/// `borg status`'s count (`Misses::learned`) and the historical estimate (`rank_ope.rs` `monitor_from`). O(1).
 #[must_use]
 pub fn learned_rank(rank: &str) -> bool {
     !rank.is_empty() && rank != TODAY
 }
 
 /// What the pool step knows of its rows (hook.rs `pool`): the eligible lessons (the prefix, then what it
-/// dropped), their roles and chances, today's word match and relevance, the exploration's sizes, and the
-/// outcomes before the stop where the pool step read them (`Before`: for a learned order, read once for
-/// the order and the log; None: `pooled` reads them after the check's answer, off its path).
+/// dropped), their roles and chances, the word match and relevance, and the exploration's sizes.
 #[derive(Debug, Clone)]
 pub struct Rows<'a> {
     pub rows: Vec<&'a Challenge>,
@@ -191,15 +182,9 @@ pub struct Rows<'a> {
     pub k: usize,
     pub n_rem: usize,
     pub pt: f64,
-    /// `Pooled::rank`, `moved` and `today`: `TODAY`, false and empty unless the caller's learned order
-    /// filled it (`filled_by`); `tokens`, `rel` and `fill`.
-    pub rank: String,
-    pub moved: bool,
     pub tokens: Vec<u32>,
     pub rel: Vec<f64>,
-    pub today: Vec<u32>,
     pub fill: Vec<u32>,
-    pub before: Option<Before>,
 }
 
 /// What a check reads of the outcomes before its stop (`before`): each pool lesson's Q (`Pooled::q`),
@@ -211,23 +196,20 @@ pub struct Before {
 }
 
 /// What `Rows::of` reads of the pool beside its fill: the check's lessons and their word matches `raw`
-/// (conscience.rs `raw`, aligned with `challenges`), today's ranking of them (`ranked`, conscience.rs
-/// `rank_raw`), the pool's budget, each line's cost, and the outcomes before the stop if the pool step
-/// read them (`Rows::before`).
+/// (conscience.rs `raw`, aligned with `challenges`), their baseline ranking (`ranked`, conscience.rs
+/// `rank_raw`), the pool's budget and each line's cost.
 pub struct Scored<'s, 'a> {
     pub challenges: &'s [Challenge],
     pub raw: &'s [f64],
     pub ranked: &'s [(f64, &'a Challenge)],
     pub budget: usize,
     pub cost: &'s dyn Fn(&Challenge) -> usize,
-    pub before: Option<Before>,
 }
 
 impl<'a> Rows<'a> {
     /// The rows of the pool `e` (`Scored`); filled in today's order (`TODAY`).
     #[must_use]
-    pub fn of(e: &crate::whole::Explored<'a>, at: Scored<'_, 'a>) -> Rows<'a> {
-        let Scored { challenges, raw, ranked, budget, cost, before } = at;
+    pub fn of(e: &crate::whole::Explored<'a>, Scored { challenges, raw, ranked, budget, cost }: Scored<'_, 'a>) -> Rows<'a> {
         let prefix = e.filled.order.len();
         let rows: Vec<&'a Challenge> = e.filled.order.iter().chain(&e.filled.dropped).copied().collect();
         let mut role = vec![NOT_SHOWN; rows.len()];
@@ -261,24 +243,10 @@ impl<'a> Rows<'a> {
             k: e.k,
             n_rem: e.n,
             pt: e.pt,
-            rank: TODAY.into(),
-            moved: false,
             tokens,
             rel,
-            today: Vec::new(),
             fill: e.filled.met.iter().map(|&p| u32::try_from(p).unwrap_or(u32::MAX)).collect(),
-            before,
         }
-    }
-
-    /// Marks the rows as filled by the learned order of model `hash` (hook.rs `learned_explore`):
-    /// whether its prefix `moved` from today's, and each row's place in `today`'s fill order (`u32::MAX`
-    /// for a row not in it).
-    pub fn filled_by(&mut self, hash: &str, moved: bool, today: &[&Challenge]) {
-        let place: HashMap<&str, u32> = today.iter().enumerate().map(|(i, c)| (c.id.as_str(), u32::try_from(i).unwrap_or(u32::MAX))).collect();
-        self.rank = hash.to_string();
-        self.moved = moved;
-        self.today = self.rows.iter().map(|c| place.get(c.id.as_str()).copied().unwrap_or(u32::MAX)).collect();
     }
 }
 
@@ -333,16 +301,7 @@ pub fn pooled(rows: &Rows, c: &Check) -> Pooled {
     let corpus = conscience::load_store_unweighted(c.lessons, Some(c.stop_ms));
     let cues = crate::cues::load_before(c.lessons, Some(c.stop_ms));
     let cues_of = |l: &Challenge| cues.get(&crate::cues::key(&l.question, &l.situations, &l.consequence));
-    // The outcomes before the stop as the pool step read them for a learned order (`Rows::before`): the
-    // order and the log read one value. Else read here, after the check wrote its answer.
-    let read;
-    let Before { q, moves } = match &rows.before {
-        Some(b) => b,
-        None => {
-            read = before(c.outcomes, c.session, c.stop_ms, &rows.rows.iter().map(|l| l.id.as_str()).collect());
-            &read
-        }
-    };
+    let Before { q, moves } = before(c.outcomes, c.session, c.stop_ms, &rows.rows.iter().map(|l| l.id.as_str()).collect());
     let at: HashMap<&str, usize> = corpus.iter().enumerate().map(|(i, l)| (l.id.as_str(), i)).collect();
     let in_corpus = |scores: &[f64]| -> Vec<Option<f64>> { rows.rows.iter().map(|l| at.get(l.id.as_str()).map(|&i| scores[i])).collect() };
     // E3-fb: one document per lesson of the store.
@@ -440,7 +399,7 @@ pub fn pooled(rows: &Rows, c: &Check) -> Pooled {
         k: rows.k,
         n_rem: rows.n_rem,
         pt: rows.pt,
-        moves_from: moves.as_ref().map(|(check, _)| check.clone()),
+        moves_from: moves.map(|(check, _)| check),
         ids: rows.rows.iter().map(|l| l.id.clone()).collect(),
         ver: rows.rows.iter().map(|l| l.ver()).collect(),
         role: rows.role.clone(),
@@ -458,11 +417,11 @@ pub fn pooled(rows: &Rows, c: &Check) -> Pooled {
         rrf,
         flags,
         grade,
-        rank: rows.rank.clone(),
-        moved: rows.moved,
+        rank: TODAY.into(),
+        moved: false,
         tokens: rows.tokens.clone(),
         rel: rows.rel.iter().copied().map(r4).collect(),
-        today: rows.today.clone(),
+        today: Vec::new(),
         fill: rows.fill.clone(),
     }
 }
@@ -488,9 +447,7 @@ pub fn ranks(v: &[Option<f64>]) -> Vec<f64> {
 pub type Moves = (String, Vec<String>);
 
 /// What the check of `session` whose stop ran at `stop_ms` reads of the outcomes at `log` for its pool
-/// lessons `rows` (`Before`, `read_outcomes`): read once, by the pool step (hook.rs `pool`) for a
-/// learned order's key and the pool log's `q` and `mv` alike, else by `pooled` after the check's
-/// answer. O(log).
+/// lessons `rows` (`Before`, `read_outcomes`): read by `pooled` after the check's answer. O(log).
 #[must_use]
 pub fn before(log: &Path, session: &str, stop_ms: i64, rows: &HashSet<&str>) -> Before {
     let (q, moves) = read_outcomes(log, session, stop_ms, rows);
@@ -695,8 +652,7 @@ mod tests {
     use super::*;
 
     /// CPU time of one `before` over the outcome log `BORG_Q_BENCH_OUTCOMES`, `_ITERS` times, for 50 of
-    /// the lessons its verdicts name: the one read of the outcomes a detached check's pool step makes
-    /// (hook.rs `pool`), for a learned order and the pool log alike. Run single core.
+    /// the lessons its verdicts name: the pool log's read after a detached check. Run single core.
     #[test]
     #[ignore = "a benchmark on a store copy"]
     fn before_benchmark() {
@@ -786,23 +742,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The line logs the outcomes the pool step read before the stop (`Rows::before`), not a second read
-    /// of the outcome log: a verdict the log gained since changes neither `q` nor `mv`'s check. And its
-    /// columns: `rel` today's relevance (0 for a lesson today does not rank), `tokens` each line's cost.
+    /// The pool log reads outcomes after the call, but only verdicts and moves strictly before the stop
+    /// enter the row. `rel` is zero for an unranked lesson; `tokens` is each line's cost.
     #[test]
-    fn the_line_logs_the_outcomes_the_pool_step_read() {
+    fn the_line_logs_only_outcomes_before_the_stop() {
         let d = std::env::temp_dir().join(format!("borg-pools-before-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let outcomes = d.join("outcomes.jsonl");
-        crate::learn::append_line(&outcomes, r#"{"kind":"asked_then_changed","session":"x","ms":10,"lessons":["A","B"]}"#).unwrap();
+        for line in [
+            r#"{"kind":"asked_then_changed","session":"x","ms":10,"lessons":["A","B"]}"#,
+            r#"{"kind":"graded","session":"s","ms":40,"check":"c0","moves":["moved"]}"#,
+            r#"{"kind":"graded","session":"s","ms":50,"check":"c1","moves":["at the stop"]}"#,
+            r#"{"kind":"asked_then_changed","session":"s","ms":50,"lessons":["A"]}"#,
+            r#"{"kind":"graded","session":"s","ms":60,"check":"c2","moves":["after the stop"]}"#,
+            r#"{"kind":"asked_then_changed","session":"s","ms":60,"lessons":["B"]}"#,
+        ] {
+            crate::learn::append_line(&outcomes, line).unwrap();
+        }
         let mk = |id: &str, q: &str| -> Challenge { serde_json::from_value(serde_json::json!({"id": id, "origin_ms": 1, "question": q})).unwrap() };
         let cs = vec![mk("A", "Does the parser keep its grammar?"), mk("B", "Is the cache warm?")];
         let raw = conscience::raw(&cs, "parser grammar");
         let ranked = conscience::rank_raw(&cs, raw.clone(), "");
         let e = crate::whole::explore(cs.iter().collect(), Vec::new, &ranked, usize::MAX / 2, 0.0, 1);
-        let before = Before { q: [("A".to_string(), 0.7)].into(), moves: Some(("c0".into(), vec!["moved".into()])) };
-        let at = Scored { challenges: &cs, raw: &raw, ranked: &ranked, budget: 100, cost: &|_| 7, before: Some(before) };
+        let at = Scored { challenges: &cs, raw: &raw, ranked: &ranked, budget: 100, cost: &|_| 7 };
         let rows = Rows::of(&e, at);
         let (applied, pending, none) = (Vec::new(), Vec::new(), HashSet::new());
         let c = Check {
@@ -826,18 +789,10 @@ mod tests {
         };
         let p = pooled(&rows, &c);
         let at = |id: &str| p.ids.iter().position(|x| x == id).unwrap();
-        assert_eq!((p.q[at("A")], p.q[at("B")]), (0.7, 0.0), "the pool step's read, not the log's verdicts");
+        assert_eq!((p.q[at("A")], p.q[at("B")]), (0.2, 0.2));
         assert_eq!(p.moves_from.as_deref(), Some("c0"));
         assert_eq!(p.tokens, [7, 7]);
         assert!(p.rel[at("A")] > 0.0 && p.rel[at("B")] == 0.0 && p.today.is_empty(), "{p:?}");
-        // A pool step that read nothing (today's order, no learned key to feed): the line reads the
-        // outcomes itself, after the check's answer, as before R1.
-        let unread = Rows { before: None, ..rows };
-        let p = pooled(&unread, &c);
-        let expect = crate::pools::before(&outcomes, "s", 50, &["A", "B"].into());
-        assert!(expect.q["A"] > 0.0, "the premise: the log holds a change of A");
-        assert_eq!((p.q[at("A")], p.q[at("B")]), (expect.q["A"], expect.q["B"]), "{p:?}");
-        assert_eq!(p.moves_from, None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

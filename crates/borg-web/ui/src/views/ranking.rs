@@ -1,7 +1,6 @@
-//! The list order (borg rank.rs): the order each check fills its list of lessons in, whether the
-//! collective's learned order beats today's (the off-policy estimate of rank_ope.rs, which values an
-//! order on the checks another one filled through the random draws past each list), one check under
-//! both orders, what the learned order rewards, and which lessons it moves. The data is `/api/ranking`;
+//! The baseline list order and its historical comparison with learned orders (borg `rank_ope.rs`).
+//! The log supplies the estimates, checks and lesson positions even without an archived fit. Only
+//! the fit details and factor chart depend on that file. The data is `/api/ranking`;
 //! the lessons' questions come from `/api/lessons`, and a click on a lesson opens it in the drawer.
 //! Every chart is SVG drawn here in CSS pixels of its measured box, so its text keeps its size at any
 //! width (a viewBox scaled to the box would shrink it).
@@ -17,7 +16,7 @@ use crate::util::{ago, clock, day_of_ms, days_from_civil, local_day_key, num, pc
 
 /// Display: the lessons each of the moved-up and moved-down lists shows.
 const MOVES_SHOWN: usize = 8;
-/// Method: a factor's learned effect differs from today's when the two lie further apart than this
+/// Method: a factor's learned effect differs from baseline when the two lie further apart than this
 /// many of its standard deviations (two-sided 95%).
 const Z95: f64 = 1.96;
 /// Display: a chart's width before its box is measured, px.
@@ -105,86 +104,48 @@ enum State {
     Old,
     /// The ranking view did not load (`Load::Failed`).
     Failed,
-    /// No model yet: today's order.
-    NoModel,
-    /// Today's order: the store's model file is refused, and why (borg top.rs `ranking_line`).
+    Baseline,
+    /// The order is unchanged, but the archive could not be read.
     Refused(String),
-    Learned,
-    /// Today's order, and why (borg top.rs `today_because`).
-    Today(String),
-    /// Today's order again: the learned one measured worse.
-    Reverted(String),
 }
 
 impl State {
-    fn of(r: Option<&Ranking>, refused: Option<&str>, load: Load) -> Self {
-        match r {
-            _ if load == Load::Old => State::Old,
-            _ if load == Load::Failed => State::Failed,
-            None => refused.map_or(State::NoModel, |why| State::Refused(why.to_string())),
-            Some(r) if r.learned => State::Learned,
-            Some(r) => {
-                let why = r.because.clone().unwrap_or_else(|| "no learned order in use".into());
-                if r.reverted { State::Reverted(why) } else { State::Today(why) }
-            }
+    fn of(refused: Option<&str>, load: Load) -> Self {
+        match load {
+            Load::Old => Self::Old,
+            Load::Failed => Self::Failed,
+            // Neither the headline nor the section displays an order while waiting.
+            Load::Waiting | Load::Got => refused.map_or(Self::Baseline, |why| Self::Refused(why.into())),
         }
     }
 
     /// The pill (its class, icon and label: never colour alone) and the line after it.
     fn words(&self) -> (&'static str, &'static str, &'static str, String) {
+        const ORDER: &str = "When the list is cut to fit the budget, borg takes the word and vector shortlist first, then other matches by relevance × weight × trust, then the newest remaining lessons. Random draws also sample lessons beyond the cut.";
         match self {
-            State::Old => ("today", "○", "Not shown by this server", "This borg web sends no ranking view yet: update borg.".into()),
-            State::Failed => (
-                "warn",
-                "⚠",
-                "Not loaded",
-                "The ranking view did not load from this server (see its log); the page asks again on the next change.".into(),
-            ),
-            State::NoModel => (
-                "today",
-                "○",
-                "Today's order",
-                "Each check fills its list in today's order (word match × weight × trust). No model yet: borg learn fits one at a session end once checks log their lists.".into(),
-            ),
-            State::Refused(why) => (
-                "warn",
-                "⚠",
-                "Today's order",
-                format!("Each check fills its list in today's order (word match × weight × trust): the model file is refused: {why}; the next borg learn writes a new one."),
-            ),
-            State::Learned => (
-                "ok",
-                "✓",
-                "Learned order in use",
-                "Each check fills its list of lessons in this collective's own learned order; today's order comes back on its own if the learned one measures worse.".into(),
-            ),
-            State::Today(why) => ("today", "○", "Today's order", format!("Each check fills its list in today's order (word match × weight × trust): {why}.")),
-            State::Reverted(why) => ("warn", "⚠", "Reverted to today's order", format!("Each check fills its list in today's order again: {why}.")),
+            Self::Old => ("baseline", "○", "Not shown by this server", "This borg web sends no ranking view: update borg.".into()),
+            Self::Failed => {
+                ("warn", "⚠", "Not loaded", "The ranking view did not load from this server (see its log); the page asks again on the next change.".into())
+            }
+            Self::Baseline => ("baseline", "○", "Baseline order", ORDER.into()),
+            Self::Refused(why) => ("warn", "⚠", "Baseline order", format!("{ORDER} Archived model unreadable: {why}")),
         }
     }
 }
 
-/// The Overview tile's number and note: the learned order's value per check against today's, or
-/// which order fills the lists and why; nothing claimed before the answer is in.
+/// Overview names the current order, never the estimate or a saved model's status.
 pub fn headline(v: &RankingView, load: Load) -> (String, String) {
     if load == Load::Waiting {
         return ("…".into(), "loading".into());
     }
-    match State::of(v.ranking.as_ref(), v.ranking_refused.as_deref(), load) {
+    match State::of(v.ranking_refused.as_deref(), load) {
         State::Old => ("–".into(), "this server sends no ranking view".into()),
         State::Failed => ("–".into(), "the ranking view did not load: see the server log".into()),
-        State::NoModel => ("today's order".into(), "no model yet".into()),
-        State::Refused(_) => ("today's order".into(), "the model file is refused: the next borg learn writes a new one".into()),
-        State::Learned => match &v.value {
-            Some(x) => (
-                format!("{}/check", signed(x.gain.mean, 2)),
-                format!("learned order against today's · 95% {} to {}", signed(x.gain.lo, 2), signed(x.gain.hi, 2)),
-            ),
-            None if v.since_ms.is_some() => ("learned order".into(), "no learned check in the newest sessions to value".into()),
-            None => ("learned order".into(), "its value shows once it has filled a list".into()),
-        },
-        State::Today(why) => ("today's order".into(), why),
-        State::Reverted(_) => ("today's order".into(), "reverted: the learned order measured worse".into()),
+        State::Refused(_) => ("Baseline order".into(), "Archived model unreadable".into()),
+        State::Baseline => {
+            let note = if v.since_ms.is_some() { "Historical comparison available" } else { "No learned-order history" };
+            ("Baseline order".into(), note.into())
+        }
     }
 }
 
@@ -319,7 +280,7 @@ pub fn ListOrder() -> impl IntoView {
     let r = d.ranking;
     let load = Memo::new(move |_| Load::of(src, d.collective));
     let loaded = Memo::new(move |_| load.get() != Load::Waiting);
-    let state = Memo::new(move |_| r.with(|v| State::of(v.ranking.as_ref(), v.ranking_refused.as_deref(), load.get())));
+    let state = Memo::new(move |_| r.with(|v| State::of(v.ranking_refused.as_deref(), load.get())));
     let shown = Memo::new(move |_| load.get() == Load::Got);
     // A link to the section (`#conscience/list-order`) scrolled before the data came in, and what
     // came in above it pushed it down: scroll again once, when the answer is in.
@@ -338,7 +299,7 @@ pub fn ListOrder() -> impl IntoView {
     let lessons = Memo::new(move |_| r.with(|v| !v.lessons.is_empty()));
     let verdict = move || {
         loaded.get().then(|| {
-            let (class, icon, label, line) = state.get().words();
+            let (class, icon, label, line) = state.with(State::words);
             view! { <span class=format!("ro-pill {class}")>{icon}" "{label}</span><span>{line}</span> }
         })
     };
@@ -360,200 +321,157 @@ pub fn ListOrder() -> impl IntoView {
                 })}
                 {move || lessons.get().then(|| view! { <Moves /> })}
                 {move || (!better.get() && !checks.get() && !factors.get()).then(|| view! {
-                    <div class="panel"><p class="empty">"No check has logged its list yet: the charts fill in once checks log the lists they fill."</p></div>
+                    <div class="panel"><p class="empty">"No checks with a cut list to compare."</p></div>
                 })}
             })}
         </section>
     }
 }
 
-fn tiles(v: &RankingView) -> impl IntoView + use<> {
-    let value = match &v.value {
-        Some(x) => {
-            let over = (x.today > 0.0).then(|| {
-                view! { " · "<b>{format!("{}%", signed(100.0 * x.gain.mean / x.today, 0))}</b>{format!(" over today's {:.2}", x.today)} }
-            });
-            tile(
-                "Value against today's order",
-                format!(
-                    "Changes to the work per check of the lists the learned order filled, minus what today's order would have changed on the same checks: the random draws past each list let borg value both orders on one check. Over the {} checks a learned order filled in the newest sessions the fit reads ({} sessions, {} of them where the two orders' values differ); 95% interval over sessions. Today's order changed the work {:.2} times per check there. Where the learned lists measure worse (the interval below 0, over at least 4 sessions whose values differ, so one unlucky draw does not decide), today's order comes back while that evidence stays in those sessions.{} (raw: view value mean, lo, hi, today, checks, sessions, differed)",
-                    num(x.checks),
-                    num(x.sessions),
-                    num(x.differed),
-                    x.today,
-                    v.ranking.as_ref().and_then(|r| r.value.as_ref()).map_or(String::new(), |e| format!(
-                        " The last refit measured {} [{}, {}] over {} checks.",
-                        signed(e.mean, 2),
-                        signed(e.lo, 2),
-                        signed(e.hi, 2),
-                        num(e.n)
-                    ))
-                ),
-                signed(x.gain.mean, 2),
-                "changes / check",
-                view! { {format!("95% {} to {}", signed(x.gain.lo, 2), signed(x.gain.hi, 2))}{over} }.into_any(),
-            )
-            .into_any()
-        }
-        None => {
-            // Learned checks in the log, none of them in the newest sessions the fit reads.
-            let (help, note) = if v.since_ms.is_some() {
-                (
-                    "Changes to the work per check of the lists the learned order filled, minus what today's order would have changed on the same checks, over the newest sessions the fit reads. No learned order filled a list there; the running sum beside it covers every check since it first did. (raw: view value, since_ms)",
-                    "no learned check in the newest sessions",
-                )
-            } else {
-                (
-                    "Changes to the work per check of the lists the learned order filled, minus what today's order would have changed on the same checks. Measured once a learned order fills a list. (raw: view value)",
-                    "measured once a learned order fills a list",
-                )
-            };
-            tile("Value against today's order", help.into(), "–".into(), "", view! { {note} }.into_any()).into_any()
-        }
+fn window_tile(v: &RankingView) -> impl IntoView + use<> {
+    let help = "Estimated changes to the work per check: the logged learned order minus Baseline on the same checks in the newest 256 sessions.";
+    let Some(x) = v.value else {
+        let note = if v.since_ms.is_some() { "No learned-order checks in the newest 256 sessions" } else { "No learned-order history" };
+        return tile("Historical estimate", format!("{help} (raw: view value, since_ms)"), "–".into(), "", view! { {note} }.into_any());
     };
+    let over = (x.today > 0.0).then(|| {
+        view! { " · "<b>{format!("{}%", signed(100.0 * x.gain.mean / x.today, 0))}</b>{format!(" vs Baseline ({:.2})", x.today)} }
+    });
+    tile(
+        "Historical estimate",
+        format!(
+            "{help} Checks: {}. Sessions: {} ({} with a nonzero difference). Baseline estimate: {:.2} changes per check. The 95% interval resamples sessions. (raw: view value mean, lo, hi, today, checks, sessions, differed)",
+            num(x.checks),
+            num(x.sessions),
+            num(x.differed),
+            x.today
+        ),
+        signed(x.gain.mean, 2),
+        "changes / check",
+        view! { {format!("95% {} to {}", signed(x.gain.lo, 2), signed(x.gain.hi, 2))}{over} }.into_any(),
+    )
+}
+
+/// The estimate saved with the fit can differ from the window above, or outlive it.
+fn fit_tile(ranking: Option<&Ranking>, refused: bool) -> impl IntoView + use<> {
+    let Some(r) = ranking else {
+        let note = if refused { "Archived model unreadable" } else { "No archived model" };
+        return tile(
+            "Archived fit",
+            "The archived model supplies the fit details and factors, not the order of new lists or the historical comparison. (raw: ranking, ranking_refused)"
+                .into(),
+            "–".into(),
+            "",
+            view! { {note} }.into_any(),
+        );
+    };
+    let half = r.half_life.map_or_else(|| "equal session weights".into(), |h| format!("half-life {} sessions", num(h)));
+    let when = (r.at_ms > 0.0).then(|| format!(" · fit {}", ago(r.at_ms)));
+    let flag = if r.reverted { " · marked reverted when saved" } else { "" };
+    let saved = r
+        .value
+        .as_ref()
+        .map(|e| format!(" · saved estimate {}/check (95% {} to {}, {} checks)", signed(e.mean, 2), signed(e.lo, 2), signed(e.hi, 2), num(e.n)));
+    tile(
+        "Archived fit",
+        format!(
+            "This model was fit on {} rows (every change and a sample of the rest){}; {} of {} factors differed from Baseline. Its saved estimate compares logged order with Baseline at fit time, not in the current window. (raw: ranking positives, shown, sessions, rows, converged, moved / features, half_life, at_ms, reverted, value)",
+            num(r.rows),
+            if r.converged { "" } else { ", without converging" },
+            num(r.moved),
+            num(r.features)
+        ),
+        num(r.positives),
+        "changes",
+        view! { {format!("in {} shown lessons, {} sessions · {half}", num(r.shown), num(r.sessions))}{when}{flag}{saved} }.into_any(),
+    )
+}
+
+fn tiles(v: &RankingView) -> impl IntoView + use<> {
     let extra = match v.cumulative.last() {
         Some(p) => tile(
-            "Extra changes to the work",
-            "The changes the learned lists made beyond what today's order would have, summed over every check a learned order filled since it first did; 95% interval over sessions. (raw: view cumulative, one point per session)".into(),
+            "Cumulative estimate",
+            "Estimated changes for the logged learned orders minus Baseline, summed over the whole history. The 95% interval resamples sessions. (raw: view cumulative, one point per session)".into(),
             signed(p.v, 0),
             "",
-            // One point per session: the sessions the sum runs over.
             view! {
                 {format!(
-                    "95% {} to {} · over {} checks in {} sessions since it took over{}",
+                    "95% {} to {} · checks: {} · sessions: {}{}",
                     signed(p.lo, 0),
                     signed(p.hi, 0),
                     num(p.n),
-                    num(v.cumulative.len() as f64),
-                    v.since_ms.map_or(String::new(), |ms| format!(" on {}", local_day(ms)))
+                    v.cumulative.len(),
+                    v.since_ms.map_or_else(String::new, |ms| format!(" since {}", local_day(ms)))
                 )}
             }
             .into_any(),
-        )
-        .into_any(),
+        ),
         None => tile(
-            "Extra changes to the work",
-            "The changes the learned lists made beyond what today's order would have, summed over every check a learned order filled. (raw: view cumulative)".into(),
+            "Cumulative estimate",
+            "Estimated changes for the logged learned orders minus Baseline, summed over the whole history. (raw: view cumulative)".into(),
             "–".into(),
             "",
-            view! { "none yet: no check has used the learned order" }.into_any(),
-        )
-        .into_any(),
+            view! { "No learned-order history" }.into_any(),
+        ),
     };
-    let all = v.ranking.as_ref().filter(|r| r.checks > 0.0).map_or(String::new(), |r| {
-        format!(" All time, {} of the {} checks a learned order filled did. (raw: ranking differs / checks)", num(r.differs), num(r.checks))
-    });
-    let changed = if v.checks.is_empty() {
-        tile(
-            "Lists it changed",
-            format!("The share of the checks a learned order filled whose list starts with other lessons than today's order would pick.{all}"),
-            "–".into(),
-            "",
-            view! { "no check has used the learned order yet" }.into_any(),
-        )
-        .into_any()
+    let all = v
+        .ranking
+        .as_ref()
+        .filter(|r| r.checks > 0.0)
+        .map(|r| format!(" Across the full log, {} of {} learned-order checks differed. (raw: ranking differs / checks)", num(r.differs), num(r.checks)));
+    let (share, note) = if v.checks.is_empty() {
+        ("–".into(), "No learned-order history".into())
     } else {
         let moved = v.checks.iter().filter(|c| c.moved).count() as f64;
         let n = v.checks.len() as f64;
-        tile(
-            "Lists it changed",
-            format!("Of the newest {} checks a learned order filled, those whose list starts with other lessons than today's order would pick.{all}", num(n)),
-            pct(moved, n),
-            "",
-            view! { {format!("of the newest {} checks start with other lessons than today's order would pick", num(n))} }.into_any(),
-        )
-        .into_any()
+        (pct(moved, n), format!("compared with Baseline · checks shown: {}", num(n)))
     };
-    let fit = match &v.ranking {
-        Some(r) => {
-            let half = r.half_life.map_or("every session counts the same".to_string(), |h| format!("recent sessions count most (half-life {})", num(h)));
-            let when = if r.at_ms > 0.0 { format!(" · fit {}", ago(r.at_ms)) } else { String::new() };
-            tile(
-                "Learned from",
-                format!(
-                    "The model behind the learned order: which shown lessons changed the work, in the newest {} sessions. It fit {} rows (every change and a sample of the rest){}; {} of its {} factors moved off today's order. (raw: ranking positives, shown, sessions, rows, converged, moved / features, half_life, at_ms)",
-                    num(r.sessions),
-                    num(r.rows),
-                    if r.converged { "" } else { ", without converging" },
-                    num(r.moved),
-                    num(r.features)
-                ),
-                num(r.positives),
-                "changes",
-                view! { {format!("in {} shown lessons, {} sessions · {half}{when}", num(r.shown), num(r.sessions))} }.into_any(),
-            )
-            .into_any()
-        }
-        None => match &v.ranking_refused {
-            Some(why) => tile(
-                "Learned from",
-                format!("The model behind the learned order: its file is refused ({why}), so today's order fills the lists; the next borg learn writes a new one. (raw: ranking_refused)"),
-                "–".into(),
-                "",
-                view! { "model file refused" }.into_any(),
-            )
-            .into_any(),
-            None => tile(
-                "Learned from",
-                "The model behind the learned order: borg learn fits it at a session end once checks log their lists. (raw: ranking)".into(),
-                "–".into(),
-                "",
-                view! { "no model yet" }.into_any(),
-            )
-            .into_any(),
-        },
-    };
-    view! { {value}{extra}{changed}{fit} }
+    let changed = tile(
+        "Lists that differed",
+        format!("Share of the displayed checks where the learned order fit a different set of lessons than Baseline.{}", all.unwrap_or_default()),
+        share,
+        "",
+        view! { {note} }.into_any(),
+    );
+    view! { {window_tile(v)}{extra}{changed}{fit_tile(v.ranking.as_ref(), v.ranking_refused.is_some())} }
 }
 
-/// "Is it better?": the learned order's gain summed since it took over, and both orders per week.
+/// Historical estimates from the pool log, independent of the archived fit.
 #[component]
 fn Better() -> impl IntoView {
     let d = data();
     let how = move || {
         d.ranking.with(|v| match &v.value {
-            Some(x) => {
-                let (more, by) = if x.gain.mean >= 0.0 { ("more", signed(x.gain.mean, 2)) } else { ("fewer", format!("{:.2}", x.gain.mean.abs())) };
-                view! {
-                    "Each check also shows a few lessons past its list, drawn at random. Those draws let borg value an order it did not use: here today's order, on the very checks the learned order filled. "
-                    {format!("On the {} checks it filled in the newest sessions the fit reads ({} sessions), the learned lists changed the work ", num(x.checks), num(x.sessions))}
-                    <b>{by}</b>{format!(" times {more} per check (95% {} to {}). ", signed(x.gain.lo, 2), signed(x.gain.hi, 2))}
-                    "Before it took over, the two lines are one: the lists were today's."
-                }
-                .into_any()
-            }
-            None if v.since_ms.is_some() => view! {
-                "Each check also shows a few lessons past its list, drawn at random. Those draws let borg value an order it did not use. No learned order filled a list in the newest sessions the fit reads; the left chart sums its checks since it first did. Weeks without a learned check show one line: the lists were today's."
-            }
-            .into_any(),
-            None => view! {
-                "Each check also shows a few lessons past its list, drawn at random. Those draws let borg value an order it did not use. No learned order has filled a list yet, so the two lines are one: the lists were today's."
-            }
-            .into_any(),
+            Some(x) => format!(
+                "Random draws beyond the cut let borg estimate how Baseline would have compared on the same checks. The per-check estimate uses only learned-order checks in the newest 256 sessions (checks: {}, sessions: {}). The running total includes older checks too.",
+                num(x.checks), num(x.sessions)
+            ),
+            None if v.since_ms.is_some() => "No learned-order checks fall in the newest 256 sessions. The running total and individual checks still show the earlier history.".into(),
+            None => "No learned-order checks are recorded. The logged order and Baseline coincide in the weekly chart.".into(),
         })
     };
     view! {
         <div class="panel">
             {head(
-                "Is it better?",
-                "Both orders valued on the same checks by inverse-probability weighting of the lessons shown past each list at random (borg rank_ope.rs). Left: the learned lists' changes minus today's, summed check by check since a learned order first filled one, with a 95% interval from resampling sessions. Right: per UTC week, the changes per check of the order that filled the lists and of today's order on the same checks. (raw: view cumulative, weeks)".into(),
+                "Historical comparison",
+                "Each sampled lesson is weighted by the inverse of its chance of being shown. These are estimates, not counts of changes caused by the order. The running total uses only learned-order checks. The weekly estimates include all comparable checks, grouped by UTC week. (raw: view cumulative, weeks)".into(),
                 String::new(),
             )}
             <p class="how">{how}</p>
             <div class="two">
                 <div>
-                    <h3>"Extra changes to the work since it took over"</h3>
+                    <h3>"Estimated difference in changes, cumulative"</h3>
                     <div class="ro-legend">
-                        <span><i style="background:var(--r-learned)"></i>"changes the learned lists made beyond today's order, summed over checks"</span>
+                        <span><i style="background:var(--r-learned)"></i>"logged learned order − Baseline"</span>
                         <span>"band: 95% interval over sessions"</span>
                     </div>
                     <CumChart />
                 </div>
                 <div>
-                    <h3>"Changes per check, by week"</h3>
+                    <h3>"Estimated changes per check, by week"</h3>
                     <div class="ro-legend">
-                        <span>{key("var(--r-learned)", "none", 1.0)}"the order that filled the lists"</span>
-                        <span>{key("var(--r-today)", TODAY_DASH, 1.0)}"today's order, dashed"</span>
+                        <span>{key("var(--r-learned)", "none", 1.0)}"logged order"</span>
+                        <span>{key("var(--r-today)", TODAY_DASH, 1.0)}"Baseline, dashed"</span>
                     </div>
                     <WeekChart />
                 </div>
@@ -610,7 +528,7 @@ fn CumChart() -> impl IntoView {
     let plot = move || {
         let ps = pts.get();
         let Some(last) = ps.last().copied() else {
-            return view! { <p class="empty">"No check has used the learned order yet."</p> }.into_any();
+            return view! { <p class="empty">"No learned-order history."</p> }.into_any();
         };
         let f = frame.get();
         let (l, r, t, b) = f.m;
@@ -658,7 +576,7 @@ fn CumChart() -> impl IntoView {
         let line: String = ps.iter().enumerate().map(|(i, p)| format!("{:.1},{:.1} ", f.x(i), f.y(p.v))).collect();
         let (ex, ey) = (f.x(ps.len() - 1), f.y(last.v));
         view! {
-            <svg width=px(f.w) height=px(f.h) viewBox=format!("0 0 {:.1} {:.1}", f.w, f.h) role="img" aria-label="extra changes to the work, summed over checks">
+            <svg width=px(f.w) height=px(f.h) viewBox=format!("0 0 {:.1} {:.1}", f.w, f.h) role="img" aria-label="cumulative estimated changes, logged learned order minus Baseline">
                 {grid}
                 {days}
                 <polygon points=band style="fill:var(--r-learned);opacity:.14" />
@@ -682,7 +600,7 @@ fn CumChart() -> impl IntoView {
         let f = frame.get();
         Some(view! {
             <div class="ro-tip" style=tip_style(f.x(i), f.y(p.v), f.w)>
-                <div class="q"><b>{signed(p.v, 1)}</b>{format!(" changes after {} checks", num(p.n))}</div>
+                <div class="q">"Estimate vs Baseline: "<b>{signed(p.v, 1)}</b>{format!(" changes · checks: {}", num(p.n))}</div>
                 <div class="r">{format!("95% {} to {} · {}", signed(p.lo, 1), signed(p.hi, 1), local_time(p.ms))}</div>
             </div>
         })
@@ -690,7 +608,7 @@ fn CumChart() -> impl IntoView {
     view! { <div class="ro-plot" node_ref=host on:mouseleave=move |_| hover.set(None)>{plot}{tip}</div> }
 }
 
-/// Display: the dash of today's order's line in the week chart.
+/// Display: the dash of the baseline line in the week chart.
 const TODAY_DASH: &str = "5 4";
 
 /// The weeks the axis labels: about six evenly spaced, and always the newest, which drops a regular
@@ -733,7 +651,7 @@ fn WeekChart() -> impl IntoView {
     let plot = move || {
         let ws = weeks.get();
         if ws.is_empty() {
-            return view! { <p class="empty">"No check has logged its list yet."</p> }.into_any();
+            return view! { <p class="empty">"No checks with a cut list to compare."</p> }.into_any();
         }
         let f = frame.get();
         let (l, r, t, b) = f.m;
@@ -764,7 +682,7 @@ fn WeekChart() -> impl IntoView {
                 let x1 = if *z + 1 >= ws.len() { f.w - r } else { f.x(*z) + half(*z + 1) };
                 view! {
                     <rect x=px(x0) y=px(t) width=px((x1 - x0).max(1.0)) height=px(f.h - t - b) style="fill:var(--accent-soft);opacity:.6" />
-                    {(k == 0).then(|| view! { <text x=px(x0 + 6.0) y=px(t + 12.0) class="ink">"learned order on"</text> })}
+                    {(k == 0).then(|| view! { <text x=px(x0 + 6.0) y=px(t + 12.0) class="ink">"learned checks"</text> })}
                 }
             })
             .collect_view();
@@ -780,7 +698,7 @@ fn WeekChart() -> impl IntoView {
         let today = series(|x| x.today.mean, "var(--r-today)", TODAY_DASH);
         let used = series(|x| x.used.mean, "var(--r-learned)", "none");
         view! {
-            <svg width=px(f.w) height=px(f.h) viewBox=format!("0 0 {:.1} {:.1}", f.w, f.h) role="img" aria-label="changes per check, by week">
+            <svg width=px(f.w) height=px(f.h) viewBox=format!("0 0 {:.1} {:.1}", f.w, f.h) role="img" aria-label="weekly estimates of changes per check, logged order and Baseline">
                 {grid}
                 {labels}
                 {shade}
@@ -800,12 +718,12 @@ fn WeekChart() -> impl IntoView {
         let i = hover.get()?;
         let x = weeks.with(|ws| ws.get(i).copied())?;
         let f = frame.get();
-        let filled = if x.learned > 0.0 { format!(", {} in the learned order", num(x.learned)) } else { ", all in today's order".into() };
+        let filled = if x.learned > 0.0 { format!(" · learned order: {}", num(x.learned)) } else { " · all Baseline".into() };
         Some(view! {
             <div class="ro-tip" style=tip_style(f.x(i), f.y(x.used.mean), f.w)>
-                <div class="q"><b>{format!("Week of {}", short_day(day_of_ms(x.start_ms)))}</b>{format!(" · {} checks, {} sessions{filled}", num(x.checks), num(x.sessions))}</div>
-                <div class="r"><span style="color:var(--r-learned)">"━"</span>" order used "<b>{format!("{:.2}", x.used.mean)}</b>{format!(" (95% {:.2} to {:.2})", x.used.lo, x.used.hi)}</div>
-                <div class="r"><span style="color:var(--r-today)">"╍"</span>" today's order "<b>{format!("{:.2}", x.today.mean)}</b>{format!(" (95% {:.2} to {:.2})", x.today.lo, x.today.hi)}</div>
+                <div class="q"><b>{format!("Week of {}", short_day(day_of_ms(x.start_ms)))}</b>{format!(" · checks: {} · sessions: {}{filled}", num(x.checks), num(x.sessions))}</div>
+                <div class="r"><span style="color:var(--r-learned)">"━"</span>" logged estimate "<b>{format!("{:.2}", x.used.mean)}</b>{format!(" (95% {:.2} to {:.2})", x.used.lo, x.used.hi)}</div>
+                <div class="r"><span style="color:var(--r-today)">"╍"</span>" Baseline estimate "<b>{format!("{:.2}", x.today.mean)}</b>{format!(" (95% {:.2} to {:.2})", x.today.lo, x.today.hi)}</div>
             </div>
         })
     };
@@ -956,7 +874,7 @@ fn keep_check(checks: &[PoolCheck], chosen: Option<&str>) -> Option<String> {
         .or_else(|| pick_default(checks).and_then(|i| checks.get(i)).map(|c| c.check.clone()))
 }
 
-/// "One check, two orders": a check's lessons in today's order and in the learned one.
+/// "One check, two orders": a check's lessons in baseline order and in the recorded learned order.
 #[component]
 fn TwoOrders() -> impl IntoView {
     let d = data();
@@ -1006,8 +924,8 @@ fn TwoOrders() -> impl IntoView {
         <div class="panel">
             {head(
                 "One check, two orders",
-                "One pool check a learned order filled. Each lesson is a block as tall as its tokens, stacked in today's order (left) and in the learned order (right); a line joins its two places. Above the dashed line: the lessons each order fits into the check's token budget, its list. Lessons past both lists were shown by a random draw. (raw: view checks members today, learned, tokens, role, grade, changed, in_today, in_learned)".into(),
-                "each line is a lesson: its place in today's order (left) and in the learned order (right)".into(),
+                "One historical check. Block height is token cost. The dashed line marks the budget; lessons outside both lists were shown by a random draw. (raw: view checks members today, learned, tokens, role, grade, changed, in_today, in_learned)".into(),
+                "each line joins a lesson's places in Baseline (left) and the logged learned order (right)".into(),
             )}
             <div class="ro-picker">{picker}</div>
             <div class="ro-legend">
@@ -1036,7 +954,7 @@ impl Scale {
         self.top + (SLOPE_H - self.top - self.bottom) * t / self.total.max(1.0)
     }
 
-    /// The y of a lesson block's middle in today's column and in the learned one.
+    /// The y of a lesson block's middle in the baseline column and in the learned one.
     fn mid(&self, x: &Line) -> (f64, f64) {
         (self.y(x.t0 + x.m.tokens / 2.0), self.y(x.l0 + x.m.tokens / 2.0))
     }
@@ -1060,7 +978,7 @@ struct LabelRow {
 }
 
 /// The labels of the lessons that changed the work or that the grader found applying, on the chart's
-/// outer sides: a lesson the learned order pushed out on the left, at its place today; the rest on the
+/// outer sides: a lesson the learned order pushed out on the left, at its baseline place; the rest on the
 /// right, at their learned place; each row cleared of the one above and kept above the plot's bottom
 /// (`label_slots`), those that changed the work kept first where not all fit. A side with less than
 /// `LABEL_MIN` of room is left to the tooltip. `xl` and `xr` are the columns, `w` the chart's
@@ -1201,9 +1119,9 @@ fn Slope(check: PoolCheck) -> impl IntoView {
             })
         };
         view! {
-            <svg width=px(w) height=px(SLOPE_H) viewBox=format!("0 0 {w:.1} {SLOPE_H}") role="img" aria-label="one check's lessons in today's order and in the learned order">
-                <text x=px(xl) y="16" text-anchor="middle" class="strong">"today's order"</text>
-                <text x=px(xr) y="16" text-anchor="middle" class="strong">"learned order"</text>
+            <svg width=px(w) height=px(SLOPE_H) viewBox=format!("0 0 {w:.1} {SLOPE_H}") role="img" aria-label="one check's lessons in Baseline and the logged learned order">
+                <text x=px(xl) y="16" text-anchor="middle" class="strong">"Baseline"</text>
+                <text x=px(xr) y="16" text-anchor="middle" class="strong">"Learned"</text>
                 {band}
                 <g>{drawn}</g>
                 {labels}
@@ -1238,7 +1156,7 @@ fn Slope(check: PoolCheck) -> impl IntoView {
         Some(view! {
             <div class="ro-tip" style=tip_style(x, y, w.get())>
                 <div class="q">{question(&d, &m.id)}</div>
-                <div class="r">"place "<b>{num(m.today + 1.0)}</b>" today → "<b>{num(m.learned + 1.0)}</b>" learned · "<b>{num(m.tokens)}</b>" tokens"</div>
+                <div class="r">"Baseline "<b>{num(m.today + 1.0)}</b>" → learned "<b>{num(m.learned + 1.0)}</b>" · "<b>{num(m.tokens)}</b>" tokens"</div>
                 <div class="r">{format!("{how}{shown}{graded}")}{m.changed.then(|| view! { " · "<b style="color:var(--r-changed)">"changed the work"</b> })}</div>
                 <div class="r" style="margin-top:3px">"click to open the lesson"</div>
             </div>
@@ -1254,10 +1172,10 @@ fn Slope(check: PoolCheck) -> impl IntoView {
         let (cut_t, mean_t) = list(|x| x.m.in_today);
         let changed = check.members.iter().filter(|m| m.changed).count();
         view! {
-            "Each block is a lesson, as tall as its tokens; both lists fill the same budget. The learned order fits "
-            <b>{cut_l}</b>{format!(" lessons (mean {} tokens) where today's fits ", num(mean_l.round()))}
-            <b>{cut_t}</b>{format!(" (mean {}): it brings in ", num(mean_t.round()))}
-            <b>{n(Kind::Into)}</b>" and leaves out "<b>{n(Kind::Out)}</b>". "
+            "Both lists have the same token budget. Lessons in Baseline: "
+            <b>{cut_t}</b>{format!(" (mean {} tokens). In the logged learned order: ", num(mean_t.round()))}
+            <b>{cut_l}</b>{format!(" (mean {} tokens). Added: ", num(mean_l.round()))}
+            <b>{n(Kind::Into)}</b>". Left out: "<b>{n(Kind::Out)}</b>". "
             {if changed > 0 { view! { <b>{changed}</b>" changed the work." }.into_any() } else { view! { "None changed the work at this check." }.into_any() }}
             " Hover a line for its lesson; click it to open the lesson."
         }
@@ -1269,7 +1187,7 @@ fn Slope(check: PoolCheck) -> impl IntoView {
 }
 
 /// A factor's plain words: its name, what it measures, a high value's reading, and for the sentence
-/// what it no longer rewards (`dropped`) or, for a factor today's order ignores, the opposite end the
+/// what it no longer rewards (`dropped`) or, for a factor the baseline ignores, the opposite end the
 /// learned order may favour (`low`).
 struct Words {
     name: &'static str,
@@ -1316,8 +1234,8 @@ fn join(parts: &[&str]) -> String {
     }
 }
 
-/// What the learned order does differently from today's, factor by factor where the two differ beyond
-/// the learned effect's 95% interval: it favours a factor's high end (or, for one today's order ignores,
+/// How the archived fit differs from baseline, factor by factor where the two differ beyond
+/// the learned effect's 95% interval: it favours a factor's high end (or, for one the baseline ignores,
 /// its low end), rewards one less, or no longer rewards it at all.
 fn clauses(fs: &[Factor]) -> Vec<Clause> {
     let mut moved: Vec<&Factor> = fs.iter().filter(|f| (f.learned - f.today).abs() > Z95 * f.sd).collect();
@@ -1352,8 +1270,7 @@ fn factor_ticks(lim: f64) -> Vec<(f64, String)> {
         .collect()
 }
 
-/// "What the order rewards": each factor's effect on a lesson's priority per token, today's against
-/// the learned one.
+/// Each factor's effect on a lesson's priority per token, baseline against the archived fit.
 #[component]
 fn Factors() -> impl IntoView {
     let d = data();
@@ -1377,7 +1294,7 @@ fn Factors() -> impl IntoView {
     let fact = move || {
         let cs = fs.with(|fs| clauses(fs));
         if cs.is_empty() {
-            return view! { "In this collective the learned order weighs every factor as today's order does, within its 95% interval." }.into_any();
+            return view! { "The 95% interval for each archived effect includes its Baseline value." }.into_any();
         }
         let n = cs.len();
         let parts = cs
@@ -1392,7 +1309,7 @@ fn Factors() -> impl IntoView {
                 view! { {sep}{c.lead}<b>{c.what}</b>{c.tail} }
             })
             .collect_view();
-        view! { "In this collective the learned order "{parts}"." }.into_any()
+        view! { "Compared with Baseline, the archived fit "{parts}"." }.into_any()
     };
     let chart = move || {
         let fs = fs.get();
@@ -1416,7 +1333,7 @@ fn Factors() -> impl IntoView {
                 view! {
                     <g>
                         <text x="0" y=px(y - 2.0) class="nm">{words(&f.name).name}</text>
-                        <text x="0" y=px(y + 12.0) class="small">{format!("×{:.2} today → ×{:.2}", f.today.exp(), f.learned.exp())}</text>
+                        <text x="0" y=px(y + 12.0) class="small">{format!("Baseline ×{:.2} → ×{:.2}", f.today.exp(), f.learned.exp())}</text>
                         <line x1=px(x(f.learned - Z95 * f.sd)) x2=px(x(f.learned + Z95 * f.sd)) y1=px(y) y2=px(y)
                             style="stroke:var(--r-learned);stroke-width:6;opacity:.22;stroke-linecap:round" />
                         <line x1=px(x(f.today)) x2=px(x(f.learned)) y1=px(y) y2=px(y) style="stroke:var(--muted);stroke-width:1.5" />
@@ -1429,7 +1346,7 @@ fn Factors() -> impl IntoView {
             })
             .collect_view();
         view! {
-            <svg width=px(w) height=px(h) viewBox=format!("0 0 {w:.1} {h:.1}") role="img" aria-label="what the order rewards">
+            <svg width=px(w) height=px(h) viewBox=format!("0 0 {w:.1} {h:.1}") role="img" aria-label="factor effects in Baseline and the archived fit">
                 {ticks}
                 // A narrow plot has room for the arrows' short words only.
                 <text x=px(x(-l)) y="10">{if w - left - right < 240.0 { "← lowers" } else { "← lowers priority" }}</text>
@@ -1446,8 +1363,8 @@ fn Factors() -> impl IntoView {
             <div class="ro-tip" style=tip_style(cx, cy, w.get())>
                 <div class="q"><b>{wd.name}</b>{format!(": {}", wd.what)}</div>
                 <div class="r">
-                    "A typical step in it multiplies the priority by "<b>{format!("×{:.2}", f.today.exp())}</b>" today and "<b>{format!("×{:.2}", f.learned.exp())}</b>
-                    {format!(" in the learned order (95% ×{:.2} to ×{:.2}).", (f.learned - Z95 * f.sd).exp(), (f.learned + Z95 * f.sd).exp())}
+                    "Priority multiplier for a typical step: Baseline "<b>{format!("×{:.2}", f.today.exp())}</b>", archived fit "<b>{format!("×{:.2}", f.learned.exp())}</b>
+                    {format!(" (95% ×{:.2} to ×{:.2}).", (f.learned - Z95 * f.sd).exp(), (f.learned + Z95 * f.sd).exp())}
                 </div>
             </div>
         })
@@ -1455,18 +1372,18 @@ fn Factors() -> impl IntoView {
     view! {
         <div class="panel">
             {head(
-                "What the order rewards",
-                "A lesson's priority is its chance to change the work per token it costs. Per factor, how much a typical step in it (one standard deviation over the lessons shown in the newest sessions the fit reads) multiplies that priority: in today's order (circle) and in the learned one (dot), with the learned effect's 95% interval. (raw: view factors today, learned, sd, step)".into(),
-                "how much a typical step in each factor raises a lesson's priority per token".into(),
+                "What the archived fit rewarded",
+                "A typical step is one standard deviation among eligible shown rows in the newest 256 sessions. Compare its priority multiplier in Baseline (circle) and the archived fit (dot). (raw: view factors today, learned, sd, step)".into(),
+                "how a typical step in each factor changes a lesson's priority per token".into(),
             )}
             <p class="ro-fact">{fact}</p>
             <div class="ro-legend">
-                <span><b style="color:var(--r-today)">"○"</b>" today's order"</span>
-                <span><b style="color:var(--r-learned)">"●"</b>" learned, with its 95% interval"</span>
+                <span><b style="color:var(--r-today)">"○"</b>" Baseline"</span>
+                <span><b style="color:var(--r-learned)">"●"</b>" archived fit, with its 95% interval"</span>
             </div>
             <div class="ro-plot" node_ref=host on:mouseleave=move |_| hover.set(None)>{chart}{tip}</div>
             <p class="how">
-                "A lesson's priority is its chance to change the work per token it costs. Today's order multiplies word match, weight and trust; the learned order weighs every factor by what changed the work in this collective. Bars: the learned effect's 95% interval."
+                "Baseline scores matches by relevance × weight × trust. The archived fit estimated the chance of changing the work per token. These factors describe the saved model, which may differ from the models that ordered the recorded lists."
             </p>
         </div>
     }
@@ -1547,11 +1464,11 @@ fn Places() -> impl IntoView {
             .collect_view();
         let (mx, my) = ((left + w - right) / 2.0, (top + h - bottom) / 2.0);
         view! {
-            <svg width=px(w) height=px(h) viewBox=format!("0 0 {w:.1} {h:.1}") role="img" aria-label="every lesson's mean place in both orders">
+            <svg width=px(w) height=px(h) viewBox=format!("0 0 {w:.1} {h:.1}") role="img" aria-label="mean lesson positions in Baseline and the logged learned order">
                 {ticks}
                 <polygon points=format!("{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}", x(0.0), y(0.0), x(places), y(0.0), x(places), y(places)) style="fill:var(--accent-soft);opacity:.55" />
                 <line x1=px(x(0.0)) y1=px(y(0.0)) x2=px(x(places)) y2=px(y(places)) class="zero" />
-                <text x=px(mx) y=px(h - 4.0) text-anchor="middle">"place in today's order →"</text>
+                <text x=px(mx) y=px(h - 4.0) text-anchor="middle">"place in Baseline →"</text>
                 // Read top down, the arrow pointing down the axis, as the places run.
                 <text x="12" y=px(my) text-anchor="middle" transform=format!("rotate(90 12 {my:.1})")>"place in the learned order →"</text>
                 <text x=px(x(places) - 6.0) y=px(y(0.0) + 16.0) text-anchor="end" style="fill:var(--r-learned)">"earlier in the learned order"</text>
@@ -1566,8 +1483,8 @@ fn Places() -> impl IntoView {
             <div class="ro-tip" style=tip_style(cx, cy, w.get())>
                 <div class="q">{question(&d, &l.id)}</div>
                 <div class="r">
-                    "mean place "<b>{num((l.today + 1.0).round())}</b>" today → "<b>{num((l.learned + 1.0).round())}</b>
-                    {format!(" learned, over {} checks · shown {}×", num(l.checks), num(l.shown))}
+                    "mean place: Baseline "<b>{num((l.today + 1.0).round())}</b>" → learned "<b>{num((l.learned + 1.0).round())}</b>
+                    {format!(" over {} checks · shown {}×", num(l.checks), num(l.shown))}
                     {(l.changed > 0.0).then(|| view! { " · "<b style="color:var(--r-changed)">{format!("changed the work {}×", num(l.changed))}</b> })}
                 </div>
                 <div class="r" style="margin-top:3px">"click to open the lesson"</div>
@@ -1578,12 +1495,12 @@ fn Places() -> impl IntoView {
         <div class="panel">
             {move || head(
                 "Every lesson's place",
-                "Each dot is a lesson seen in at least 3 of the newest checks a learned order filled: its mean place in today's order (across) and in the learned order (down). Above the diagonal the learned order puts it earlier. Click a dot to open the lesson. (raw: view lessons today, learned, checks, shown, changed)".into(),
-                format!("mean over the newest {} checks; above the line: the learned order puts it earlier", checks.get()),
+                "Each dot is a lesson seen in at least 3 of the displayed checks. Its mean position in Baseline runs across, its position in the logged learned order runs down. Click a dot to open the lesson. (raw: view lessons today, learned, checks, shown, changed)".into(),
+                format!("mean over the newest {} learned-order checks; above the line: earlier than Baseline", checks.get()),
             )}
             <div class="ro-legend">
                 <span>{dot_key(true)}" changed the work at least once"</span>
-                <span>{dot_key(false)}" not yet (open)"</span>
+                <span>{dot_key(false)}" no recorded change (open)"</span>
                 <span>"size: times shown"</span>
             </div>
             <div class="ro-plot" node_ref=host>{chart}{tip}</div>
@@ -1602,7 +1519,7 @@ fn moves(ls: &[Place]) -> (Vec<Place>, Vec<Place>) {
     (by(true), by(false))
 }
 
-/// "Lessons it values most and least".
+/// Largest changes in position between the baseline and the logged learned orders.
 #[component]
 fn Moves() -> impl IntoView {
     let d = data();
@@ -1611,7 +1528,7 @@ fn Moves() -> impl IntoView {
     let row = move |l: Place, up: bool| {
         let q = question(&d, &l.id);
         let id = l.id.clone();
-        let title = format!("{q}\nbrought into the list {}× · pushed out {}× · in {} checks", num(l.into), num(l.out), num(l.checks));
+        let title = format!("{q}\nCompared with Baseline: added {}× · left out {}× · in {} checks", num(l.into), num(l.out), num(l.checks));
         view! {
             <button class="ro-lrow" title=title on:click=move |_| d.open.set(Some(id.clone()))>
                 <span class="qq">{q}</span>
@@ -1635,9 +1552,9 @@ fn Moves() -> impl IntoView {
     view! {
         <div class="panel">
             {move || head(
-                "Lessons it values most and least",
-                "The lessons whose mean place moved most between today's order and the learned one over the newest checks a learned order filled (lessons seen in at least 3). Click a row to open the lesson. (raw: view lessons today, learned, shown, changed, into, out)".into(),
-                format!("the largest moves, in places, over the newest {} checks", checks()),
+                "Largest changes in lesson position",
+                "The largest differences in mean position between Baseline and the recorded learned orders, for lessons seen in at least 3 displayed checks. Click a row to open the lesson. (raw: view lessons today, learned, shown, changed, into, out)".into(),
+                format!("Baseline → learned, over the newest {} learned-order checks", checks()),
             )}
             <div class="ro-cols">
                 <div><h3>"Moved up"</h3>{move || list(true)}</div>
@@ -1769,7 +1686,7 @@ mod tests {
     }
 
     /// The lessons that changed the work or applied get a label: one the learned order pushed out on the
-    /// left at its place today, the rest on the right at their learned place, top down; a lesson that
+    /// left at its baseline place, the rest on the right at their learned place, top down; a lesson that
     /// did neither gets none, and a chart too narrow for the room gets none at all.
     #[test]
     fn the_one_check_labels_go_to_their_side_and_row() {
@@ -1789,7 +1706,7 @@ mod tests {
         assert!(right[0].row < right[1].row && right[1].row - right[0].row >= LABEL_ROOM, "{right:?}");
         assert!(rows.iter().all(|r| r.row >= r.from && r.row <= SLOPE_H - LABEL_BELOW), "a row moves down only, inside the chart");
         let b = rows.iter().find(|r| r.anchor == "end").unwrap();
-        assert_eq!((b.from, b.text_x < 198.0), (sc.mid(&lines[b.line]).0, true), "at its place today, left of today's column");
+        assert_eq!((b.from, b.text_x < 198.0), (sc.mid(&lines[b.line]).0, true), "at its baseline place, left of the baseline column");
         assert!(label_rows(&lines, sc, 99.0, 201.0, 300.0).is_empty(), "no room: the tooltip names them");
     }
 
@@ -1825,7 +1742,7 @@ mod tests {
         assert_eq!(Load::from(true, false, false), Load::Old);
         assert_eq!(Load::from(false, false, true), Load::Failed);
         assert_eq!(Load::from(false, true, true), Load::Got, "a failed refetch keeps what was shown");
-        assert_eq!(State::of(None, None, Load::Failed), State::Failed);
+        assert_eq!(State::of(None, Load::Failed), State::Failed);
         assert!(!State::Failed.words().3.contains("update borg"), "a read error is no reason to update");
     }
 
@@ -1882,52 +1799,41 @@ mod tests {
         assert_eq!(down.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["D"]);
     }
 
-    /// The Overview tile: the value per check while the learned order is in use, else the order and why.
+    /// Neither a positive estimate nor a saved revert changes the current order. The history flag
+    /// survives a missing archive and an empty comparison window.
     #[test]
-    fn the_headline_names_the_value_or_the_order() {
-        let learned = Ranking { learned: true, ..Ranking::default() };
+    fn the_headline_separates_baseline_order_from_history() {
         let value = OrderValue { gain: Band { mean: 0.23, lo: 0.1, hi: 0.46 }, today: 0.55, ..OrderValue::default() };
-        let v = RankingView { ranking: Some(learned.clone()), value: Some(value), ..RankingView::default() };
-        assert_eq!(headline(&v, Load::Got), ("+0.23/check".to_string(), "learned order against today's · 95% +0.10 to +0.46".to_string()));
-        let v = RankingView { ranking: Some(learned.clone()), ..RankingView::default() };
-        assert_eq!(headline(&v, Load::Got), ("learned order".to_string(), "its value shows once it has filled a list".to_string()));
-        let v = RankingView { ranking: Some(learned), since_ms: Some(1.0), ..RankingView::default() };
-        assert_eq!(headline(&v, Load::Got).1, "no learned check in the newest sessions to value", "learned checks, all older than the window");
-        let why = "no change label to learn from yet";
-        let v = RankingView { ranking: Some(Ranking { because: Some(why.into()), ..Ranking::default() }), ..RankingView::default() };
-        assert_eq!(headline(&v, Load::Got), ("today's order".to_string(), why.to_string()));
-        let v = RankingView {
-            ranking: Some(Ranking { reverted: true, because: Some("the learned order measured worse".into()), ..Ranking::default() }),
-            ..RankingView::default()
-        };
-        assert_eq!(headline(&v, Load::Got).1, "reverted: the learned order measured worse");
-        assert_eq!(headline(&RankingView::default(), Load::Got), ("today's order".to_string(), "no model yet".to_string()));
-        assert_eq!(headline(&RankingView::default(), Load::Waiting), ("…".to_string(), "loading".to_string()), "no answer yet: nothing claimed");
-        assert_eq!(headline(&RankingView::default(), Load::Old).0, "–", "an older server: nothing claimed");
-        assert_eq!(headline(&RankingView::default(), Load::Failed).1, "the ranking view did not load: see the server log");
+        for ranking in [None, Some(Ranking::default()), Some(Ranking { reverted: true, ..Ranking::default() })] {
+            let mut v = RankingView { ranking, ..RankingView::default() };
+            assert_eq!(headline(&v, Load::Got), ("Baseline order".into(), "No learned-order history".into()));
+            v.since_ms = Some(1.0);
+            for estimate in [Some(value), None] {
+                v.value = estimate;
+                assert_eq!(headline(&v, Load::Got), ("Baseline order".into(), "Historical comparison available".into()));
+            }
+        }
+        let v = RankingView { ranking_refused: Some("unsupported version".into()), since_ms: Some(1.0), ..RankingView::default() };
+        assert_eq!(headline(&v, Load::Got), ("Baseline order".into(), "Archived model unreadable".into()));
+        assert_eq!(headline(&v, Load::Waiting), ("…".into(), "loading".into()), "no answer for this collective: nothing claimed");
+        assert_eq!(headline(&v, Load::Old).0, "–", "an older server: nothing claimed");
+        assert_eq!(headline(&v, Load::Failed).1, "the ranking view did not load: see the server log");
     }
 
-    /// The head's state: the pill says which order fills the lists with an icon and a word, and a
-    /// revert's reason is shown as borg gives it.
     #[test]
-    fn the_state_names_the_order_in_use() {
-        let r = Ranking { reverted: true, because: Some("the learned order measured worse: -0.30".into()), ..Ranking::default() };
-        let s = State::of(Some(&r), None, Load::Got);
-        let (class, icon, label, line) = s.words();
-        assert_eq!((class, icon, label), ("warn", "⚠", "Reverted to today's order"));
-        assert!(line.contains("measured worse: -0.30"));
-        assert_eq!(State::of(Some(&Ranking { learned: true, ..Ranking::default() }), None, Load::Got), State::Learned);
-        assert_eq!(State::of(None, None, Load::Got), State::NoModel);
-        assert_eq!(State::of(None, None, Load::Old), State::Old);
-        // A refused model file is no "no model yet": today's order, and why, in top.rs's words.
-        let why = "/s/ranking.json: version 2 (this binary reads 1)";
-        let s = State::of(None, Some(why), Load::Got);
+    fn the_order_is_baseline_even_when_the_archive_is_refused() {
+        assert_eq!(State::of(None, Load::Old), State::Old);
+        let state = State::of(None, Load::Got);
+        assert_eq!(state, State::Baseline);
+        let (_, _, label, line) = state.words();
+        assert_eq!(label, "Baseline order");
+        assert!(line.contains("shortlist") && line.contains("relevance × weight × trust") && line.contains("Random draws"), "{line}");
+        let why = "/s/rank-model.json: version 2 (this binary reads 1)";
+        let s = State::of(Some(why), Load::Got);
         assert_eq!(s, State::Refused(why.into()));
-        let (class, icon, label, line) = s.words();
-        assert_eq!((class, icon, label), ("warn", "⚠", "Today's order"));
-        assert!(line.contains(&format!("the model file is refused: {why}; the next borg learn writes a new one")), "{line}");
-        let v = RankingView { ranking_refused: Some(why.into()), ..RankingView::default() };
-        assert_eq!(headline(&v, Load::Got), ("today's order".to_string(), "the model file is refused: the next borg learn writes a new one".to_string()));
+        let (class, _, label, line) = s.words();
+        assert_eq!((class, label), ("warn", "Baseline order"));
+        assert!(line.contains(why), "{line}");
     }
 
     #[test]

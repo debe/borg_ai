@@ -398,9 +398,10 @@ index. `--rebuild` is needed only for a store that already had lessons when the 
 index another model built. `borg doctor` warns while the model or an index is missing and names the
 command. No hook downloads the model; without model or index, Borg matches words only.
 
-A detached check also logs each eligible lesson's cosine to the work, and whether the shortlist would
-hold it, in its pool log ([The pool log](learning.md#the-pool-log)). Logged only: it never changes what
-the model is shown. A process loads the model once, however many queries and index updates it
+With learning on, a detached whole-pool check also logs each eligible lesson's cosine to the work
+and shortlist membership ([The pool log](learning.md#the-pool-log)). The log does not change the
+prompt. Vector hits themselves can join the shortlist when the budget cuts the list.
+A process loads the model once, however many queries and index updates it
 makes, and again only when the model's files change (a new `--fetch`).
 
 **Behind a proxy or offline.** `--fetch` downloads with `curl`, which honours `HTTPS_PROXY` and
@@ -633,9 +634,9 @@ project.
 | `BORG_MATCH` | model | `bm25`: word matching only, no model call |
 | `BORG_PREFILTER` | `8.0` | Threshold of the free gate; `off` always calls the model |
 | `BORG_STOP_GATE` | word gate | `edits`: call the model only for turns that edited files or changed state |
-| `BORG_STOP_POOL` | whole pool | `shortlist`: show the model only the word-matching shortlist |
-| `BORG_STOP_POOL_TOKENS` | the learned policy's own choice (`12000` under the fixed rule) | Token budget of the lesson pool, for every check. Unset, the fixed rule keeps 12,000 and the learned policy chooses it. A pool the budget cut fills its last 15% by a draw and also shows the model as many of the lessons it left out as fit in 15% of the budget, at least two (the boundary draw and the tail sample, [The pool](delivery.md#which-lessons-are-asked)) |
-| `BORG_BOUNDARY` | on | `off`: no boundary draw, and a tail sample of two lessons: the pool fills its whole budget in its fixed order, as before 0.7.7 ([The pool](delivery.md#which-lessons-are-asked)) |
+| `BORG_STOP_POOL` | whole pool | `shortlist`: show only the word and vector shortlist, without the whole pool's draws or pool log |
+| `BORG_STOP_POOL_TOKENS` | the learned policy's own choice (`12000` under the fixed rule) | Token budget for whole-pool checks. By default, when not all lessons fit, Borg reserves 15% for the boundary draw. The [tail sample](delivery.md#which-lessons-are-asked) can add tokens beyond the budget if the prefix is nonempty. |
+| `BORG_BOUNDARY` | on | `off`: fill the whole budget in baseline order without a boundary draw, keeping up to two tail lessons. Neither setting changes the order or the delivery policy ([The pool](delivery.md#which-lessons-are-asked)) |
 | `BORG_LESSON_LINE` | `a2` | How the compact prompt shows a lesson: `a2`, `[id] question -> consequence` and the engineer's correction it was learned from, where this machine holds it (a synced peer's lesson shows as `a1`); `a1`, without the correction, as before 0.7.7. The pre-registered replay of logged checks picked `a2`. An `a2` line costs more tokens, so fewer lessons fit the same budget; `borg status` shows the lessons shown per check |
 | `BORG_LISTEN` | on | Every interactive session listens from its first prompt: a message wakes it while it is idle ([Waking a session](commands.md#waking-a-session)); a headless Claude Code (`claude -p`, the SDK) never does, since it would wait for the waiter before it exits. `off`: only a session where `borg listen` ran |
 | `BORG_ASYNC` | on | The turn-end check runs detached: the stop starts it and returns at once, and its questions reach the agent with the next prompt or tool call, or wake an idle session where `borg listen` ran ([When a lesson arrives](delivery.md#when-a-lesson-arrives)). `off`: the stop makes the call itself and blocks for a grade 3, as before 0.7.7 |

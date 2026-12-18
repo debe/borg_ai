@@ -317,9 +317,8 @@ learned policy needs and the fixed rule's history cannot show:
 
 - a placebo arm: the judge grades, blind, up to two lessons the check does not deliver (under the
   fixed rule, those past its 10);
-- when the token budget leaves lessons out, the last 15% of the pool is filled at random, and a
-  sample of the left-out lessons that fits in another 15% (at least two) is graded too, each with its
-  logged chance;
+- when the whole pool exceeds its token budget, random draws can show the model lessons beyond the
+  cut. Borg logs their chances so it can estimate how other orders would have done;
 - the records say which lessons the session already had.
 
 The learned policy, the default, routes by the mistakes it expects each route to avoid, learned from
@@ -332,33 +331,23 @@ collective's optional `risk` (10% of the fixed rule's quality by default), keeps
 rule until the outcomes support a deviation, and a monitor puts the fixed rule back for good if it sees
 harm. [Which lessons are asked](https://github.com/debe/borg_ai/blob/main/docs/delivery.md#which-lessons-are-asked)
 
-**The pool log.** Each detached check logs every eligible lesson it could have shown, with its chance to
-be shown and the scores of the candidate orders a pre-registered test will compare: word matches,
-retrieval cues `borg learn` writes per lesson, the design moves of the previous check, the lesson's
-value from its verdicts, vectors. They are logged only, never put in the prompt; `borg status` and
-`borg web` show why first applies sat low in the order. [The pool log](https://github.com/debe/borg_ai/blob/main/docs/learning.md#the-pool-log)
+**The pool log.** With learning on, each detached whole-pool check logs every eligible lesson, its
+chance of being shown and its grade. Extra scores, including matches to retrieval cues and earlier
+design moves, are for analysis only. `borg status` and `borg web` show why first applies sat low in
+the order. [The pool log](https://github.com/debe/borg_ai/blob/main/docs/learning.md#the-pool-log)
 
-**Ranking.** When a check's lessons do not all fit its token budget, an order decides which ones fill
-it. Today's order takes the shortlist first (the 30 best word matches, then the lessons the vectors
-found), then the rest by word match times the lesson's weight and its authors' trust. Each collective
-also learns its own order from its pool log: the odds that a shown lesson changes the work, per token
-it costs, from the same word match, weight and trust, its length, how close it comes to the best match,
-whether the vectors found it, its activation, its value from earlier verdicts, and an effect per lesson.
-The learned order is anchored on today's: at the model's starting point it is today's order exactly,
-shortlist included. A collective uses its learned order as soon as it has a change to learn from. The
-random fill at the end of the budget stays, so at each refit Borg measures the order that filled each
-pool against today's on the same draws. Where the learned order measures worse (the whole 95% interval
-below 0, over at least 4 sessions that differ), the collective goes back to today's order. As that
-evidence ages out of the newest 256 sessions the refit reads, the learned order returns by itself. A collective's order is its own: lessons
-that arrive by an import or a move start with no effect of their own and rank on what they are. Borg
-refits it at every session end, in the background; an erase deletes it until the next one. It forgets
-older sessions when that predicts better, so after a large import the order follows the new sessions'
-verdicts quickly. `borg status` (the `ranking` line) shows which order is in use and why, and its value.
-The Conscience tab of `borg web` draws it ("How the list is ordered"): its value against today's order
-and the extra changes to the work since it took over, both with their intervals; changes per check by
-week since the log began; one recent check's two lists side by side, each lesson as tall as its tokens;
-what each factor counts for in today's order and in the learned one; and every lesson's place in both.
-`borg debug ope --store DIR` values a model offline, out of sample.
+**Ranking.** When the lessons do not all fit, both detached and synchronous checks use **baseline
+order**: the shortlist (up to 30 word matches, then vector hits), other matches by relevance × weight
+× trust, then the newest remaining lessons. Borg skips a lesson that no longer fits and keeps looking.
+Random draws still sample beyond the cut. The separate delivery policy still learns which graded
+lessons to ask about, hand over or leave for later.
+
+Borg no longer learns a pool order at session end or uses a saved ranking to fill lists. `borg status`
+names the baseline and any historical fit. In `borg web`, **List order** opens the historical comparison
+on the Conscience tab. The log can still show both orders on past checks even without a model file.
+`borg debug ope --store DIR --fit-before MS` fits on checks and verdicts from before MS and estimates
+how that ranking compares with the baseline (`today`) on later checks.
+[Ranking the pool](https://github.com/debe/borg_ai/blob/main/docs/learning.md#ranking-the-pool)
 
 **Outcomes and belief.** Every delivery is logged with the check that routed it and its probability,
 and what followed (changed, ignored, corrected anyway, vetoed, regretted, tested) moves the lesson's
@@ -463,10 +452,11 @@ selection, what is wired, spend), `borg doctor` (what is broken), `borg queen`, 
 - **There is no cost cap.** Quality is what selection optimises; `borg status`, `borg top` and the Cost
   and Conscience tabs show what each check spent. An engineer who wants spend priced sets an optional
   `budget` for a collective, which prices the learned policy's pools ([Collectives](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#collectives)); none is set by default.
-- **Exploration.** A turn-end call whose pool (12,000 tokens) left lessons out fills its last 15% by a
-  draw and adds a tail sample of the lessons left out that fit in 15% of the budget, at least two, so the
-  yield past the budget is measured (`BORG_BOUNDARY=off`: two). The default lesson line also carries the
-  engineer's correction, so fewer lessons fit the same budget.
+- **Exploration.** When the whole pool exceeds its budget (initially 12,000 tokens), Borg reserves 15%
+  for a boundary draw. If the prefix is nonempty, a uniform tail sample targets another 15% in tokens,
+  with at least two lessons if available. `BORG_BOUNDARY=off` gives the prefix the full budget and keeps
+  up to two tail lessons. The default lesson line also carries the engineer's correction, so fewer
+  lessons fit the same budget.
 - **Retrieval cues** cost one learn call per new lesson (about 2,100 tokens); `BORG_CUES=off` stops them.
 
 ## Privacy

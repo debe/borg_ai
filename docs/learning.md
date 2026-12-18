@@ -155,80 +155,81 @@ the team like the others. `BORG_TEST_CREDIT=off` turns it off.
 
 ## The pool log
 
-Which lessons the model is shown at a check is decided by today's order (the shortlist, then word
-match × weight × trust, then newest first) or, where the collective's ranking learned one, by that order
-anchored on today's ([Ranking](#ranking-the-pool)). Whether another order would find more of what the
-judge applies can only be measured on what the model was shown. So every detached check (0.7.7) logs its pool
-to `pools.jsonl` beside the store's outcomes, one line per check, failed calls included: every eligible
-lesson in fill order with its role (in the prefix, drawn at the boundary, in the tail sample, not
-shown), its exact chance to be shown ([The pool](delivery.md#which-lessons-are-asked)), the grade it
-got, and the scores of the candidate orders a pre-registered switch test compares:
+When a check's budget cuts the list, the [baseline order](#ranking-the-pool) and random draws decide
+which lessons the model sees. With learning on, each detached whole-pool check writes one line to
+`pools.jsonl` beside the store's outcomes, failed calls included. A synchronous check (`BORG_ASYNC=off`)
+and a shortlist-only check do not write a pool line. The log is local, never synced, and `borg status`
+shows its size.
+
+Each line names **every eligible lesson** in `ids`: the prefix first, then the lessons it skipped.
+That is not necessarily the order in which the fill considered them: a smaller lesson can still fit
+after a larger one did not. `fill` gives each id's position in that order. The other columns, aligned
+with `ids`, include the role (prefix, boundary draw, tail sample or not shown), grade, [chance of being
+shown](delivery.md#which-lessons-are-asked) and scores for offline comparisons:
 
 | Column | What it scores |
 |---|---|
-| `bm25q` | Today's word match of the work, before weight and trust; `w`, `trust`, `act`: the memory weight, the authors' trust, the activation behind the weight |
+| `bm25q` | Word match of the work, before weight and trust; `w`, `trust`, `act`: the memory weight, the authors' trust, the activation behind the weight |
 | `bm25f` | Word match of question, situations and consequence against the whole work, word weights from the store's lessons at the stop |
 | `cue` | The lesson's best retrieval cue against the work's newest part; empty without cues |
 | `mv` | Situations and cues against the design moves the model named at the session's latest earlier check; empty without them |
-| `q` | The lesson's value from its earlier verdicts: each changed moves it a fifth of the way to +1, each ignored to −0.5, from 0; placebos count for nothing |
+| `q` | Starting at 0, each change moves the value a fifth of the way to +1 and each ignore a fifth of the way to −0.5. Placebos and ignores from judges before version 3 do not count |
 | `cos` | The cosine of the lesson's vector to the work's newest part; empty without vectors |
 | `rrf` | Reciprocal rank fusion of `bm25f`, `cue`, `mv` (`bm25f` without moves) and `q` over the lessons the model was shown |
-| `rel` | The relevance today's score used: the word match after scope, dormant recall and successors (a lesson that hides another takes its match); 0 for a lesson today does not rank |
-| `tokens` | The lesson's line length in tokens as it was shown |
-| `rank`, `moved`, `today` | The order that filled the pool: `today`, or the hash of the collective's learned model; whether that model's prefix held other lessons than today's order would have; and under a model, each lesson's place in today's fill order, so an estimate can replay today's order on the same draws |
+| `rel` | Baseline relevance: the word match after scope, dormant recall and successors (a lesson that hides another takes its match); 0 for an unranked lesson |
+| `tokens` | The lesson's line cost at the check |
+| `rank`, `moved`, `today` | New lines: `"today"` (baseline), `false`, `[]`. Historical learned-order lines carry the model hash, whether the prefix contained a different set of lessons and the baseline position of each lesson |
 
-`rel`, `w`, `trust`, `act`, `q`, `tokens` and the vector flag are the learned ranking's inputs; the
-other scores reach neither the pool, its order nor the prompt, and a test pins that the prompt is byte
-for byte the same with and without cues and earlier moves. The log is local (never synced or shared), kept whole until that test reads it,
-and its size is in `borg status`. Nothing is logged with `BORG_LEARN=off`, nor by a stop's own check
-(`BORG_ASYNC=off`).
+The log reads verdicts and design moves after the model answers, but only those strictly before the
+stop contribute to `q` and `mv`. Neither they nor retrieval cues change the list or the prompt.
 
 ### Ranking the pool
 
-At every session end `borg learn` fits each collective's ranking (`rank-model.json`, local, never
-synced) from the shown lessons of its newest 256 sessions in the pool log and their final verdicts: the
-odds that a shown lesson changes the work, from the columns above and an effect per lesson, weighted by
-1/chance and faded by a half-life the newest sessions choose. Time is when a check ran, not when its
-session began: a session that runs for days lends none of its later checks to a session that began
-before them. Its starting point is today's order: each feature's coefficient has a prior centred where
-the order is today's (1 on the word match, weight, trust and length terms, 0 on the rest) with a fixed
-sd of 2.5, and the lesson effects share a spread the fit learns. The prior sd and the lesson effects
-come from the off-policy test's ranking (I3), which gained +0.30 changes per check [+0.02, +0.60]; the
-rest differs (I3 sorted by chance per token, unanchored, with priors centred on 0, no weight term, no
-forgetting), so that number is not this model's. Its own value is what `borg debug ope --store DIR
---fit-before MS` measures offline and the monitor below measures live. The fit is used as soon as the
-collective has a change and a non-change label and the fit converged; only without them, or when the
-fit fails or does not converge, does the file hold today's order. In a pool the learned order re-sorts today's fill order, shortlist included, anchored on it: at
-the starting point it is today's order exactly, and a lesson the shortlist lifts above better-scoring
-ones is valued as if it scored its place there, so only its other features (its length, a vector match,
-activation, earlier verdicts, its own effect) move it past a neighbour. At the same refit Borg values
-the learned orders that filled the pools against today's on the same random draws (logged − today,
-changes per check, over the checks a learned order filled in the newest 256 sessions and no others,
-with a 95% session bootstrap). Where that interval lies below 0, from at least 4 sessions whose
-difference is not 0 (one session gives an interval of width 0, so a single unlucky draw would decide),
-the model is marked reverted and the hooks fill in today's order. Nothing times the revert out: the
-reverted collective's pools fill in today's order, which the monitor does not read, so the interval
-moves only as the learned-filled sessions age out of the newest 256. The first refit where those left
-no longer revert uses the learned order again; that can come before the last of them has aged out,
-once fewer than 4 remain or their interval reaches 0 (rank.rs module doc). Each refit counts a `rank_fit` event (`why`: `learned`, `reverted`
-or `today`); `borg status` shows the order in use, why today's when it is, and the value.
-`borg debug ope --store` values a model offline, never on the checks it was fit on.
+Both detached and synchronous checks use **baseline order**. When the budget cuts the list, Borg
+starts with the word and vector shortlist, then takes remaining matches by relevance × weight × trust,
+then the newest remaining lessons. It skips any lesson that no longer fits. The [boundary and tail
+draws](delivery.md#which-lessons-are-asked) are unchanged. This order decides what the model gets to
+grade, not what the agent receives. `borg learn` still refits the delivery policy, not the pool order.
 
-The Conscience tab of `borg web` draws the ranking live from the pool log (`/api/ranking`, borg
-rank_view.rs; recomputed when the pool log, the outcomes, the lessons, the corrections or the model change):
-- the value: logged − today over the checks a learned order filled in the newest 256 sessions, the
-  monitor's estimate, live rather than as of the last refit, with today's mean on those checks for the
-  share;
-- the extra changes to the work: the running sum of logged − today over every learned-filled check, with
-  a 95% session bootstrap, one point per session;
-- changes per check by week over the whole log, for the order that filled the pools and for today's
-  order on the same draws (one line before the learned order took over);
-- one check's two orders: the newest 40 checks a learned order filled, today's take set against the
-  logged one, each lesson as tall as its tokens, the lessons shown past the list included;
-- what each factor counts for: the change in ln(priority per token) one typical step (its sd over the
-  shown lessons of the newest 256 sessions) causes, today's (1 on word match, weight and trust, 0 on the
-  rest) against the learned coefficient with its 95% interval;
-- every lesson's mean place in both orders over those 40 checks, and the lessons that moved most.
+**Archives.** Older versions could fit a local `rank-model.json` at session end. Borg no longer writes
+these files automatically. Checks never read them. `borg status` shows `baseline order` and, if
+present, the historical fit and its saved estimate or the reason the file was refused. A saved
+`reverted` flag records the former rule: the upper end of the 95% interval for logged minus baseline
+was strictly below zero and at least four sessions had a nonzero total difference. That flag neither
+sets the order nor changes as the evidence ages. The [decision to retire learned ranking](roadmap.md#lesson-importance-value-over-frequency)
+was independent of this rule.
+
+**Offline comparison.** The learned target in `borg debug ope --store DIR` reorders the baseline by an
+estimate of the chance a shown lesson changes the work per token. It is anchored on the baseline,
+shortlist included: the prior reproduces that order exactly. The fit uses shown lessons from the newest
+256 sessions, weighted by the inverse of their chance of being shown. It uses `rel`, `w`, `trust`,
+`tokens`, the score relative to the best match, the vector flag, `act`, `q` and an effect per lesson.
+It chooses how quickly to discount older evidence by predicting later checks from earlier ones. With
+only one label class or a failed fit, the target is the prior.
+
+`borg debug ope --store DIR --fit-before MS` freezes the fit at a point in time. Both the checks and
+verdicts used to train it must have timestamps strictly before MS. A later verdict cannot change that
+fit, even for an earlier check. Checks from MS on are scored with their final verdicts; `--until`
+limits the check dates, not when the judge answered. The stored model is scored only after its newest
+training check. With `--model FILE` the caller chooses the scoring window and must avoid overlap.
+
+**Historical comparison.** In `borg web`, **List order** on Overview opens this section on Conscience.
+It uses the logged draws on successful checks where the prefix left lessons out. Weighting shown
+lessons by the inverse of their inclusion probability estimates how the orders compare on the same
+checks. This assumes that showing a lesson alongside different lessons would not change its verdict.
+The differences are estimates, not counts of changes caused by an order.
+
+- The per-check estimate is logged learned order minus baseline for learned-order checks in the newest
+  256 sessions, with a 95% interval from resampling sessions. Without such checks the estimate is absent,
+  not zero. The estimate saved with an archived fit describes its own window at fit time.
+- The cumulative estimate includes all comparable learned-order checks, one point per session. The
+  weekly chart compares the logged order with baseline across the whole log, including baseline checks.
+- The newest 40 logged learned-order checks show both lists side by side, with blocks sized by
+  token cost. Lessons eligible in at least three of those checks also show their mean positions and
+  largest moves. This history and the cumulative estimate outlast the 256-session window.
+- Only the fit details and factor chart need a readable archive. The chart compares baseline and saved
+  coefficients for a typical step in each factor (one standard deviation over the shown rows in the
+  newest 256 sessions). The saved model need not be the one that ordered a particular check.
 
 **Cues.** At the end of `borg learn`, one model call per new or reworded lesson writes ten short cues
 in the words of the work where it matters again (prompts, paths and commands, proposals,
@@ -381,7 +382,9 @@ a session still running keeps the rest of its state. A line torn by a crash or a
 an erased id goes whole: no reader can read it, and it may hold the text. A session's presence
 record, which `borg top` shows for a day, loses its prompt when that prompt was the erased episode's.
 Derived caches (`beliefs.bin`, `select-summary.json`, and the vector index when it holds an erased
-lesson) are deleted and rebuilt from what is left. The vector index is checked once the erase has
+lesson) are deleted and rebuilt from what is left. An erase also deletes an archived `rank-model.json`
+if it rewrites the outcomes or the model names an erased lesson. That file is not rebuilt.
+The vector index is checked once the erase has
 waited for any rebuild in flight, so a rebuild that read the lesson before the erase cannot put its
 vector back. A file is written beside the original and renamed over it, so no backup of the text is left
 behind; a file with nothing to erase is not written at all.

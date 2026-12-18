@@ -1,6 +1,5 @@
-//! `/api/ranking` serves the collective's learned pool order, in process (no port): its ranking exactly
-//! as `/api/select` serves it (borg top.rs `ranking`) and borg rank_view.rs's view of what the order
-//! does, field for field; computed once per change of the files it reads.
+//! `/api/ranking` serves the same archive metadata as `/api/select` and the historical estimates from
+//! borg `rank_view.rs`, computed once per change of the files it reads.
 
 // Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
@@ -36,8 +35,8 @@ fn tmp(tag: &str) -> PathBuf {
 }
 
 /// A pool check with a remainder: six lessons E A C B D F, E and A the prefix, C a boundary and B a tail
-/// draw, D and F not shown. Under `rank` a model's hash, the fill order is E A C B D F and today's A B E
-/// C D F, so the learned take set is {E, A} and today's {A, B, D} at a budget of 100.
+/// draw, D and F not shown. Under `rank` a model's hash, the fill order is E A C B D F and baseline A B E
+/// C D F, so the learned take set is {E, A} and baseline {A, B, D} at a budget of 100.
 fn pool_line(session: &str, check: &str, ms: i64, rank: &str) -> String {
     let ids = ["E", "A", "C", "B", "D", "F"];
     let n = ids.len();
@@ -60,8 +59,8 @@ fn changed(session: &str, check: &str, lessons: &[&str]) -> String {
     json!({"kind": borg::outcome::CHANGED, "session": session, "check": check, "lessons": lessons, "ms": 1, "repo": "r"}).to_string()
 }
 
-/// A store whose first three sessions today's order filled and whose next four a learned order did
-/// (C, E and B changed the work at each), with the model that filled them when `model`.
+/// Three baseline sessions, four learned-order sessions (C, E and B changed the work at each),
+/// and optionally a non-prior archived model.
 fn store(tag: &str, model: bool) -> PathBuf {
     let d = tmp(tag);
     let mut pools: Vec<String> = (0..3).map(|i| pool_line(&format!("s{i}"), &format!("t{i}"), 1_793_577_600_000 + i, "today")).collect();
@@ -91,7 +90,7 @@ fn keys(v: &Value) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn the_ranking_view_serves_the_stores_ranking_and_what_its_order_does() {
+async fn both_endpoints_report_an_inactive_archive_and_the_view_keeps_historical_estimates() {
     let corp = store("shape", true);
     let app = app(&[("corp", &corp)]);
     let (status, v) = get(app.clone(), "/api/ranking?c=corp").await;
@@ -103,7 +102,13 @@ async fn the_ranking_view_serves_the_stores_ranking_and_what_its_order_does() {
     let want = borg::top::ranking(&corp, misses.as_ref()).unwrap();
     assert_eq!(v["ranking"], serde_json::to_value(&want).unwrap());
     assert_eq!(v["ranking"]["checks"], 4, "the learned-filled checks of the pool log's fold");
-    let (_, select) = get(app.clone(), "/api/select?c=corp").await;
+    let (status, select) = get(app.clone(), "/api/select?c=corp").await;
+    assert_eq!(status, StatusCode::OK, "{select}");
+    for ranking in [&v["ranking"], &select["selection"]["ranking"]] {
+        assert_eq!(ranking["learned"], false);
+        assert_eq!(ranking["because"], "learned ranking retired");
+        assert_eq!(ranking["reverted"], false, "retirement is not a statistical revert");
+    }
     assert_eq!(v["ranking"], select["selection"]["ranking"], "as /api/select serves it");
     assert_eq!(v["ranking_refused"], select["selection"]["ranking_refused"]);
     assert_eq!(v["view"], serde_json::to_value(borg::rank_view::view(&corp).unwrap()).unwrap());
@@ -145,8 +150,7 @@ async fn the_ranking_view_serves_the_stores_ranking_and_what_its_order_does() {
     let _ = std::fs::remove_dir_all(&corp);
 }
 
-/// Without a model (none fit yet, or an erase deleted it) there is no ranking and no factor, while the
-/// pool log's learned-filled checks still show with their measured value.
+/// Without a model there is no archive or factor, while the pool log still supplies the estimate.
 #[tokio::test]
 async fn a_store_without_a_model_shows_its_pool_log_and_value_but_no_factor() {
     let corp = store("no-model", false);
@@ -166,9 +170,7 @@ async fn a_store_without_a_model_shows_its_pool_log_and_value_but_no_factor() {
     let _ = std::fs::remove_dir_all(&empty);
 }
 
-/// A model file the hooks refuse (another version) is no "no model yet": the ranking is null and
-/// `ranking_refused` says why, as `/api/select` does; the pool log's value still shows, with no factor
-/// (the view reads the model as the hooks do, fail-open).
+/// An unsupported archive has a refusal reason on both endpoints. The log still supplies the estimate.
 #[tokio::test]
 async fn a_refused_model_file_says_why() {
     let corp = store("refused", true);
@@ -184,6 +186,8 @@ async fn a_refused_model_file_says_why() {
     let (_, select) = get(app, "/api/select?c=corp").await;
     assert_eq!(v["ranking_refused"], select["selection"]["ranking_refused"], "as /api/select serves it");
     assert_eq!((&v["view"]["factors"], &v["view"]["value"]["checks"]), (&json!([]), &json!(4)));
+    assert_eq!(v["view"]["value"]["mean"], -3.0);
+    assert_eq!(v["view"]["checks"].as_array().map(Vec::len), Some(4));
     let _ = std::fs::remove_dir_all(&corp);
 }
 
@@ -213,7 +217,7 @@ async fn concurrent_gets_compute_the_view_once() {
 }
 
 /// Repeated GETs serve the kept view, per collective; a new pool line, a verdict, a change of the
-/// lessons or the corrections, or a refit recomputes it, and the next GET serves that one again.
+/// lessons or the corrections, or removal of the archive recomputes it. The next GET serves that result.
 #[tokio::test]
 async fn the_view_is_computed_once_per_change_of_its_files() {
     let (corp, mine) = (store("cache-corp", true), store("cache-mine", false));
