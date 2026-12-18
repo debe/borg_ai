@@ -3,7 +3,7 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
-## 0.16.1 (unreleased)
+## 0.16.1 (2026-12-18)
 
 Borg restores baseline lesson ordering for both foreground and background turn-end checks.
 
