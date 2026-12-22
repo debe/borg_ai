@@ -791,10 +791,11 @@ impl Node {
     /// (`announced`; one session at a time checks and sends, `announcing`). Not while the engineer's
     /// slot to all on a 0.4 or 0.5 member holds another tell (`v1_slot_held`): that member is offered
     /// the earlier one alone. A send refused either way, or by the window, is dropped, and the next such
-    /// session tries again. `None` when nothing was sent.
+    /// session tries again. Not with messaging off (evolution.rs): borg then sends nothing on its own.
+    /// `None` when nothing was sent.
     fn announce(&self, alpn: &[u8]) -> Option<borg::msg::Message> {
         let (ours, theirs) = (version(self.speaks.alpn)?, version(alpn)?);
-        if !self.speaks.tell || theirs >= ours {
+        if !self.speaks.tell || theirs >= ours || !borg::evolution::automatic().messaging {
             return None;
         }
         let _one = self.announcing.lock().unwrap_or_else(|e| e.into_inner());
@@ -3657,6 +3658,28 @@ mod tests {
         assert!(borg::presence::Mismatch::from_told("error", 1).is_none());
         alice.close().await;
         new_bob.close().await;
+    }
+
+    /// With messaging off nothing is announced. The policy is the user's (`$HOME`), so the test above runs
+    /// in a process of its own under one, where its announcement must be missing.
+    #[test]
+    fn messaging_off_announces_nothing() {
+        let home = std::env::temp_dir().join(format!("borg-announce-policy-{}", std::process::id()));
+        let policy = home.join(".config/borg/evolution.json");
+        std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        for (features, announces) in [(r#"["messaging"]"#, true), (r#"["learning"]"#, false)] {
+            std::fs::write(&policy, format!(r#"{{"features":{features}}}"#)).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sync::tests::an_older_protocol_is_announced_once_and_retried_after_a_refusal"])
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("running 1 test"), "{text}");
+            assert_eq!(out.status.success(), announces, "{features}: {text}");
+            assert!(announces || String::from_utf8_lossy(&out.stderr).contains("announced") || text.contains("announced"), "{text}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     /// A 0.6 node (`borg/mesh/14`, no version in its hello) and this one sync: each records the other's

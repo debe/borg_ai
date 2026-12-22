@@ -132,9 +132,17 @@ fn task_file(session: &str) -> PathBuf {
 
 /// A tool call refused without words, waiting for the engineer's next prompt (their reason).
 /// Pending only while the drone waits: a later successful tool call or the session's end clears it,
-/// because omp lets the model carry on after a denial and the next prompt may be about anything.
+/// because omp lets the model carry on after a denial and the next prompt may be about anything. So does
+/// any event with learning off (`forget_denial`): the prompt after it is turned on again answers something else.
 fn denied_file(session: &str) -> PathBuf {
     state_file(session).with_extension("denied")
+}
+
+/// Drops the pending denial of `session` in the collective `home`, which a hook with automation off has
+/// not entered (`respond`).
+fn forget_denial(home: &Path, session: &str) {
+    let dir = std::env::var_os("BORG_STATE").map_or_else(|| home.join("state"), PathBuf::from);
+    let _ = std::fs::remove_file(state_file_in(&dir, session).with_extension("denied"));
 }
 
 /// A correcting prompt becomes an episode (task, the drone's last proposal, the correction), or under
@@ -4068,6 +4076,9 @@ fn answered(h: &dyn Harness, event: &str, input: &Value, route: crate::presence:
         crate::listen::auto_opt_in(home, h, event, session, input, now);
     }
     crate::listen::touch(home, event, session, now, features);
+    if !features.learning && event != "pre_tool" {
+        forget_denial(home, session);
+    }
     match event {
         // A start (an older install) and a halted turn read and write nothing more.
         "start" | "halted" => None,

@@ -2275,7 +2275,8 @@ pub fn is_node_key(s: &str) -> bool {
 /// tool call that started it). `Ok(None)`: no session (a terminal).
 ///
 /// # Errors
-/// More than one candidate and nothing here to tell them apart.
+/// More than one candidate and nothing here to tell them apart, or a harness that names only its pid and
+/// has no hook record here (automation off, another collective's repo): a drone, never the engineer.
 pub(crate) fn caller(drones: &[top::Drone]) -> Result<Option<(String, &'static str)>, MsgError> {
     pick(harness::env_sessions(), &harness::env_pids(), drones, crate::procs::ancestry)
 }
@@ -2285,24 +2286,37 @@ pub(crate) fn caller(drones: &[top::Drone]) -> Result<Option<(String, &'static s
 ///
 /// # Errors
 /// `MsgError::Callers` with the candidates: more than one, no ancestor is one's harness, and none has
-/// a hook record here.
+/// a hook record here. `MsgError::Unrecorded`: a pid names a harness without a hook record here, and it is
+/// the only candidate or its process runs nearest this command.
 pub(crate) fn pick(
     mut c: Vec<(String, &'static str)>,
     pids: &[(u32, &'static str)],
     drones: &[top::Drone],
     chain: impl FnOnce() -> Vec<String>,
 ) -> Result<Option<(String, &'static str)>, MsgError> {
+    let mut unrecorded = None;
     for &(pid, h) in pids {
         let own = drones.iter().filter(|d| d.node.is_empty() && d.p.harness == h && d.p.pid == Some(pid)).max_by_key(|d| d.p.ms);
         if let Some(d) = own {
             c.push((d.p.session.clone(), h));
+        } else {
+            unrecorded = Some(h);
         }
     }
-    if c.len() < 2 {
-        return Ok(c.pop());
+    match unrecorded {
+        Some(h) if c.is_empty() => return Err(MsgError::Unrecorded(h)),
+        None if c.len() < 2 => return Ok(c.pop()),
+        _ => {}
     }
-    if let Some(inner) = harness::innermost(&c, &chain()) {
-        return Ok(Some(inner.clone()));
+    // The unrecorded harness competes without a session: nearest, it is a drone nothing here can name.
+    let known = c.len();
+    c.extend(unrecorded.map(|h| (String::new(), h)));
+    if let Some((session, h)) = harness::innermost(&c, &chain()) {
+        return if session.is_empty() { Err(MsgError::Unrecorded(h)) } else { Ok(Some((session.clone(), h))) };
+    }
+    c.truncate(known);
+    if known == 1 {
+        return Ok(c.pop());
     }
     let touched = |s: &str| drones.iter().filter(|d| d.node.is_empty() && d.p.session == s).map(|d| d.p.ms).max();
     let best = c.iter().filter_map(|(s, _)| touched(s)).max();
@@ -2770,15 +2784,36 @@ fn collective_pause_left(home: &Path, lines: &[Message], m: &Message) -> bool {
         .is_some_and(|x| x.kind == Kind::Pause)
 }
 
+/// Who reads `borg inbox`.
+enum Reader {
+    Session(String),
+    /// A terminal.
+    Engineer,
+    /// A drone whose session nothing here names (`MsgError::Unrecorded`).
+    Unrecorded,
+}
+
+impl Reader {
+    fn session(&self) -> Option<&str> {
+        match self {
+            Reader::Session(s) => Some(s),
+            Reader::Engineer | Reader::Unrecorded => None,
+        }
+    }
+}
+
 /// `borg inbox`: in a session, its messages (each sender named as top.rs `sender_name` names it), marked shown when the session has a hook record here
 /// (else another session's would be) and acknowledged (`ack`); from a terminal or with `--all`, every
 /// recent message on this node with whom it was shown to, the ones to the engineer acknowledged as the
-/// engineer's (`engineer_acks`). `--show <id>`: that message whole (`show`).
+/// engineer's (`engineer_acks`). A drone without a hook record (`MsgError::Unrecorded`) gets the same
+/// list and acknowledges nothing. `--show <id>`: that message whole (`show`).
 fn inbox(home: &Path, a: &Args, drones: &[top::Drone], names: &crate::names::Book, cwd: &str, now: i64) -> i32 {
-    let me = match a.from {
-        Some(s) => Some(s.to_string()),
+    let reader = match a.from {
+        Some(s) => Reader::Session(s.to_string()),
         None => match caller(drones) {
-            Ok(c) => c.map(|(s, _)| s),
+            Ok(Some((s, _))) => Reader::Session(s),
+            Ok(None) => Reader::Engineer,
+            Err(MsgError::Unrecorded(_)) => Reader::Unrecorded,
             Err(e) => {
                 eprintln!("borg inbox: {e}");
                 return 1;
@@ -2792,12 +2827,12 @@ fn inbox(home: &Path, a: &Args, drones: &[top::Drone], names: &crate::names::Boo
     // A session's inbox goes into its agent's context: names in a message name's characters there.
     let name = |m: &Message| {
         let n = top::sender_name(drones, names, &here, m);
-        if me.is_some() { top::for_agent(&n, m) } else { n }
+        if !matches!(reader, Reader::Engineer) { top::for_agent(&n, m) } else { n }
     };
     if a.show.is_some() {
-        return show(home, a, &all, me.as_deref(), cwd, now, local, &name);
+        return show(home, a, &all, &reader, cwd, now, local, &name);
     }
-    let rows: Vec<(&Message, String)> = if let Some(s) = me.as_deref().filter(|_| !a.all) {
+    let rows: Vec<(&Message, String)> = if let Some(s) = reader.session().filter(|_| !a.all) {
         let started = crate::presence::read(home, s).map_or(i64::MAX, |p| p.started);
         let mine = for_session(&all, &here, s, started, now);
         let was = seen(home, s);
@@ -2813,7 +2848,7 @@ fn inbox(home: &Path, a: &Args, drones: &[top::Drone], names: &crate::names::Boo
     } else {
         let mut v: Vec<&Message> = all.iter().collect();
         oldest_first(&mut v);
-        if me.is_none() {
+        if matches!(reader, Reader::Engineer) {
             let _ = ack_engineer(home, cwd, &v, now);
         }
         v.into_iter().map(|m| (m, read_state(m, shown.get(&safe(&m.id)), local(&m.to)))).collect()
@@ -2873,18 +2908,18 @@ pub fn ack_engineer(home: &Path, cwd: &str, shown: &[&Message], now: i64) -> std
 }
 
 /// `borg inbox --show <id>`: the message `id` of `all` (this node's recent messages) whole, with how
-/// to answer it. Shown to its recipient (the session `me`, with a hook record here, or the engineer at
+/// to answer it. Shown to its recipient (the session `reader`, with a hook record here, or the engineer at
 /// a terminal) it is claimed and acknowledged, as a delivery would.
 #[allow(clippy::too_many_arguments)]
-fn show(home: &Path, a: &Args, all: &[Message], me: Option<&str>, cwd: &str, now: i64, local: impl Fn(&str) -> bool, name: &dyn Fn(&Message) -> String) -> i32 {
+fn show(home: &Path, a: &Args, all: &[Message], reader: &Reader, cwd: &str, now: i64, local: impl Fn(&str) -> bool, name: &dyn Fn(&Message) -> String) -> i32 {
     let id = a.show.unwrap_or_default();
     let Some(m) = all.iter().find(|m| m.id == id) else {
         eprintln!("borg inbox: no recent message {id} here");
         return 1;
     };
     let here = node(home);
-    match me {
-        Some(s) if local(s) => {
+    match reader {
+        Reader::Session(s) if local(s) => {
             let started = crate::presence::read(home, s).map_or(i64::MAX, |p| p.started);
             if applies(m, &here, s, started, now) && !m.kind.privileged() {
                 // Claimed now or by an earlier look: acknowledged unless a `Seen` already lists it.
@@ -2892,8 +2927,8 @@ fn show(home: &Path, a: &Args, all: &[Message], me: Option<&str>, cwd: &str, now
                 let _ = ack(home, s, &owed([m], &seen(home, s), &acked(home, &here, s)), now);
             }
         }
-        Some(_) => {}
-        None => {
+        Reader::Session(_) | Reader::Unrecorded => {}
+        Reader::Engineer => {
             let _ = ack_engineer(home, cwd, &[m], now);
         }
     }
@@ -2907,7 +2942,7 @@ fn show(home: &Path, a: &Args, all: &[Message], me: Option<&str>, cwd: &str, now
     println!("{} {} from {} ({}, node {node}) -> {to}{re}, {} ago", m.id, m.kind, name(m), m.harness, ago(now - m.ms));
     println!("{}", m.text);
     if !m.kind.privileged() {
-        let from = me.map_or_else(String::new, |s| format!(" --from {s}"));
+        let from = reader.session().map_or_else(String::new, |s| format!(" --from {s}"));
         println!("  {}: borg tell {} --re {}{from} \"…\"", if m.asks() { "They asked for a reply" } else { "To reply" }, m.by, m.id);
     }
     0
@@ -2940,6 +2975,9 @@ pub enum MsgError {
     /// The shell names these sessions (session, harness) and none has a hook record here.
     #[error("this shell names {} sessions and none has a hook record here: pass --from <session>", callers_listed(.0))]
     Callers(Vec<(String, &'static str)>),
+    /// This harness runs the shell and names only its pid, which no hook record here has.
+    #[error("{0} runs this shell and its session has no hook record here: pass --from <session>")]
+    Unrecorded(&'static str),
 }
 
 /// The sessions of `MsgError::Callers` as its text lists them: `<harness> <session>`, comma-separated.
@@ -4281,7 +4319,8 @@ mod tests {
             "opencode inside Claude Code"
         );
         assert_eq!(pick(Vec::new(), &[(42, "opencode")], &ds, Vec::new), Ok(Some(("oc1".into(), "opencode"))), "opencode alone");
-        assert_eq!(pick(Vec::new(), &[(7, "opencode")], &ds, Vec::new), Ok(None), "another opencode process: a terminal");
+        assert_eq!(pick(Vec::new(), &[(7, "opencode")], &ds, Vec::new), Err(MsgError::Unrecorded("opencode")), "an opencode without a record: no terminal");
+        assert_eq!(pick(Vec::new(), &[], &ds, Vec::new), Ok(None), "a terminal");
         let none = pick(vars(), &[], &[], Vec::new).unwrap_err();
         assert!(matches!(&none, MsgError::Callers(c) if c.len() == 2), "nothing tells them apart: --from");
         assert!(
@@ -4309,6 +4348,14 @@ mod tests {
         assert_eq!(pick(vars(), &[], &inner_last, unseen), Ok(Some(("a1".into(), "antigravity"))), "inconclusive walk: the last touch");
         let inner = || ["bash", "claude", "bash", "agy"].map(String::from).to_vec();
         assert_eq!(pick(vars(), &[], &inner_last, inner), Ok(Some(("c1".into(), "claude"))), "Claude Code inside Antigravity: the walk");
+        // opencode without a hook record: inside Claude Code it never speaks as the outer session.
+        let claude = || vec![("c1".to_string(), "claude")];
+        let pids = [(7, "opencode")];
+        let oc_inner = || ["bash", "opencode", "bash", "claude"].map(String::from).to_vec();
+        assert_eq!(pick(claude(), &pids, &ds, oc_inner), Err(MsgError::Unrecorded("opencode")));
+        let oc_outer = || ["bash", "claude", "bash", "opencode"].map(String::from).to_vec();
+        assert_eq!(pick(claude(), &pids, &ds, oc_outer), Ok(Some(("c1".into(), "claude"))), "Claude Code inside opencode");
+        assert_eq!(pick(claude(), &pids, &[], Vec::new), Ok(Some(("c1".into(), "claude"))), "inconclusive walk: the one session named");
     }
 
     /// Lines at the edges of what a message line can be, built from well-formed ones.

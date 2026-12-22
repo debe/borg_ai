@@ -300,7 +300,8 @@ fn the_window_closes_on_unread_messages_and_an_acknowledgement_or_a_reply_opens_
 /// A drone's `borg top`, piped or `--once`, runs in the engineer's repo and prints the message to the
 /// engineer, but acknowledges nothing as them, as `borg inbox` in its shell would not (top.rs
 /// `engineer_looks`): its sender's window to the engineer stays closed. Claude Code's and Codex's
-/// shells name their session, opencode's its pid. The engineer's own `borg top --once` acknowledges it
+/// shells name their session, opencode's its pid, also where borg has no record of it (automation off):
+/// that drone reads its inbox without acknowledging and cannot send as the engineer. The engineer's own `borg top --once` acknowledges it
 /// and the window opens.
 #[test]
 fn a_drones_borg_top_acknowledges_nothing_as_the_engineer() {
@@ -321,6 +322,17 @@ fn a_drones_borg_top_acknowledges_nothing_as_the_engineer() {
         let r = borg(&root, &work, args, &[var], "");
         assert!(r.out.contains("the build is green"), "{args:?} {var:?}: {}", r.out);
         assert_eq!(logged(&root, "seen"), 0, "{args:?} {var:?}: nothing acknowledged as the engineer");
+    }
+    let unrecorded = [("OPENCODE_PID", "1")];
+    let id = borg::msg::read(&store(&root)).first().map(|m| m.id.clone()).unwrap_or_default();
+    for args in [&["top", "--once"][..], &["inbox"], &["inbox", "--show", &id]] {
+        let r = borg(&root, &work, args, &unrecorded, "");
+        assert!(r.out.contains("the build is green"), "{args:?}: {} {}", r.out, r.err);
+        assert_eq!(logged(&root, "seen"), 0, "{args:?}: an unrecorded opencode is not the engineer");
+    }
+    for args in [&["tell", "s-claude", "stop"][..], &["pause", "s-claude"]] {
+        let r = borg(&root, &work, args, &unrecorded, "");
+        assert!(r.code != Some(0) && r.err.contains("opencode runs this shell") && r.err.contains("--from <session>"), "{args:?}: {} {}", r.out, r.err);
     }
     assert!(closed(), "the window stays closed");
     let r = borg(&root, &work, &["top", "--once"], &[], "");

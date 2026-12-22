@@ -1728,9 +1728,13 @@ pub fn main(args: &[&str]) -> i32 {
         Some(s) => Some((s.to_string(), None)),
         None if plugin_binds => None,
         None => {
-            let Ok(c) = caller(&top::drones(home, false, now), binder.is_none()) else {
-                eprintln!("borg listen: this shell names several sessions and none has a hook record here: give --session");
-                return 1;
+            let c = match caller(&top::drones(home, false, now), binder.is_none()) {
+                Ok(c) => c,
+                Err(msg::MsgError::Unrecorded(_)) => None,
+                Err(_) => {
+                    eprintln!("borg listen: this shell names several sessions and none has a hook record here: give --session");
+                    return 1;
+                }
             };
             c.map(|(s, h)| (s, harness::by_name(h)))
         }

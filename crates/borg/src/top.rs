@@ -2631,8 +2631,8 @@ corp (team): 3 drone(s), 2 active, 1 remote
 
     /// A drone's shell runs the screen piped and in the engineer's repo: it prints the message to the
     /// engineer and acknowledges nothing as them, as `borg inbox` would not. A session variable, two
-    /// that no presence tells apart, or opencode's pid naming a drone of another collective on the
-    /// screen: each is a session's; the same screen from a terminal acknowledges it.
+    /// that no presence tells apart, or opencode's pid, naming a drone of another collective on the
+    /// screen or none: each is a session's; the same screen from a terminal acknowledges it.
     #[test]
     fn a_session_running_the_screen_acknowledges_nothing_as_the_engineer() {
         let base = std::env::temp_dir().join(format!("borg-top-ack-session-{}", std::process::id()));
@@ -2650,14 +2650,15 @@ corp (team): 3 drone(s), 2 active, 1 remote
             ("Claude Code", shell(vec![("eeee5555-x".into(), "claude")], Vec::new())),
             ("Codex in Claude Code, neither with presence", shell(vec![("eeee5555-x".into(), "claude"), ("ffff6666-x".into(), "codex")], Vec::new())),
             ("opencode, its drone in the other collective", shell(Vec::new(), vec![(pid, "opencode")])),
+            ("opencode without a hook record", shell(Vec::new(), vec![(pid + 1, "opencode")])),
         ];
         for (what, caller) in shells {
             let text = screen_of(&routes, false, &cwd, caller, false, NOW);
             assert!(text.contains("the build is green"), "{what}: shown {text}");
             assert!(seen_lines(&home).is_empty() && seen_lines(&other).is_empty(), "{what}: acknowledged nothing as the engineer");
         }
-        screen_of(&routes, false, &cwd, shell(Vec::new(), vec![(pid + 1, "opencode")]), false, NOW);
-        assert_eq!(seen_lines(&home), [("engineer:ann@x".to_string(), vec![to_me.id.clone()])], "a terminal (no drone of its pid): the engineer's");
+        screen_of(&routes, false, &cwd, shell(Vec::new(), Vec::new()), false, NOW);
+        assert_eq!(seen_lines(&home), [("engineer:ann@x".to_string(), vec![to_me.id.clone()])], "a terminal: the engineer's");
         let _ = std::fs::remove_dir_all(&base);
     }
 

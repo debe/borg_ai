@@ -294,6 +294,27 @@ fn disabling_automation_still_retires_a_session_on_a_live_server() {
     }
 }
 
+/// A wordless denial waits for the engineer's next prompt only while learning stays on: what is said
+/// after it was off and on again is about something else.
+#[test]
+fn turning_learning_off_drops_a_pending_denial() {
+    for (off, event) in [(&[][..], "post_tool"), (&["scheduling"], "end"), (&["messaging"], "post_tool"), (&["messaging"], "prompt"), (&["learning"], "")] {
+        let b = Boxed::new(&format!("denial-{}-{event}", off.join("")));
+        let deny = json!({"tool_name":"Bash","tool_input":{"command":"rm -r out"},"error":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."});
+        b.prompt("s", "Clean the output directory");
+        b.hook("claude", "post_tool_failure", "s", deny, &[]);
+        assert!(b.state("s", "denied").exists(), "{off:?}: the premise");
+        b.select(off);
+        if !event.is_empty() {
+            b.hook("claude", event, "s", json!({"prompt":"go on","tool_name":"Bash","tool_input":{"command":"ls"}}), &[]);
+        }
+        b.select(&["learning"]);
+        b.prompt("s", "Please add a readme file");
+        let blamed = b.episodes().iter().any(|e| e["rejected_tool"].as_str().is_some_and(|t| t.contains("rm -r out")));
+        assert_eq!(blamed, event.is_empty(), "{off:?} {event}: {:?}", b.episodes());
+    }
+}
+
 #[test]
 fn veto_context_credit_and_ownership_are_independent() {
     for bits in 0..8 {

@@ -579,8 +579,8 @@ mod tests {
 
     /// The live screen acknowledges the messages to the engineer a frame showed only when no session
     /// runs it (`acknowledge_shown`, top.rs `engineer_looks`): a harness that runs a drone's commands on
-    /// a pseudo-terminal gets this screen for a plain `borg top`. A session variable, or opencode's pid
-    /// naming a drone of another collective on the screen, is a session's; a terminal is the engineer's.
+    /// a pseudo-terminal gets this screen for a plain `borg top`. A session variable, or opencode's pid,
+    /// naming a drone of another collective on the screen or none, is a session's; a terminal is the engineer's.
     #[test]
     fn a_session_running_the_live_screen_acknowledges_nothing_as_the_engineer() {
         let base = std::env::temp_dir().join(format!("borg-top-live-ack-{}", std::process::id()));
@@ -626,13 +626,14 @@ mod tests {
         let shells = [
             ("Claude Code", shell(vec![("eeee5555-x".into(), "claude")], Vec::new())),
             ("opencode, its drone in the other collective", shell(Vec::new(), vec![(pid, "opencode")])),
+            ("opencode without a hook record", shell(Vec::new(), vec![(pid + 1, "opencode")])),
         ];
         for (what, caller) in shells {
             acknowledge_shown(&cs, &shown, &cwd, caller, &mut HashSet::new(), 10_000_000);
             assert_eq!(seen(), 0, "{what}: acknowledged nothing as the engineer");
         }
-        acknowledge_shown(&cs, &shown, &cwd, shell(Vec::new(), vec![(pid + 1, "opencode")]), &mut HashSet::new(), 10_000_000);
-        assert_eq!(seen(), 1, "a terminal (no drone of its pid): the engineer's");
+        acknowledge_shown(&cs, &shown, &cwd, shell(Vec::new(), Vec::new()), &mut HashSet::new(), 10_000_000);
+        assert_eq!(seen(), 1, "a terminal: the engineer's");
         let _ = std::fs::remove_dir_all(&base);
     }
 
