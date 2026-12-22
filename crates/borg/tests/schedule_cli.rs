@@ -453,7 +453,9 @@ fn a_worktree_shares_exact_relative_argv_but_clones_directories_and_args_are_col
         assert_eq!(samples(dir, &[]), 0, "{dir}");
     }
     assert_eq!(samples("work/sub", &["--help"]), 0);
-    let raw = b.0.join(OsString::from_vec(vec![0xfd, b'G']));
+    // macOS refuses a file name that is not UTF-8.
+    let name = if cfg!(target_os = "linux") { vec![0xfd, b'G'] } else { b"raw".to_vec() };
+    let raw = b.0.join(OsString::from_vec(name));
     fs::create_dir(&raw).unwrap();
     git(&raw, &["init", "-q"]);
     git(&raw, &["commit", "-qm", "base", "--allow-empty"]);
