@@ -418,12 +418,13 @@ pub fn write_note(repo: &Path, e: &Excerpt) -> Result<(), NotesError> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(NotesError::Notes)?;
-    child.stdin.take().ok_or(NotesError::NoStdin)?.write_all(e.note().as_bytes()).map_err(NotesError::Notes)?;
+    // A git that refuses early breaks the pipe: its stderr says why, so it goes before the write's error.
+    let written = child.stdin.take().ok_or(NotesError::NoStdin)?.write_all(e.note().as_bytes());
     let out = child.wait_with_output().map_err(NotesError::Notes)?;
     if !out.status.success() {
         return Err(NotesError::NotesAdd { commit: e.commit.as_str().into(), stderr: String::from_utf8_lossy(&out.stderr).trim().into() });
     }
-    Ok(())
+    written.map_err(NotesError::Notes)
 }
 
 /// What one run did.
@@ -771,10 +772,13 @@ mod tests {
     fn a_note_git_refuses_is_an_error_with_its_stderr() {
         let dir = std::env::temp_dir().join(format!("borg-notes-refused-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Excerpt { commit: "0123456789abcdef0123456789abcdef01234567".into(), ..Excerpt::default() };
-        let err = write_note(&dir, &e).unwrap_err();
-        assert!(matches!(err, NotesError::NotesAdd { .. }), "{err:?}");
-        assert!(err.to_string().starts_with("git notes add 0123456789abcdef0123456789abcdef01234567: "), "{err}");
+        // Past the pipe's buffer the write always meets a git that has gone; a short note only sometimes.
+        for proposal in [String::new(), "x".repeat(1 << 20)] {
+            let e = Excerpt { commit: "0123456789abcdef0123456789abcdef01234567".into(), proposal, ..Excerpt::default() };
+            let err = write_note(&dir, &e).unwrap_err();
+            assert!(matches!(err, NotesError::NotesAdd { .. }), "{err:?}");
+            assert!(err.to_string().starts_with("git notes add 0123456789abcdef0123456789abcdef01234567: "), "{err}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
