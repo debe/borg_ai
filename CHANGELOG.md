@@ -3,7 +3,7 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
-## 0.17.0 (unreleased)
+## 0.17.0 (2026-12-22)
 
 Sessions on one machine can share its CPUs and memory, and you choose what Borg automates. After the
 upgrade reload running harnesses. Nothing else to do: messaging and learning stay on, scheduling is off.
