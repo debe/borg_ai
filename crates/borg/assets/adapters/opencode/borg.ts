@@ -74,7 +74,9 @@
 // The module has a single default export: opencode 1 calls every exported function as a plugin.
 
 import { spawn } from "node:child_process"
-import { appendFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs"
+import { dirname } from "node:path"
 import type { Plugin, PluginModule } from "@opencode-ai/plugin"
 
 /** What each call waits for borg's answer (ms), and how much of a shell call's output borg gets. */
@@ -393,9 +395,39 @@ type Session = {
   stream?: ReturnType<typeof spawn> // its waiter, `borg listen --stream`, while the session listens
   busy: boolean // a turn runs: from a prompt or tool call to its stop (also a halted one)
   owner: number // bumped by each mark of busy: a failed send frees only the mark it made (`occupy`)
-  wakes: { text: string; ids: string[] }[] // the waiter's wakes not sent yet, with their messages' ids: sent once idle
+  wakes: Wake[] // the waiter's wakes not sent yet, with their messages' ids: sent once idle
   handed: Set<string> // ids of the messages the turn's contexts handed the model (`shown`), the newest HANDED: emptied once idle
   waking?: Waking // the wake sent in and not yet answered to its waiter (`flush`)
+}
+
+type Wake = { text: string; ids: string[]; policy_sha256?: string }
+
+/** The policy's exact bytes, without blocking on a non-file. A dangling symlink is not absence. */
+function policyStamp(): string | null {
+  const home = process.env.HOME
+  if (!home) return "missing"
+  const path = `${home}/.config/borg/evolution.json`
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
+    try {
+      return fstatSync(fd).isFile() ? createHash("sha256").update(readFileSync(fd)).digest("hex") : null
+    } finally {
+      closeSync(fd)
+    }
+  } catch (e) {
+    if (!(e instanceof Error && "code" in e && e.code === "ENOENT")) return null
+  }
+  try {
+    for (let at = path; at !== dirname(at); at = dirname(at)) {
+      const entry = lstatSync(at, { throwIfNoEntry: false })
+      if (!entry) continue
+      if (at === path) return null
+      return (entry.isSymbolicLink() ? statSync(at) : entry).isDirectory() ? "missing" : null
+    }
+    return "missing"
+  } catch {
+    return null
+  }
 }
 
 /** A wake sent into the session: its ids, and whether its waiter was answered (once, `answered`). */
@@ -501,7 +533,12 @@ function drones(io: Io) {
    *  with a message they left, or that names none (an older waiter's), keeps waiting. */
   const drop = (id: string, s: Session) => {
     const held = s.wakes.length
-    s.wakes = s.wakes.filter((w) => !w.ids.length || !w.ids.every((i) => s.handed.has(i)))
+    s.wakes = s.wakes.filter((w) => {
+      if (!w.ids.length || !w.ids.every((i) => s.handed.has(i))) return true
+      // Hooks delivered all the ids. Settle the wake without starting another turn.
+      answerWake(s.stream, "sent", w.ids)
+      return false
+    })
     if (s.wakes.length < held) note(`${id}: ${held - s.wakes.length} held wake(s) dropped, the turn showed their messages`)
   }
 
@@ -683,14 +720,22 @@ function drones(io: Io) {
         try {
           const v = JSON.parse(line)
           if (typeof v?.wake === "string" && v.wake.trim()) {
-            // An older waiter names neither: never taken as shown, nothing to answer.
+            // Older waiters may omit the ids and the policy stamp.
             const ids: string[] = Array.isArray(v.ids) ? v.ids.filter((i: unknown) => typeof i === "string") : []
-            s.wakes.push({ text: v.wake, ids })
+            const policy_sha256 = v.policy_sha256 === undefined ? undefined : typeof v.policy_sha256 === "string" ? v.policy_sha256 : ""
+            s.wakes.push({ text: v.wake, ids, policy_sha256 })
             note(`${id}: a wake${s.busy || s.stopping ? ", held while the turn runs" : ""}`)
             // The waiter may have taken its messages before a hook's claim of them landed, and that
             // hook's context reached the model before this line: such a wake is dropped as it comes.
             drop(id, s)
             flush(id)
+          } else if (typeof v?.cancel_policy === "string" && s.stream === child) {
+            // `flush` has already removed in-flight sends. Only held wakes can still be cancelled.
+            s.wakes = s.wakes.filter((w) => {
+              if (w.policy_sha256 !== v.cancel_policy) return true
+              answerWake(child, "failed", w.ids)
+              return false
+            })
           } else if (typeof v?.note === "string" || typeof v?.end === "string") note(`${id}: waiter: ${v.note ?? `ends: ${v.end}`}`)
         } catch {}
       }
@@ -729,7 +774,18 @@ function drones(io: Io) {
     // answered, so the waiter names none of them again.
     s.handed.clear()
     if (!s.wakes.length) return
-    const sent = s.wakes.splice(0)
+    let sent = s.wakes.splice(0)
+    // Legacy streams have no stamp: reload the harness after upgrading to protect those too.
+    if (sent.some((w) => w.policy_sha256 !== undefined)) {
+      const stamp = policyStamp()
+      sent = sent.filter((w) => {
+        if (w.policy_sha256 === undefined || w.policy_sha256 === stamp) return true
+        answerWake(s.stream, "failed", w.ids)
+        note(`${id}: policy changed or unavailable; its waiter wakes it again if enabled`)
+        return false
+      })
+    }
+    if (!sent.length) return
     const ids = sent.flatMap((w) => w.ids)
     const waking: Waking = { ids, answered: false }
     s.waking = waking

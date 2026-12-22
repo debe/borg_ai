@@ -87,7 +87,7 @@ struct Shown<'a> {
 /// `borg hook <name> display`, the batch on stdin: the answer on stdout, or nothing (module doc). A
 /// harness whose screen borg does not fold this way gets nothing.
 pub fn main(name: &str) {
-    if super::by_name(name).is_none_or(|h| h.caps().answer_fold != AnswerFold::DisplayHook) {
+    if super::by_name(name).is_none_or(|h| h.caps().answer_fold != AnswerFold::DisplayHook) || !crate::evolution::automatic().learning {
         return;
     }
     let mut raw = String::new();
@@ -114,10 +114,10 @@ fn run(raw: &str, dir: &dyn Fn(&str) -> Option<PathBuf>, now: SystemTime) -> Opt
     let show = if b.last {
         let _ = std::fs::remove_file(&file);
         sweep(&dir, now);
-        summed(kept, total)?
+        Cow::Owned(summed(kept, total)?)
     } else {
         write_count(&dir, &file, total).ok()?;
-        kept.into_owned()
+        kept
     };
     serde_json::to_string(&Answer { out: Shown { event: "MessageDisplay", content: &show } }).ok()
 }
@@ -128,17 +128,12 @@ fn run(raw: &str, dir: &dyn Fn(&str) -> Option<PathBuf>, now: SystemTime) -> Opt
 fn strip(delta: &str, last: bool) -> (Cow<'_, str>, Tally) {
     let (mut kept, mut tally, mut at): (Option<String>, Tally, usize) = (None, Tally::default(), 0);
     for piece in delta.split_inclusive('\n') {
-        match fold::tally(piece).filter(|_| last || piece.ends_with('\n')) {
-            Some(t) => {
-                // The first declaration: the lines before it are copied once, the ones after as they come.
-                kept.get_or_insert_with(|| delta.get(..at).unwrap_or_default().to_string());
-                tally = tally.plus(t);
-            }
-            None => {
-                if let Some(k) = kept.as_mut() {
-                    k.push_str(piece);
-                }
-            }
+        if let Some(t) = fold::tally(piece).filter(|_| last || piece.ends_with('\n')) {
+            // `at` is the start of this piece, hence a character boundary.
+            kept.get_or_insert_with(|| delta[..at].to_owned());
+            tally = tally.plus(t);
+        } else if let Some(k) = &mut kept {
+            k.push_str(piece);
         }
         at += piece.len();
     }
@@ -189,7 +184,7 @@ fn read_count(file: &Path) -> Tally {
 /// Replaces `file` (in `dir`) with `t`, atomically: a reader sees the old count or the new one.
 fn write_count(dir: &Path, file: &Path, t: Tally) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     std::fs::write(&tmp, format!("{} {}", t.answered, t.applies))?;
     std::fs::rename(&tmp, file).inspect_err(|_| {

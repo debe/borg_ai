@@ -917,7 +917,7 @@ mod tests {
         assert_eq!(events(&view("c", &home, Share::Local, None, now)), 1);
         assert_eq!(builds(&home), 1, "unchanged files: the events held");
         let ev = serde_json::json!({"session_id": "s1", "cwd": "/work/r"});
-        borg::presence::touch(&home, "c", "claude", "prompt", &ev, now).unwrap();
+        borg::presence::touch((&home, "c"), ("claude", "prompt"), &ev, now, borg::evolution::Features::default()).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&view("c", &home, Share::Local, None, now)).unwrap();
         assert_eq!((builds(&home), body["drones"].as_array().map(Vec::len)), (1, Some(1)), "a drone alone: {body}");
         std::fs::write(msg::path(&home), tell("one", now - 1000) + "\n" + &tell("two", now - 500) + "\n").unwrap();

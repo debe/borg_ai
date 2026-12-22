@@ -2,12 +2,11 @@
 //! command, the vector model and indexes, the wiring, an optional import. Only a failed write is an
 //! error; a mesh or vector step that fails is a WARN with its fix in the summary, never the end of setup.
 
-use std::path::{Path, PathBuf};
-
-use crate::collective::{self, Route};
+use crate::collective;
+use crate::evolution::EvolutionError;
+use crate::install::selection::Review;
 use crate::install::{self, Change};
 use crate::learn;
-use crate::vectors::model::{built_with, enabled, model_dir, model_present};
 
 use super::collectives::Mesh;
 use super::prompt::Prompt;
@@ -39,15 +38,16 @@ fn run_mesh(args: &[String], warns: &mut Vec<String>) -> bool {
 /// The team's mesh command; whether it finished. Its admin may print a first invite right away, unless
 /// the collective's relay is `disabled`: an invite then needs the mesh daemon running first
 /// (`direct_note`; `services`: setup's services step starts it).
-pub fn mesh(m: &Mesh, services: bool, ask: &mut Prompt, warns: &mut Vec<String>) -> bool {
+pub fn mesh(m: &Mesh, services: bool, ask: &mut Prompt, warns: &mut Vec<String>, review: &Review) -> Result<bool, EvolutionError> {
     let ok = run_mesh(&m.args(), warns);
-    let Mesh::Init(name) = m else { return ok };
+    let Mesh::Init(name) = m else { return Ok(ok) };
     if ok && direct_only(name) {
         println!("{}", direct_note(name, services));
     } else if ok && ask.yes_no("Print an invite ticket for a teammate now?", false) {
+        drop(review.batch()?);
         run_mesh(&["invite".into(), "--collective".into(), name.clone()], warns);
     }
-    ok
+    Ok(ok)
 }
 
 /// Why a founded collective with relays disabled gets no invite yet, and what comes first: with the
@@ -75,68 +75,6 @@ pub fn done(m: &Mesh) -> bool {
     matches!(m, Mesh::Init(name) if collective::store(&learn::home(), name).join("mesh/membership.json").is_file())
 }
 
-/// The vector model, then an index for every store with lessons but none current. On by default:
-/// skipped only by `--no-vectors`, `BORG_VECTORS=off` or a lean build (doctor names those).
-pub fn vectors(no_vectors: bool, ask: &mut Prompt, warns: &mut Vec<String>) {
-    if no_vectors {
-        println!("vectors: skipped (--no-vectors); `borg vectors --fetch` turns vector recall on later");
-        return;
-    }
-    if !enabled() {
-        return;
-    }
-    let model = model_dir();
-    if !model_present(&model) && !fetch(ask) {
-        // `borg doctor` names the missing model below; only the proxy hint is setup's.
-        println!("vectors: the model was not fetched; behind a proxy: BORG_VECTOR_URL=<mirror> borg vectors --fetch");
-        return;
-    }
-    for lessons in unindexed(&model) {
-        let p = lessons.display().to_string();
-        if crate::vectors::main(&["--rebuild", "--store", &p]) != 0 {
-            warns.push(format!("vectors: no index for {p}: `borg vectors --rebuild --store {p}`"));
-        }
-    }
-}
-
-/// What the vector step will do, for the plan shown before the confirmation; None for nothing.
-#[must_use]
-pub fn vectors_plan(no_vectors: bool) -> Option<String> {
-    let model = model_dir();
-    if no_vectors || !enabled() {
-        None
-    } else if !model_present(&model) {
-        Some(format!("download the vector model (~490 MB, once, into {}) and index the stores' lessons", model.display()))
-    } else {
-        (!unindexed(&model).is_empty()).then(|| "index the stores' lessons for vector recall".into())
-    }
-}
-
-/// Fetches the model; after a failure, asks once for a mirror (`BORG_VECTOR_URL`) and retries with it.
-fn fetch(ask: &mut Prompt) -> bool {
-    if crate::vectors::main(&["--fetch"]) == 0 {
-        return true;
-    }
-    let mirror = ask.line("The model download failed. A mirror URL (BORG_VECTOR_URL, e.g. behind a proxy), or - to skip", "-");
-    if mirror == "-" {
-        return false;
-    }
-    crate::vectors::fetch(Some(&mirror)) == 0
-}
-
-/// The lessons files of the configured stores whose index is missing or another model's.
-fn unindexed(model: &Path) -> Vec<PathBuf> {
-    let cfg = collective::load().ok().flatten();
-    install::collectives(cfg.as_ref(), &learn::home())
-        .into_iter()
-        .filter_map(|r| match r {
-            Route::Collective { home, .. } => Some(home.join("lessons.jsonl")),
-            Route::Off => None,
-        })
-        .filter(|l| l.is_file() && built_with(l, model) != Some(true))
-        .collect()
-}
-
 /// Writes each harness's changes (`install::write`: each file planned again right before its write,
 /// reported as such when it changed since the plan, then the directories it emptied tidied as `borg install`
 /// tidies them); 1 if any failed.
@@ -152,11 +90,13 @@ pub fn wire(wiring: &[super::Wire], t: &install::Targets, stamp: &str) -> i32 {
 const IMPORT_LIMIT: &str = "50";
 
 /// Offers to import corrections from past sessions (model calls, so never under `--yes`).
-pub fn import(ask: &mut Prompt) {
+pub fn import(ask: &mut Prompt, review: &Review) -> Result<(), EvolutionError> {
     let question = format!("Import corrections from your past sessions now (borg assimilate --apply --limit {IMPORT_LIMIT}; model calls)?");
     if ask.yes_no(&question, false) {
+        drop(review.batch()?);
         crate::assimilate::main(&["--apply", "--limit", IMPORT_LIMIT], &learn::ask_claude);
     }
+    Ok(())
 }
 
 #[cfg(test)]

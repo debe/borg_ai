@@ -424,6 +424,10 @@ dependencies = [
  "criterion",
  "half",
  "libc",
+ "libpetri-core",
+ "libpetri-event",
+ "libpetri-runtime",
+ "libpetri-verification",
  "memchr",
  "memmap2",
  "regex",
@@ -2351,6 +2355,61 @@ name = "libc"
 version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
+
+[[package]]
+name = "libpetri-core"
+version = "12.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6cd506290a1d12d1bd99315f15527794e9bea26de5b8814619e5bdc970e4d35"
+dependencies = [
+ "libpetri-event",
+]
+
+[[package]]
+name = "libpetri-docgen"
+version = "12.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5386f1dc09d14e3935885f41f56dc32498329880582f687fce6d7fac421d9641"
+dependencies = [
+ "libpetri-core",
+ "libpetri-export",
+]
+
+[[package]]
+name = "libpetri-event"
+version = "12.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f34be74857aa9ad7f3c4b264f3258875f3a613aac7e1d262429b12090cc0064c"
+
+[[package]]
+name = "libpetri-export"
+version = "12.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a77849b6497cbf1a9ed9e67fb42325a68e6a6079b22bb4a34fc133eb80a9de"
+dependencies = [
+ "libpetri-core",
+]
+
+[[package]]
+name = "libpetri-runtime"
+version = "12.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c720b8e1af7cfef2848b948e639a29804273935cf7031b6b5e1ff6cca2bb288"
+dependencies = [
+ "libpetri-core",
+ "libpetri-docgen",
+ "libpetri-event",
+]
+
+[[package]]
+name = "libpetri-verification"
+version = "12.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9acdb3edb3d1866aba8d41e76a362c49786564a8f422a0636dd876e62012a799"
+dependencies = [
+ "libpetri-core",
+ "libpetri-docgen",
+]
 
 [[package]]
 name = "libredox"

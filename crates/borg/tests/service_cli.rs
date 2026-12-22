@@ -205,6 +205,39 @@ fn install_takes_over_a_hand_written_unit_then_does_nothing_and_restarts_on_anot
 }
 
 #[test]
+fn restart_uses_installed_units_even_without_a_collective_config() {
+    if !supported() {
+        return;
+    }
+    let root = machine("restart-installed");
+    let (dir, mesh, web) = units(&root);
+    assert_eq!(borg(&root, &["service", "install"]).status.code(), Some(0));
+    changes(&root);
+    let web_bytes = std::fs::read(dir.join(web)).unwrap();
+    std::fs::write(dir.join(mesh), "engineer's unit").unwrap();
+    std::fs::write(root.join("collectives.json"), "{").unwrap();
+    std::fs::write(root.join("store/services.json"), r#"{"version":"0.0.1","off":false}"#).unwrap();
+    // Starting the existing (now stopped) web service does not install or take over any unit.
+    let stopped = if LAUNCHD { "borg.web.loaded".into() } else { format!("{web}.active") };
+    let state = root.join("state").join(stopped);
+    std::fs::remove_file(&state).unwrap();
+    let out = borg(&root, &["service", "restart"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let did = changes(&root);
+    if LAUNCHD {
+        assert!(matches!(did.as_slice(), [line] if line.starts_with("launchctl bootstrap gui/") && line.ends_with(web)), "{did:?}");
+    } else {
+        assert_eq!(did, ["systemctl --user restart borg-web.service"]);
+    }
+    assert!(state.is_file(), "the installed web service is running again");
+    assert_eq!(std::fs::read(dir.join(web)).unwrap(), web_bytes);
+    assert_eq!(std::fs::read_to_string(dir.join(mesh)).unwrap(), "engineer's unit");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(record(&root), serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"off":false}));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn remove_stays_off_through_install_apply_until_service_install() {
     if !supported() {
         return;

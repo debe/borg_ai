@@ -13,11 +13,13 @@
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use borg_trace::fingerprint::bash_read_paths;
 use serde_json::{Value, json};
 
+use crate::evolution::{self, Features};
 use crate::harness::{self, Harness};
 use crate::learn::learning;
 use crate::{collective, conscience, learn, live, outcome, predict, prefilter};
@@ -1075,9 +1077,9 @@ fn judge_line(call: usize, pending: &[predict::Pending], resolved: &[predict::Ju
 /// after its holder stops. Nothing runs, and nothing is written, without learning (`BORG_LEARN=off`),
 /// without a runner for the consequence model (`BORG_PREDICT_MODEL=off`, none installed), or with
 /// nothing open. Returns how many lessons it judged.
+#[must_use]
 pub fn judge_session(session: &str) -> usize {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    if !learning() {
+    if !learning() || !evolution::learning_allowed() {
         return 0;
     }
     let ctx = state_file(session);
@@ -1089,123 +1091,190 @@ pub fn judge_session(session: &str) -> usize {
     if crate::runner::choose(Some(&model)).is_empty() {
         return 0;
     }
-    // A stop, or an earlier pass of this session (a resumed session's end), judges the same lessons:
-    // wait for it while it holds the lock. A pass renews it before each call, so it may hold it longer
-    // than one wait; a holder that stops renewing lets it go stale within one.
     let wait = u64::try_from(live::stale_ms()).unwrap_or(u64::MAX);
-    while live::wait_free(&ctx, wait) == live::Lock::Held {}
+    if !wait_to_write(&ctx, wait, evolution::learning_allowed) {
+        return 0;
+    }
     let Some(guard) = live::acquire(&ctx, learn::now_ms()) else { return 0 };
-    let guard = std::sync::Mutex::new(guard);
-    // The erases as they stood before the session was read (forget.rs): one since then, begun or
-    // finished, changes them (`fresh`).
+    // Snapshot erases before reading state. Each worker refreshes the evidence after a newer erase.
     let home = learn::home();
     let read_after = crate::forget::Erased::current(&home);
     let state = std::fs::read_to_string(&ctx).unwrap_or_default();
     let (all, withheld) = loaded(session);
     let judged = judged(&all, withheld);
-    let dir = ctx.parent().unwrap_or(std::path::Path::new("."));
+    let dir = ctx.parent().unwrap_or(Path::new("."));
     let last = crate::notes::proposal(dir, session);
     let check = crate::select::check_id(session, "end", learn::now_ms(), std::process::id());
     let judging = pending(session, &state, &judged, &last, When::End, &check);
-    let pend = &judging.pending;
-    if pend.is_empty() {
+    let pending = &judging.pending;
+    if pending.is_empty() {
         return 0;
     }
     let label = judge_model(&model);
-    // The store's judge cost lines are beside the session's: its .cost file is in the same directory.
+    // The store's judge cost lines are beside the session's, in the same directory.
     let budget = end_budget(dir, &label, &check);
     let cut = Cut::from_env();
-    let looked = Looked::new(&home, &ctx, session, pend, budget.chars, read_after, &state);
-    let groups = batches(pend, budget.chars);
-    let (next, failures, answers, lost) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
-    let repo = where_repo(session);
-    let n = groups.len();
-    let draw = budget.draw.map_or(String::new(), |(psi, explored)| format!(" psi={psi:.4} explore={}", u8::from(explored)));
-    // The judge's call numbering counts every answered model call of the session: the checks', then these
-    // in the order they answer (`batch=` names each one's place).
-    let mut call = state.lines().filter(|l| l.starts_with("#borg-predict-cost")).count();
-    let mut done = 0;
-    let mut asked = vec![false; n];
-    // Each batch as sent (its lessons an erase took left out) and its call; None: not asked.
-    type Sent<'p, 'c> = (usize, Cow<'p, [predict::Pending<'c>]>, Option<Batch>);
-    let (tx, rx) = std::sync::mpsc::channel::<Sent>();
-    // The store this pass runs in (learn.rs `judge_in`): each worker reads the session's files there too.
-    let store = learn::entered();
-    std::thread::scope(|s| {
-        for _ in 0..crate::runner::JOBS.min(n) {
-            let (tx, store) = (tx.clone(), store.clone());
-            let (groups, next, failures, answers, lost, guard, looked, model) = (&groups, &next, &failures, &answers, &lost, &guard, &looked, &model);
-            s.spawn(move || {
-                // In the pass's store (learn.rs `judge_in`), as the pass itself.
-                let _in_store = learn::enter(store);
-                while !lost.load(Ordering::SeqCst) && (answers.load(Ordering::SeqCst) > 0 || failures.load(Ordering::SeqCst) < crate::runner::MAX_FAILURES) {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(range) = groups.get(i) else { break };
-                    // Taken over: another holds the session now. Not written (I/O): still ours, ask on.
-                    if guard.lock().map_or(true, |mut g| g.renew(learn::now_ms()) == live::Renewal::Lost) {
-                        lost.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    let all = &pend[range.clone()];
-                    // A lesson an erase took since `pend` was read is not sent (`Looked`); a batch left
-                    // with none is not asked.
-                    let sent = looked.fresh().map(|(erased, sources)| {
-                        let kept = unerased(all, &erased);
-                        let b = (!kept.is_empty()).then(|| ask_batch(&kept, &sources, budget.chars, cut, model));
-                        (kept, b)
-                    });
-                    let (kept, b) = sent.unwrap_or((Cow::Borrowed(all), None));
-                    if let Some(b) = &b {
-                        (if b.pred.is_some() { answers } else { failures }).fetch_add(1, Ordering::SeqCst);
-                    }
-                    if tx.send((i, kept, b)).is_err() {
-                        break;
-                    }
+    let pass = JudgePass {
+        looked: Looked::new(&home, &ctx, session, pending, budget.chars, read_after, &state),
+        groups: batches(pending, budget.chars),
+        guard: Mutex::new(guard),
+        model: &model,
+        cut,
+        next: AtomicUsize::new(0),
+        failures: AtomicUsize::new(0),
+        answers: AtomicUsize::new(0),
+        lost: AtomicBool::new(false),
+    };
+    let mut writer = JudgeWriter::new(session, &state, label, budget, cut);
+    pass.run(&mut writer)
+}
+
+/// Wait while a holder keeps renewing the session lock, without starting another wait when disabled.
+fn wait_to_write(ctx: &Path, wait: u64, allowed: impl Fn() -> bool) -> bool {
+    while allowed() && live::wait_free(ctx, wait) == live::Lock::Held {}
+    allowed()
+}
+
+/// Each batch as sent (erased lessons left out) and its call; no call when the batch was not asked.
+type Sent<'a, 'p> = (usize, Cow<'a, [predict::Pending<'p>]>, Option<Batch>);
+
+struct JudgePass<'a, 'p> {
+    looked: Looked<'a, 'p>,
+    groups: Vec<std::ops::Range<usize>>,
+    guard: Mutex<live::Guard>,
+    model: &'a str,
+    cut: Cut,
+    next: AtomicUsize,
+    failures: AtomicUsize,
+    answers: AtomicUsize,
+    lost: AtomicBool,
+}
+
+impl<'a, 'p> JudgePass<'a, 'p> {
+    fn run(&self, writer: &mut JudgeWriter<'_>) -> usize {
+        let count = self.groups.len();
+        let mut asked = vec![false; count];
+        let (tx, rx) = mpsc::channel::<Sent<'a, 'p>>();
+        // Each worker reads the session in the store this pass entered (`learn::judge_in`).
+        let store = learn::entered();
+        let done = std::thread::scope(|scope| {
+            for _ in 0..crate::runner::JOBS.min(count) {
+                let (tx, store) = (tx.clone(), store.clone());
+                scope.spawn(move || {
+                    let _in_store = learn::enter(store);
+                    self.ask(&tx);
+                });
+            }
+            drop(tx);
+            // One writer records each batch as it returns, while the other calls still run.
+            let mut done = 0;
+            for (index, batch, answer) in rx {
+                if !evolution::learning_allowed() {
+                    self.lost.store(true, Ordering::SeqCst);
+                    break;
                 }
-            });
+                asked[index] = true;
+                done += writer.record(index, count, &batch, answer.as_ref());
+            }
+            done
+        });
+        // A lost lock leaves unasked lessons open for its next holder, not marked failed.
+        if !self.lost.load(Ordering::SeqCst) && evolution::learning_allowed() {
+            let unasked = self
+                .groups
+                .iter()
+                .zip(&asked)
+                .filter(|(_, asked)| !**asked)
+                .flat_map(|(range, _)| self.looked.pending[range.clone()].iter().map(|p| p.lesson.id.clone()))
+                .collect::<Vec<_>>();
+            note_unjudged(writer.session, &unasked, "failed");
         }
-        drop(tx);
-        // One writer: each batch records here as its call returns, while the others still run.
-        for (i, batch, b) in rx {
-            asked[i] = true;
-            let ids: Vec<String> = batch.iter().map(|p| p.lesson.id.clone()).collect();
-            let Some(b) = b else {
-                // Not asked: every lesson of it erased meanwhile (none left), or the session's work not
-                // read again past an erase (the fence refused). No try, as a failed call.
-                note_unjudged(session, &ids, "failed");
-                continue;
-            };
-            let batch = &*batch;
-            crate::stats::count(&learn::home(), crate::stats::MODEL_CALL, session, |ev| {
-                ev.why = "judge".into();
-                ev.repo = repo.clone();
-                ev.n = batch.len() as u64;
-                ev.usd = b.pred.as_ref().map_or(0.0, |p| p.cost);
-                ev.dur_ms = b.ms;
-                if b.pred.is_none() {
-                    ev.text = "no answer".into();
-                }
-            });
-            let fields = format!(" batch={}/{n} budget={}{draw} cut={}", i + 1, budget.chars, if b.cut { cut.word() } else { "none" });
-            let Some(pred) = b.pred else {
-                // Sent and not answered: the judge's effective length counts it (judge_length.rs).
-                log_cost(session, &format!("judge-failed pending={} chars={} model={label} at={}{fields}", batch.len(), b.chars, outcome::AT_END));
-                note_unjudged(session, &ids, "failed");
-                continue;
-            };
-            call += 1;
-            record_verdicts(session, &repo, outcome::AT_END, batch, &pred, &Logged { call, chars: b.chars, model: label.clone(), fields });
-            append(session, &format!("{END_JUDGED}{}", ids.join(",")));
-            done += ids.len();
-        }
-    });
-    // Not asked: the judge was unavailable (failed, no try), or the lock was lost (open for its holder).
-    if !lost.load(Ordering::SeqCst) {
-        let unasked: Vec<String> =
-            groups.iter().zip(&asked).filter(|(_, a)| !**a).flat_map(|(r, _)| pend[r.clone()].iter().map(|p| p.lesson.id.clone())).collect();
-        note_unjudged(session, &unasked, "failed");
+        done
     }
-    done
+
+    fn ask(&self, tx: &mpsc::Sender<Sent<'a, 'p>>) {
+        let pending = self.looked.pending;
+        while !self.lost.load(Ordering::SeqCst)
+            && (self.answers.load(Ordering::SeqCst) > 0 || self.failures.load(Ordering::SeqCst) < crate::runner::MAX_FAILURES)
+        {
+            let index = self.next.fetch_add(1, Ordering::SeqCst);
+            let Some(range) = self.groups.get(index) else { break };
+            // Not written (I/O): still ours, ask on. Taken over: another holds the session.
+            if self.guard.lock().map_or(true, |mut g| g.renew(learn::now_ms()) == live::Renewal::Lost) {
+                self.lost.store(true, Ordering::SeqCst);
+                break;
+            }
+            let (kept, answer) = self.ask_fresh(&pending[range.clone()]);
+            if let Some(answer) = &answer {
+                (if answer.pred.is_some() { &self.answers } else { &self.failures }).fetch_add(1, Ordering::SeqCst);
+            }
+            if tx.send((index, kept, answer)).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn ask_fresh(&self, all: &'a [predict::Pending<'p>]) -> (Cow<'a, [predict::Pending<'p>]>, Option<Batch>) {
+        let Some((erased, sources)) = self.looked.fresh() else { return (Cow::Borrowed(all), None) };
+        let kept = unerased(all, &erased);
+        let answer = (!kept.is_empty() && evolution::learning_allowed()).then(|| ask_batch(&kept, &sources, self.looked.chars, self.cut, self.model));
+        (kept, answer)
+    }
+}
+
+struct JudgeWriter<'a> {
+    session: &'a str,
+    repo: String,
+    label: String,
+    budget: usize,
+    draw: String,
+    call: usize,
+    cut: Cut,
+}
+
+impl<'a> JudgeWriter<'a> {
+    fn new(session: &'a str, state: &str, label: String, budget: EndBudget, cut: Cut) -> Self {
+        let repo = where_repo(session);
+        let draw = budget.draw.map_or(String::new(), |(psi, explored)| format!(" psi={psi:.4} explore={}", u8::from(explored)));
+        // Continue the checks' numbering, then count end batches in answer order.
+        let call = state.lines().filter(|l| l.starts_with("#borg-predict-cost")).count();
+        Self { session, repo, label, budget: budget.chars, draw, call, cut }
+    }
+
+    fn record(&mut self, index: usize, count: usize, batch: &[predict::Pending], answer: Option<&Batch>) -> usize {
+        let ids: Vec<String> = batch.iter().map(|p| p.lesson.id.clone()).collect();
+        let Some(answer) = answer else {
+            // No call: every lesson erased or the evidence could not be reread past an erase.
+            note_unjudged(self.session, &ids, "failed");
+            return 0;
+        };
+        self.count_call(batch.len(), answer);
+        let fields = format!(" batch={}/{count} budget={}{} cut={}", index + 1, self.budget, self.draw, if answer.cut { self.cut.word() } else { "none" });
+        let Some(pred) = &answer.pred else {
+            // Sent and unanswered: the judge's effective length counts it (`judge_length`).
+            log_cost(self.session, &format!("judge-failed pending={} chars={} model={} at={}{fields}", batch.len(), answer.chars, self.label, outcome::AT_END));
+            note_unjudged(self.session, &ids, "failed");
+            return 0;
+        };
+        self.call += 1;
+        let logged = Logged { call: self.call, chars: answer.chars, model: self.label.clone(), fields };
+        record_verdicts(self.session, &self.repo, outcome::AT_END, batch, pred, &logged);
+        append(self.session, &format!("{END_JUDGED}{}", ids.join(",")));
+        ids.len()
+    }
+
+    fn count_call(&self, count: usize, answer: &Batch) {
+        crate::stats::count(&learn::home(), crate::stats::MODEL_CALL, self.session, |ev| {
+            ev.why = "judge".into();
+            ev.repo.clone_from(&self.repo);
+            ev.n = count as u64;
+            ev.usd = answer.pred.as_ref().map_or(0.0, |p| p.cost);
+            ev.dur_ms = answer.ms;
+            if answer.pred.is_none() {
+                ev.text = "no answer".into();
+            }
+        });
+    }
 }
 
 /// The session-end judge's look at the erases before each call (forget.rs; two stats when they are
@@ -2332,23 +2401,27 @@ fn queen_ask(h: &dyn Harness, session: &str, cwd: &str) -> Option<String> {
 
 /// The free context of a prompt or touch: waiting graded lessons first, then an early delivery.
 fn free_context(h: &dyn Harness, hook_event: &str, session: &str, input: &Value, text: &str) -> Option<Value> {
-    free_context_with(h, hook_event, session, input, text, None)
+    free_context_with(&SoFar::new(h, input), hook_event, session, text, None)
 }
 
 /// `free_context` plus `extra` (a queen question) last.
 /// The answer names the detached checks' asks it delivered in `"shown_ids"` (`lesson_wake_id`), as it
 /// names the messages it shows (msg.rs `deliver`): an adapter drops a wake it holds for them
 /// (listen.rs), and `harness::for_harness` strips the key where no adapter reads it.
-fn free_context_with(h: &dyn Harness, hook_event: &str, session: &str, input: &Value, text: &str, extra: Option<String>) -> Option<Value> {
-    let so_far = SoFar::new(h, input);
+fn free_context_with(so_far: &SoFar<'_>, hook_event: &str, session: &str, text: &str, extra: Option<String>) -> Option<Value> {
+    let input = so_far.input;
     let parts: Vec<String> =
-        [queued(&so_far, hook_event, session, input), early(h, &so_far, hook_event, session, input, text), extra].into_iter().flatten().collect();
-    let mut out = (!parts.is_empty()).then(|| json!({"hookSpecificOutput": {"hookEventName": hook_event, "additionalContext": parts.join("\n\n")}}))?;
+        [queued(so_far, hook_event, session, input), early(so_far.h, so_far, hook_event, session, input, text), extra].into_iter().flatten().collect();
+    let mut out = event_context(hook_event, &parts)?;
     let late = so_far.late.take();
     if !late.is_empty() {
         out["shown_ids"] = json!(late);
     }
     Some(out)
+}
+
+fn event_context(event: &str, parts: &[String]) -> Option<Value> {
+    (!parts.is_empty()).then(|| json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": parts.join("\n\n")}}))
 }
 
 /// What one model check of the work decided (`check`).
@@ -3264,10 +3337,9 @@ fn graded_outcome(
 
 /// One hook event, canonical already (harness `normalise`), for the drone `h` runs: what borg answers
 /// (Claude-shaped), or None. One function per event.
-pub fn dispatch(h: &dyn Harness, event: &str, input: &Value) -> Option<Value> {
+fn dispatch(h: &dyn Harness, event: &str, input: &Value) -> Option<Value> {
     let session = input.get("session_id").and_then(Value::as_str).unwrap_or("unknown");
     match event {
-        "prompt" => on_prompt(h, session, input),
         "post_tool_failure" => {
             capture_test(session, input, true);
             if h.caps().deny_capture {
@@ -3288,43 +3360,59 @@ pub fn dispatch(h: &dyn Harness, event: &str, input: &Value) -> Option<Value> {
     }
 }
 
-fn on_prompt(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> {
+fn on_prompt(turn: &HookTurn<'_>, features: Features) -> Option<Value> {
+    let HookTurn { h, session, input, .. } = *turn;
     let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or_default();
-    append(session, prompt);
+    let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
+    if features.learning {
+        append(session, prompt);
+    }
+    // Where the session started, once: hand-offs use it too, without lesson capture.
+    crate::notes::remember_start(&crate::notes::state_dir(), session, cwd);
+    let capture = features.learning && learning();
+    let vetoed = (crate::veto::enabled() && (features.messaging || capture)).then(|| crate::veto::reason_in(prompt)).flatten();
+    if features.learning {
+        prompt_evidence(h, session, input, vetoed.as_deref());
+    }
+    let out = prompt_response(turn, prompt, cwd, features, vetoed.as_deref());
+    // A new turn's work starts, after a free delivery here took the last turn's as its evidence.
+    if features.learning && harness::transcript(h.caps(), input).is_none() {
+        let _ = crate::fence::write(&turn_file(session), "");
+    }
+    out
+}
+
+fn prompt_response(turn: &HookTurn<'_>, prompt: &str, cwd: &str, features: Features, vetoed: Option<&str>) -> Option<Value> {
+    let HookTurn { h, session, input, .. } = *turn;
+    // Shared release check, even where an adapter cannot use the prompt's answer.
+    let checked = crate::update::maybe_check(learn::now_ms());
+    if !h.caps().prompt_context || input.get("context") == Some(&Value::Bool(false)) {
+        return None;
+    }
+    let ask = features.learning.then(|| queen_ask(h, session, cwd)).flatten();
+    let notice = vetoed.filter(|_| features.messaging).map(crate::veto::render);
+    let update = crate::update::notice(checked.as_ref(), &learn::home(), &state_file(session).with_extension("update"));
+    let extra: Vec<String> = [ask, notice, update].into_iter().flatten().collect();
+    if features.learning {
+        free_context_with(&SoFar::new(h, input), "UserPromptSubmit", session, prompt, (!extra.is_empty()).then(|| extra.join("\n\n")))
+    } else {
+        event_context("UserPromptSubmit", &extra)
+    }
+}
+
+fn prompt_evidence(h: &dyn Harness, session: &str, input: &Value, vetoed: Option<&str>) {
+    let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or_default();
     if learning() {
-        // Where the session started, once: its commits later get reasoning notes (notes.rs).
-        crate::notes::remember_start(&crate::notes::state_dir(), session, input.get("cwd").and_then(Value::as_str).unwrap_or_default());
         crate::notes::mark(&crate::notes::state_dir(), session, "prompt");
     }
     // The engineer's own words, separately from the drone's touches (the queen's criterion 3).
     let _ = crate::fence::append(&prompts_file(session), format!("{prompt}\n").as_bytes());
-    // "borg no <reason>": the engineer's veto (veto.rs), never the session's task nor a correction.
-    let vetoed = (learning() && crate::veto::enabled()).then(|| crate::veto::reason_in(prompt)).flatten();
-    match &vetoed {
-        Some(reason) => veto(h, session, input, reason),
-        None => capture_prompt(h, session, input, prompt),
+    match vetoed {
+        Some(reason) if learning() => veto(h, session, input, reason),
+        _ => capture_prompt(h, session, input, prompt),
     }
     note_where(session, &repo_of(input.get("cwd").and_then(Value::as_str).unwrap_or_default()));
     let _ = crate::fence::write(&state_file(session).with_extension("lastprompt"), prompt);
-    // A newer borg (update.rs): the daily release check, started detached when `update.json` is stale
-    // (one read of it when fresh), and what the drone hears of it below.
-    let checked = crate::update::maybe_check(learn::now_ms());
-    // An adapter that will not wait for the answer (`"context": false`), or a harness whose model never
-    // sees a prompt's context, gets none: what is handed over here is marked delivered and would be lost.
-    let out = (h.caps().prompt_context && input.get("context") != Some(&Value::Bool(false))).then(|| {
-        let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
-        let ask = queen_ask(h, session, cwd);
-        // Once per session per state (`<session>.update`): a newer release, a member nothing syncs with,
-        // a member on a newer borg; the routed store's mesh/ is read only when it exists.
-        let update = crate::update::notice(checked.as_ref(), &learn::home(), &state_file(session).with_extension("update"));
-        let extra: Vec<String> = [ask, vetoed.as_deref().map(crate::veto::render), update].into_iter().flatten().collect();
-        free_context_with(h, "UserPromptSubmit", session, input, prompt, (!extra.is_empty()).then(|| extra.join("\n\n")))
-    });
-    // A new turn's work starts, after a free delivery here took the last turn's as its evidence.
-    if harness::transcript(h.caps(), input).is_none() {
-        let _ = crate::fence::write(&turn_file(session), "");
-    }
-    out.flatten()
 }
 
 /// A shell command that ran tests leaves `fail <ms>` or `pass <ms>` in `<state>/<session>.tests`: the
@@ -3371,10 +3459,12 @@ fn on_end(h: &dyn Harness, session: &str, input: &Value) {
     // Generalise this session's corrections in the background; never delay the drone. The notes job
     // starts it once its links are recorded, so learning sees their regret episodes.
     if !crate::notes::on_end(session, input)
+        && evolution::automatic().learning
         && let Ok(exe) = std::env::current_exe()
     {
         let _ = std::process::Command::new(exe)
             .args(["learn", "--session", session])
+            .env("BORG_AUTOMATIC_LEARN", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -3394,8 +3484,6 @@ fn on_post_tool(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> 
         session,
         &if tool == "Bash" { bash_read_paths(tool_input.get("command").and_then(Value::as_str).unwrap_or_default()).join(" ") } else { touch.clone() },
     );
-    // Where it wrote: an offer of this session hands off the repos it wrote in (handoff/).
-    crate::handoff::note_written(session, input);
     // BORG_STOP_GATE=edits: this turn changed something, so its Stop asks the model.
     if prefilter::edits_gate() && prefilter::changes(tool, tool_input) {
         let _ = crate::fence::append(&changes_file(session), format!("{tool}\n").as_bytes());
@@ -3415,7 +3503,9 @@ fn on_post_tool(h: &dyn Harness, session: &str, input: &Value) -> Option<Value> 
     // Context only where the harness's model reads it after a tool call; otherwise it waits for the next
     // prompt or the stop. Never at a subagent's tool call: its context goes to the subagent, so what the
     // queue hands over there would be recorded delivered to a drone that never saw it.
-    (h.caps().tool_context && !subagent(input)).then(|| free_context(h, "PostToolUse", session, input, &touch)).flatten()
+    (h.caps().tool_context && !subagent(input) && input.get("context") != Some(&Value::Bool(false)))
+        .then(|| free_context(h, "PostToolUse", session, input, &touch))
+        .flatten()
 }
 
 /// Whether the event is a subagent's (`agent_id`, as msg.rs `deliver` reads it): the session's id, but
@@ -3628,7 +3718,7 @@ fn queen_at_stop(h: &dyn Harness, session: &str, input: &Value) -> Option<Value>
 /// A stop the free gate (or an empty pool) skipped: `#borg-skip <why>`, its stat, the queen's question.
 fn skipped(h: &dyn Harness, session: &str, input: &Value, why: String) -> Option<Value> {
     append(session, &format!("#borg-skip {why}"));
-    stat(session, input, crate::stats::GATE_SKIP, |e| e.why.clone_from(&why));
+    stat(session, input, crate::stats::GATE_SKIP, |e| e.why = why);
     queen_at_stop(h, session, input)
 }
 
@@ -3656,90 +3746,124 @@ const LOCK_TRIES: usize = 3;
 /// judge (holding the lock at its start) keeps them. Nothing when the session ended before the call;
 /// what it did otherwise (`Checked`, written under the lock, with the session's check count).
 pub(crate) fn run_job(job: &crate::check_async::Job) -> Option<crate::check_async::Checked> {
+    if !evolution::automatic().learning {
+        return None;
+    }
     let session = job.session.as_str();
     let input = json!({"session_id": session, "cwd": job.cwd});
     if gone(session, job.offset) {
         crate::check_async::not_run(job, crate::check_async::WHY_GONE);
         return None;
     }
-    let ctx = state_file(session);
-    let now = std::fs::read_to_string(&ctx).unwrap_or_default();
-    let state = now.get(..job.offset).unwrap_or(&now);
-    let (all, withheld) = loaded(session);
-    let judged = judged(&all, withheld);
-    let judge = live::lock_state(&ctx, learn::now_ms(), live::stale_ms(), live::alive) != live::Lock::Held;
-    let (done, mut challenges) = askable(session, &all, &judged, state, &job.proposal, judge, true, job.edits);
-    conscience::with_corrections(&lessons_path(), &mut challenges);
-    let context = format!("{state}{}", job.message);
-    let summary = crate::select::summary::refresh(&lessons_path());
-    let rank = rank_model();
-    let model = std::env::var("BORG_PREDICT_MODEL").unwrap_or_default();
-    let work = Work {
-        all: &all,
-        judged: &judged,
-        challenges: &challenges,
-        done: &done,
-        state,
-        context: &context,
-        scope_text: &job.scope,
-        message: &job.proposal,
-        changed: job.changed,
-        judge,
-        budget: None,
-        started: std::time::Instant::now(),
-        detached: Some(crate::check_async::call_limit(&model, &std::env::var("BORG_HARNESS").unwrap_or_default())),
-        edits: job.edits,
-        check: &job.check,
-        summary: &summary,
-        rank: rank.as_ref(),
-        stop_ms: job.stop_ms,
-    };
-    let text = conscience::work_text(&context);
-    let pool = match pool(session, &work, &text) {
-        Ok(pool) => pool,
-        Err(_) => {
-            // Nothing to ask, none to judge: no call; the turn ended at the stop already.
-            stat(session, &input, crate::stats::GATE_SKIP, |e| {
+    DetachedCheck { job, input, ctx: state_file(session) }.check()
+}
+
+struct DetachedCheck<'a> {
+    job: &'a crate::check_async::Job,
+    input: Value,
+    ctx: PathBuf,
+}
+
+impl DetachedCheck<'_> {
+    fn check(&self) -> Option<crate::check_async::Checked> {
+        let job = self.job;
+        let session = job.session.as_str();
+        let now = std::fs::read_to_string(&self.ctx).unwrap_or_default();
+        let state = now.get(..job.offset).unwrap_or(&now);
+        let (all, withheld) = loaded(session);
+        let judged = judged(&all, withheld);
+        let judge = live::lock_state(&self.ctx, learn::now_ms(), live::stale_ms(), live::alive) != live::Lock::Held;
+        let (done, mut challenges) = askable(session, &all, &judged, state, &job.proposal, judge, true, job.edits);
+        conscience::with_corrections(&lessons_path(), &mut challenges);
+        let context = format!("{state}{}", job.message);
+        let summary = crate::select::summary::refresh(&lessons_path());
+        let rank = rank_model();
+        let model = std::env::var("BORG_PREDICT_MODEL").unwrap_or_default();
+        let work = Work {
+            all: &all,
+            judged: &judged,
+            challenges: &challenges,
+            done: &done,
+            state,
+            context: &context,
+            scope_text: &job.scope,
+            message: &job.proposal,
+            changed: job.changed,
+            judge,
+            budget: None,
+            started: std::time::Instant::now(),
+            detached: Some(crate::check_async::call_limit(&model, &std::env::var("BORG_HARNESS").unwrap_or_default())),
+            edits: job.edits,
+            check: &job.check,
+            summary: &summary,
+            rank: rank.as_ref(),
+            stop_ms: job.stop_ms,
+        };
+        self.call_model(&work)
+    }
+
+    fn call_model(&self, work: &Work<'_>) -> Option<crate::check_async::Checked> {
+        let session = self.job.session.as_str();
+        let text = conscience::work_text(work.context);
+        let pool = pool(session, work, &text);
+        if !evolution::automatic().learning {
+            return None;
+        }
+        let Ok(pool) = pool else {
+            // Nothing to ask or judge: the turn ended at the stop already.
+            stat(session, &self.input, crate::stats::GATE_SKIP, |e| {
                 e.why = "empty".into();
                 e.mode = crate::check_async::MODE.into();
             });
-            let mut out = crate::check_async::Checked::of(job);
+            let mut out = crate::check_async::Checked::of(self.job);
             crate::check_async::finish(session, &mut out, false);
             return Some(out);
-        }
-    };
-    let called = call(session, &input, &work, &pool, &text);
-    let dur_ms = called.dur_ms;
-    let (shown, cost) = (pool.shortlist.len(), called.pred.as_ref().map(|p| p.cost));
-    // The only lock this check holds, for its write alone; a holder that renews it (the session-end
-    // judge's batches) is waited for, one that stopped goes stale. A lock that cannot be written at all
-    // is no reason to drop the answer: written without it, as `live::locked` appends.
-    let wait = u64::try_from(live::stale_ms()).unwrap_or(u64::MAX);
-    let guard = (0..LOCK_TRIES).find_map(|_| {
-        while live::wait_free(&ctx, wait) == live::Lock::Held {}
-        live::acquire(&ctx, learn::now_ms())
-    });
-    let late = Late { offset: job.offset, gone: gone(session, job.offset), proposal: &job.proposal, stop_ms: job.stop_ms };
-    let s = settle(session, &input, &work, pool, called, Some(&late));
-    let mut out = crate::check_async::Checked::of(job);
-    out.dur_ms = dur_ms;
-    out.superseded = s.superseded;
-    match s.verdict {
-        Verdict::Failed => out.failed = true,
-        Verdict::Ask(asks) => {
-            out.asks = asks;
-            out.free = s.free;
-        }
-        Verdict::Skip(_) => {}
+        };
+        let called = call(session, &self.input, work, &pool, &text);
+        self.publish_job(work, pool, called)
     }
-    crate::check_async::finish(session, &mut out, true);
-    // The pool log's scores (pools.rs) read the store and may load the embedder: after the lock.
-    drop(guard);
-    if let Some(p) = &s.pool {
-        log_pool(session, &work, p);
+
+    /// The detached model answer becomes a queued delivery only while learning is still enabled.
+    fn publish_job<'a>(&self, work: &Work<'a>, pool: Pool<'a>, called: Called) -> Option<crate::check_async::Checked> {
+        let job = self.job;
+        let session = job.session.as_str();
+        let input = &self.input;
+        let dur_ms = called.dur_ms;
+        let (shown, cost) = (pool.shortlist.len(), called.pred.as_ref().map(|p| p.cost));
+        let guard = self.write_guard();
+        let late = Late { offset: job.offset, gone: gone(session, job.offset), proposal: &job.proposal, stop_ms: job.stop_ms };
+        if !evolution::automatic().learning {
+            return None;
+        }
+        let s = settle(session, input, work, pool, called, Some(&late));
+        let mut out = crate::check_async::Checked::of(job);
+        out.dur_ms = dur_ms;
+        out.superseded = s.superseded;
+        match s.verdict {
+            Verdict::Failed => out.failed = true,
+            Verdict::Ask(asks) => {
+                out.asks = asks;
+                out.free = s.free;
+            }
+            Verdict::Skip(_) => {}
+        }
+        crate::check_async::finish(session, &mut out, true);
+        // Scores can read the store and load the embedder: after the lock.
+        drop(guard);
+        if let Some(p) = &s.pool {
+            log_pool(session, work, p);
+        }
+        note_check(session, input, shown, dur_ms, cost, work.detached);
+        Some(out)
     }
-    note_check(session, &input, shown, dur_ms, cost, work.detached);
-    Some(out)
+
+    /// Wait for a session-end judge holding the lock. A lock that cannot be written at all is no
+    /// reason to drop the answer: publish without it, as `live::locked` appends.
+    fn write_guard(&self) -> Option<live::Guard> {
+        let wait = u64::try_from(live::stale_ms()).unwrap_or(u64::MAX);
+        let ctx = &self.ctx;
+        (0..LOCK_TRIES).find_map(|_| wait_to_write(ctx, wait, || evolution::automatic().learning).then(|| live::acquire(ctx, learn::now_ms())).flatten())
+    }
 }
 
 /// The lessons this stop asks; `Err` with the hook's answer when it asks none (a gate skip still lets
@@ -4009,14 +4133,20 @@ fn respond(h: &dyn Harness, event: &str, raw: &str) -> Option<Value> {
         Err(_) => collective::Route::Off,
     };
     let collective::Route::Collective { home, name, .. } = route else { return None };
+    let features = evolution::automatic();
     // A hook never hangs: its writes that meet an erase wait at most this in all, then are skipped
     // (fence.rs). The waiter it execs into sets the same again (listen.rs `main`): once its wait is
     // spent, a write of it that meets an erase is skipped at once.
     crate::fence::set_budget(crate::fence::HOOK_WAIT);
     // Claude Code's background Stop hook: becomes the session's waiter (listen.rs `Rewake`), or exits.
     if event == "wait" {
-        crate::listen::rewake(&home, input.get("session_id").and_then(Value::as_str).unwrap_or_default(), cwd);
+        if features.uses_store() {
+            crate::listen::rewake(&home, input.get("session_id").and_then(Value::as_str).unwrap_or_default(), cwd, features);
+        }
         return None;
+    }
+    if !features.uses_store() {
+        return answered(h, event, &input, (&home, &name), features);
     }
     // SAFETY: single-threaded at this point; everything below (and the background `borg learn` it
     // spawns) inherits the collective's own store and scratch state.
@@ -4028,62 +4158,99 @@ fn respond(h: &dyn Harness, event: &str, raw: &str) -> Option<Value> {
             std::env::set_var("BORG_STATE", home.join("state"));
         }
     }
-    answered(h, event, &input, &home, &name)
+    answered(h, event, &input, (&home, &name), features)
 }
 
 /// The answer to canonical `event` of `h` in the collective [`respond`] routed it to and entered
 /// (`home`, `name`): presence, then steering, the experts and [`dispatch`], the hand-off notice and the
 /// messages.
-fn answered(h: &dyn Harness, event: &str, input: &Value, home: &Path, name: &str) -> Option<Value> {
-    let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
-    // Who is working where (presence.rs, for `borg top`): one small atomic write per hook.
+fn answered(h: &dyn Harness, event: &str, input: &Value, route: crate::presence::Destination<'_>, features: Features) -> Option<Value> {
+    let (home, _) = route;
     let now = learn::now_ms();
     let session = input.get("session_id").and_then(Value::as_str).unwrap_or("unknown");
-    // The turn of a session that listens for wakes (listen.rs): one stat of its opt-in for any other, at
-    // a prompt, a tool call's start or end, a halted turn and the end. With steering's and the fences' stats
-    // below, an idle tool call costs three failed stats: the opt-in is per session, the admissions and the
-    // fences are per store.
-    crate::listen::auto_opt_in(home, h, event, session, input, now);
-    crate::listen::touch(home, event, session, now);
-    // A session's start (a hook of an older install) and a halted turn read and write nothing more.
-    if matches!(event, "start" | "halted") {
-        return None;
+    let turn = HookTurn { h, event, input, session, now };
+    // Bookkeeping for wakes; a plain session costs one opt-in stat in addition to the pre-tool guards.
+    if features.messaging {
+        crate::listen::auto_opt_in(home, h, event, session, input, now);
     }
-    // Not at pre_tool (every tool call): there only steering reads, once someone steered (steer.rs
-    // `active`, the second stat) or a hand-off of this machine was taken (handoff/fence.rs, the third).
-    let me = match event {
-        "pre_tool" => {
+    crate::listen::touch(home, event, session, now, features);
+    match event {
+        // A start (an older install) and a halted turn read and write nothing more.
+        "start" | "halted" => None,
+        "pre_tool" => turn.pre_tool(home, features.messaging),
+        _ if features.uses_store() => turn.answer_active(route, features),
+        _ => {
+            if event == "end" {
+                crate::presence::end_existing(home, session, now);
+            }
+            let stopping = crate::listen::stopping(home, event, session, now, features);
+            let out = crate::listen::after_stop((home, h), stopping.as_ref(), input, None, features);
+            harness::with_budgets(h, input, out)
+        }
+    }
+}
+
+struct HookTurn<'a> {
+    h: &'a dyn Harness,
+    event: &'a str,
+    input: &'a Value,
+    session: &'a str,
+    now: i64,
+}
+
+impl HookTurn<'_> {
+    /// Before a tool call, a stale pause cannot mask an ownership refusal with messaging disabled.
+    fn pre_tool(&self, home: &Path, messaging: bool) -> Option<Value> {
+        let Self { h, input, session, now, .. } = *self;
+        let out = if messaging {
             if !crate::steer::active(home) && !crate::handoff::fenced(home) {
                 return None;
             }
-            crate::presence::read(home, session)
+            let started = crate::presence::read(home, session).map(|p| p.started);
+            crate::steer::around(home, "pre_tool", input, (started, now), || None)
+        } else {
+            crate::steer::ownership_refusal(home, input)
+        };
+        harness::with_budgets(h, input, out)
+    }
+
+    fn answer_active(&self, route: crate::presence::Destination<'_>, features: Features) -> Option<Value> {
+        let (home, _) = route;
+        let Self { h, event, input, session, now } = *self;
+        let me = crate::presence::touch(route, (h.name(), event), input, now, features);
+        if features.messaging {
+            handoff_event(home, event, session, input);
         }
-        _ => crate::presence::touch(home, name, h.name(), event, input, now),
-    };
-    // A hand-off operation of this session that was interrupted is finished in the background; at a
-    // stop, an open offer of it asks the remote whether it was taken, in the background too.
+        let started = me.as_ref().map(|p| p.started);
+        // Hold off wakes until the stop's full answer is out.
+        let stopping = crate::listen::stopping(home, event, session, now, features);
+        let inner = || match event {
+            "prompt" => on_prompt(self, features),
+            _ if features.learning => crate::expert_route::checkpoint(h, event, input, || dispatch(h, event, input)),
+            _ => None,
+        };
+        let out = if features.messaging { crate::steer::around(home, event, input, (started, now), inner) } else { inner() };
+        let out = out.map(|o| continued(h, event, input, o));
+        let out = crate::listen::after_stop((home, h), stopping.as_ref(), input, out, features);
+        let out = harness::with_budgets(h, input, out);
+        if !features.messaging {
+            return out;
+        }
+        // A hand-off waiting for this clone once per session, ahead of the messages' share.
+        let out = if event == "prompt" { crate::handoff::notice(home, h.caps(), input, me.as_ref(), out) } else { out };
+        crate::msg::deliver(home, h.caps(), event, input, started, now, out)
+    }
+}
+
+/// Resume interrupted hand-offs, refresh an open offer, and keep track of the work it would carry.
+fn handoff_event(home: &Path, event: &str, session: &str, input: &Value) {
+    let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
     match event {
         "prompt" => crate::handoff::resume_interrupted(home, session, cwd),
         "stop" => crate::handoff::at_stop(home, session, cwd),
+        "post_tool" => crate::handoff::note_written(session, input),
         _ => {}
     }
-    // Steering (steer.rs) wraps the answer: a pause refuses tools and lets the stop wait.
-    // At a stop, the routed collective's experts join the conscience's block (expert_route.rs).
-    let started = me.as_ref().map(|p| p.started);
-    // A listening session's stop holds its wakes off until its answer is out (listen.rs).
-    let stopping = crate::listen::stopping(home, event, session, now);
-    let out = crate::steer::around(home, event, input, started, now, || crate::expert_route::checkpoint(h, event, input, || dispatch(h, event, input)));
-    // A stop that continues the turn, whoever answered it, in the harness's own shape, before anything
-    // reads it (harness.rs `continue_stop`).
-    let out = out.map(|o| continued(h, event, input, o));
-    // A listening session's stop starts its waiter, or asks for it (listen.rs).
-    let out = crate::listen::after_stop(home, h, stopping.as_ref(), input, out);
-    // An adapter that asked learns its wait budgets from the answer (harness.rs `Budgets`).
-    let out = harness::with_budgets(h, input, out);
-    // A hand-off waiting for this clone (handoff/), once per session, ahead of the messages' share.
-    let out = if event == "prompt" { crate::handoff::notice(home, h.caps(), input, me.as_ref(), out) } else { out };
-    // Messages from other sessions (msg.rs) join a prompt's or tool call's context, each once.
-    crate::msg::deliver(home, h.caps(), event, input, started, now, out)
 }
 
 /// A stop answer `out` that continues the turn ([`harness::continues`]) as `h` answers one

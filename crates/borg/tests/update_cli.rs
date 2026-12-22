@@ -92,6 +92,7 @@ fn borg(root: &Path, args: &[&str], bin: &Path, extra: &[(&str, &str)]) -> Outpu
         .env("BORG_BIN", bin)
         .env("CARGO_HOME", root.join("cargo"))
         .env("UPDATE_LOG", root.join("log"))
+        .env("BORG_TEST_BIN", env!("CARGO_BIN_EXE_borg"))
         .envs(extra.iter().copied())
         .stdin(Stdio::null())
         .output()
@@ -221,6 +222,253 @@ fn an_update_leaves_services_that_are_off_alone() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(text(&out).contains("services: off (borg service remove), left alone"), "{}", text(&out));
     assert!(log(&root).ends_with("borg-ai --locked --force --version 99.0.0\nborg@old doctor\n"), "{}", log(&root));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+const OWNED_WEB: &str = "# managed by borg: rewritten by borg; edits are lost\n";
+const FOREIGN_WEB: &str = "# Engineer's web service\n";
+const OLD_SERVICES: &str = r#"{"version":"0.0.1","off":false}"#;
+const REMOVED_SERVICES: &str = r#"{"version":"0.0.1","off":true}"#;
+
+const SERVICE_MANAGER: &str = r#"
+[ "$1" != --user ] || shift
+printf 'manager %s\n' "$*" >> "$UPDATE_LOG"
+case "$1" in
+  show-environment) echo "HOME=${SERVICE_MANAGER_HOME:-$HOME}" ;;
+  managername) echo Aqua ;;
+  show) printf 'Id=borg-web.service\nActiveState=active\nMainPID=4242\n' ;;
+  print) printf '\tstate = running\n\tpid = 4242\n' ;;
+  restart|kickstart)
+    [ "${FAIL_SERVICE_RESTART:-}" != yes ] || { echo 'fixture restart denied' >&2; exit 1; }
+    shift
+    for unit in "$@"; do
+      case "$unit" in
+        -k) ;;
+        borg-web.service|*/borg.web) "${BORG_BIN%/*}/borg-web" served ;;
+        borg-mesh-corp.service|*/borg.mesh.corp) "${BORG_BIN%/*}/borg-mesh" served ;;
+        *) exit 2 ;;
+      esac
+    done ;;
+  *) exit 2 ;;
+esac
+"#;
+
+/// Cargo replaces the binaries with fixture scripts. The new borg delegates to the real CLI except
+/// for doctor, whose success is independent of the fake manager's behavior.
+fn service_update(name: &str, features: &[&str]) -> PathBuf {
+    let root = tmp(name);
+    installed(&root.join("cargo/bin"));
+    feed(&root, &format!("v{LATEST}"));
+    script(
+        &root.join("release-borg"),
+        r#"echo "borg@new $*" >> "$UPDATE_LOG"
+[ "$1" != doctor ] || exit 0
+if [ "$1" = install ] && [ -n "${SWITCH_FEATURES:-}" ]; then
+  "$BORG_TEST_BIN" evolution --features "$SWITCH_FEATURES" --apply || exit $?
+  "$BORG_TEST_BIN" "$@" || exit $?
+  if [ "${INVALIDATE_POLICY:-}" = yes ]; then
+    printf '%s\n' 'invalid policy' > "$HOME/.config/borg/evolution.json" || exit $?
+  fi
+  echo "harness refresh complete" >> "$UPDATE_LOG"
+  exit 0
+fi
+exec "$BORG_TEST_BIN" "$@""#,
+    );
+    stub(&root.join("release-web"), "borg-web", "new");
+    stub(&root.join("release-mesh"), "borg-mesh", "new");
+    script(
+        &root.join("bin/cargo"),
+        r#"case "$2" in
+  borg-ai) mv "${HOME%/*}/release-borg" "$BORG_BIN" ;;
+  borg-web) mv "${HOME%/*}/release-web" "${BORG_BIN%/*}/borg-web" ;;
+  borg-mesh) mv "${HOME%/*}/release-mesh" "${BORG_BIN%/*}/borg-mesh" ;;
+  *) exit 0 ;;
+esac"#,
+    );
+    for manager in ["systemctl", "launchctl"] {
+        script(&root.join("bin").join(manager), SERVICE_MANAGER);
+    }
+    script(&root.join("bin/pgrep"), "printf '4242\\n4949\\n'");
+    let policy = root.join("home/.config/borg/evolution.json");
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(policy, serde_json::json!({"features":features}).to_string()).unwrap();
+    // Installing would provision a team daemon even when there is no existing mesh unit.
+    let cfg = serde_json::json!({"default":"corp","collectives":[{"name":"corp","paths":[root.join("work")]}]});
+    std::fs::write(root.join("collectives.json"), cfg.to_string()).unwrap();
+    let mesh = root.join("store/collectives/corp/mesh");
+    std::fs::create_dir_all(&mesh).unwrap();
+    std::fs::write(mesh.join("node.key"), "00").unwrap();
+    std::fs::write(mesh.join("membership.json"), "{}").unwrap();
+    root
+}
+
+fn web_file(root: &Path) -> PathBuf {
+    root.join(if cfg!(target_os = "macos") { "home/Library/LaunchAgents/borg.web.plist" } else { "home/.config/systemd/user/borg-web.service" })
+}
+
+fn seed_web(root: &Path, contents: &str) -> PathBuf {
+    let file = web_file(root);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, contents).unwrap();
+    file
+}
+
+fn update_with_services(root: &Path, extra: &[(&str, &str)]) -> Output {
+    let runtime = root.join("run");
+    let mut env = Vec::with_capacity(extra.len() + 1);
+    env.push(("XDG_RUNTIME_DIR", runtime.to_str().unwrap()));
+    env.extend_from_slice(extra);
+    borg(root, &["update"], &root.join("cargo/bin/borg"), &env)
+}
+
+#[test]
+fn update_restarts_only_existing_services_without_messaging_or_learning() {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return;
+    }
+    for (name, features) in [("restart-none", &[][..]), ("restart-scheduling", &["scheduling"][..])] {
+        let root = service_update(name, features);
+        let web = seed_web(&root, OWNED_WEB);
+        let has_mesh = !features.is_empty();
+        let mesh = web.with_file_name(if cfg!(target_os = "macos") { "borg.mesh.corp.plist" } else { "borg-mesh-corp.service" });
+        if has_mesh {
+            std::fs::write(&mesh, OWNED_WEB).unwrap();
+        }
+        let record = root.join("store/services.json");
+        std::fs::write(&record, OLD_SERVICES).unwrap();
+        let wired = borg(&root, &["install", "claude", "--apply", "--home", root.join("home").to_str().unwrap()], &root.join("cargo/bin/borg"), &[]);
+        assert!(wired.status.success(), "{}", text(&wired));
+
+        let out = update_with_services(&root, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        assert!(said.contains("4949") && said.contains("stop it") && !said.contains("4242"), "only the unmanaged PID is mentioned: {said}");
+        let did = log(&root);
+        assert!(did.contains("borg@new install claude --apply\nborg@new service restart\n"), "{did}");
+        assert!(did.contains("borg-web@new served\nborg@new doctor\n") && !did.contains("borg-web@old"), "{did}");
+        assert_eq!(did.contains("borg-mesh@new served\n"), has_mesh, "{did}");
+        let writes: Vec<_> =
+            did.lines().filter(|l| l.starts_with("manager ") && !l.contains("show") && !l.contains(" print ") && !l.contains("managername")).collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(writes.len(), 1 + usize::from(has_mesh), "{did}");
+            assert!(writes.iter().all(|l| l.starts_with("manager kickstart -k gui/")), "{did}");
+            assert!(writes.last().unwrap().ends_with("/borg.web"), "{did}");
+        } else {
+            let expected = if has_mesh { "manager restart borg-mesh-corp.service borg-web.service" } else { "manager restart borg-web.service" };
+            assert_eq!(writes, [expected], "{did}");
+        }
+        assert_eq!(std::fs::read_to_string(&web).unwrap(), OWNED_WEB);
+        assert_eq!(std::fs::read_to_string(&mesh).ok().as_deref(), has_mesh.then_some(OWNED_WEB));
+        assert_eq!(std::fs::read_dir(web.parent().unwrap()).unwrap().count(), 1 + usize::from(has_mesh), "no new files or units");
+        let current: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+        assert_eq!(current, serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"off":false}));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn update_leaves_absent_foreign_and_opted_out_services_alone() {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return;
+    }
+    for (name, unit, record) in
+        [("restart-absent", None, None), ("restart-foreign", Some(FOREIGN_WEB), None), ("restart-off", Some(OWNED_WEB), Some(REMOVED_SERVICES))]
+    {
+        let root = service_update(name, &["scheduling"]);
+        if let Some(unit) = unit {
+            seed_web(&root, unit);
+        }
+        let receipt = root.join("store/services.json");
+        if let Some(record) = record {
+            std::fs::write(&receipt, record).unwrap();
+        }
+
+        let out = update_with_services(&root, &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        assert!(!said.contains("stop it"), "no managed web is being brought up: {said}");
+        let did = log(&root);
+        assert!(did.ends_with("borg@new doctor\n") && !did.contains("manager ") && !did.contains("borg-web@new"), "{did}");
+        assert_eq!(did.contains("borg@new service restart\n"), record.is_none(), "{did}");
+        let file = web_file(&root);
+        assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), unit);
+        assert_eq!(std::fs::read_to_string(receipt).ok().as_deref(), record);
+        let dir = file.parent().unwrap();
+        if unit.is_some() {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "no new files or units");
+        } else {
+            assert!(!dir.exists(), "no service setup directory created");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn update_revalidates_automation_after_harness_refresh_before_provisioning() {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return;
+    }
+    for (name, selection, invalidate) in [("switch-scheduling", "scheduling", "no"), ("switch-none", "none", "no"), ("switch-invalid", "none", "yes")] {
+        let root = service_update(name, &["messaging"]);
+        script(&root.join("bin/claude"), "echo 2.1.350");
+        let wired = borg(&root, &["install", "claude", "--apply", "--home", root.join("home").to_str().unwrap()], &root.join("cargo/bin/borg"), &[]);
+        assert!(wired.status.success(), "{}", text(&wired));
+        let out = update_with_services(&root, &[("SWITCH_FEATURES", selection), ("INVALIDATE_POLICY", invalidate)]);
+        let said = text(&out);
+        let invalid = invalidate == "yes";
+        assert_eq!(out.status.code(), Some(i32::from(invalid)), "{said}");
+        let did = log(&root);
+        let service = if invalid { "" } else { "borg@new service restart\n" };
+        assert_eq!(did, format!("borg@new install claude --apply\nharness refresh complete\n{service}borg@new doctor\n"));
+        if invalid {
+            assert!(said.contains("borg update:") && said.contains("evolution.json"), "{said}");
+        }
+        let skill = std::fs::read_to_string(root.join("home/.claude/skills/borg/SKILL.md")).unwrap();
+        assert_eq!(skill.contains("borg schedule run"), selection == "scheduling");
+        assert!(!web_file(&root).parent().unwrap().exists(), "no service setup directory created");
+        assert!(!root.join("store/services.json").exists(), "no provisioning was recorded");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn update_reports_restart_failure_even_when_doctor_passes() {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return;
+    }
+    let root = service_update("restart-denied", &[]);
+    let web = seed_web(&root, OWNED_WEB);
+    let receipt = root.join("store/services.json");
+    std::fs::write(&receipt, OLD_SERVICES).unwrap();
+    let out = update_with_services(&root, &[("FAIL_SERVICE_RESTART", "yes")]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("fixture restart denied") && said.contains("run borg service restart") && !said.contains("stop it"), "{said}");
+    let did = log(&root);
+    assert!(did.ends_with("borg@new doctor\n") && !did.contains("borg-web@new"), "{did}");
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), OLD_SERVICES);
+    assert_eq!(std::fs::read_to_string(web).unwrap(), OWNED_WEB);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn update_never_restarts_through_another_homes_manager() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let root = service_update("restart-other-home", &[]);
+    let web = seed_web(&root, OWNED_WEB);
+    let receipt = root.join("store/services.json");
+    std::fs::write(&receipt, OLD_SERVICES).unwrap();
+    let wrong_home = root.join("another-home");
+    let out = update_with_services(&root, &[("SERVICE_MANAGER_HOME", wrong_home.to_str().unwrap())]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("services left alone") && !said.contains("stop it"), "{said}");
+    let did = log(&root);
+    assert!(did.ends_with("borg@new service restart\nmanager show-environment\nborg@new doctor\n"), "{did}");
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), OLD_SERVICES);
+    assert_eq!(std::fs::read_to_string(web).unwrap(), OWNED_WEB);
     let _ = std::fs::remove_dir_all(&root);
 }
 

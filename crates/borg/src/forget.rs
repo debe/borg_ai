@@ -3440,7 +3440,7 @@ fn append_record(path: &Path, line: &str) -> std::io::Result<()> {
 /// read (nothing changed then); a write that failed (the erase stays pending then, and a run again
 /// finishes it).
 pub fn apply(home: &Path, ids: &[&str], by: &str, now: i64) -> Result<Plan, ForgetError> {
-    apply_within(home, Ask::Ids(ids), by, now, crate::fence::ERASE_WAIT, Source::Here)
+    apply_within(home, Ask::Ids(ids), Attribution { by, now }, crate::fence::ERASE_WAIT, Source::Here)
 }
 
 /// Erases what holds `phrase` from the store `home` (`--text`, module doc "By text"), as [`apply`] erases
@@ -3451,7 +3451,7 @@ pub fn apply(home: &Path, ids: &[&str], by: &str, now: i64) -> Result<Plan, Forg
 /// # Errors
 /// As [`apply`]; a file the search cannot read changes nothing.
 pub fn apply_text(home: &Path, phrase: &Phrase, by: &str, now: i64) -> Result<Plan, ForgetError> {
-    apply_within(home, Ask::Text(phrase), by, now, crate::fence::ERASE_WAIT, Source::Here)
+    apply_within(home, Ask::Text(phrase), Attribution { by, now }, crate::fence::ERASE_WAIT, Source::Here)
 }
 
 /// Applies the erases received over the mesh that this machine has not applied yet
@@ -3481,110 +3481,181 @@ pub fn apply_received(home: &Path, by: &str, now: i64) -> Result<Option<Plan>, F
         return Ok(None);
     }
     let ids: Vec<&str> = todo.lessons.iter().map(String::as_str).collect();
-    apply_within(home, Ask::Ids(&ids), by, now, crate::fence::ERASE_WAIT, Source::Peer(&todo.hashes)).map(Some)
+    apply_within(home, Ask::Ids(&ids), Attribution { by, now }, crate::fence::ERASE_WAIT, Source::Peer(&todo.hashes)).map(Some)
+}
+
+/// The engineer and time used consistently for the pending and final records of an erase.
+#[derive(Clone, Copy)]
+struct Attribution<'a> {
+    by: &'a str,
+    now: i64,
+}
+
+impl Attribution<'_> {
+    /// Never record the phrase as part of the engineer's name, even when resuming an interrupted
+    /// text erase without the phrase (its pending record left the engineer out).
+    fn redacted(self, ask: Ask, plan: &Plan) -> Self {
+        let by = match ask {
+            Ask::Text(p) if p.part_of(self.by) => "",
+            _ if plan.pending.as_ref().is_some_and(|p| p.text && p.by.is_empty()) => "",
+            _ => self.by,
+        };
+        Self { by, ..self }
+    }
+
+    fn record(self, plan: &Plan) -> Record {
+        plan.record(self.now, self.by)
+    }
 }
 
 /// [`apply`], waiting at most `wait` for all the fences together; `from` says whose erase it is.
-fn apply_within(home: &Path, ask: Ask, by: &str, now: i64, wait: std::time::Duration, from: Source) -> Result<Plan, ForgetError> {
+fn apply_within(home: &Path, ask: Ask, who: Attribution, wait: std::time::Duration, from: Source) -> Result<Plan, ForgetError> {
     let dirs = fence_dirs(home);
     // One erase at a time, and no borg writer while it runs: every fence it rewrites under, exclusive,
     // in path order, all within one wait.
     let until = std::time::Instant::now() + wait;
     let fences =
         dirs.iter().map(|d| crate::fence::exclusive_within(d, until.saturating_duration_since(std::time::Instant::now()))).collect::<Result<Vec<_>, _>>()?;
-    let skipped = |dirs: &BTreeSet<PathBuf>| dirs.iter().map(|d| crate::fence::skipped(d)).sum::<u64>();
-    let skipped_before = skipped(&dirs);
-    let pending_path = home.join(PENDING);
+    let skipped = || dirs.iter().map(|d| crate::fence::skipped(d)).sum::<u64>();
+    let skipped_before = skipped();
+    let pending_path = check_pending(home, home.join(PENDING))?;
+    let mut targets = targets(home);
+    let mut e = plan_rewrite(home, ask, &targets, from)?;
+    let who = who.redacted(ask, &e.plan);
+    if e.empty_before_rewrite(ask, from) {
+        return Ok(e.plan);
+    }
+    if let Some(plan) = e.preflight(&targets, who)? {
+        return Ok(plan);
+    }
+    let guarded = e.rewrite_fenced(&mut targets, pending_path, who, || skipped().saturating_sub(skipped_before))?;
+    drop(fences);
+    guarded.complete(home, e, from)
+}
+
+fn check_pending(home: &Path, path: PathBuf) -> Result<PathBuf, ForgetError> {
     match pending(home) {
         // The leftover of an erase that finished: `erased.jsonl` holds its record.
         Pending::Recorded => {
-            let _ = std::fs::remove_file(&pending_path);
+            let _ = std::fs::remove_file(&path);
         }
         // Dropping it would drop the guard of what that erase reached, which nothing else names.
-        Pending::Unreadable => return Err(ForgetError::Unreadable { path: pending_path }),
+        Pending::Unreadable => return Err(ForgetError::Unreadable { path }),
         Pending::None | Pending::Open(_) => {}
     }
-    let mut targets = targets(home);
-    let mut e = asked(home, ask, &targets, from).map_err(ForgetError::Unchanged)?;
+    Ok(path)
+}
+
+fn plan_rewrite(home: &Path, ask: Ask, targets: &[Target], from: Source) -> Result<Erase, ForgetError> {
+    let mut e = asked(home, ask, targets, from).map_err(ForgetError::Unchanged)?;
     if let Some(path) = e.plan.blocked.take() {
         return Err(ForgetError::Unreadable { path });
     }
-    // The phrase is written nowhere: an engineer it is part of (an address at the company it names) is
-    // left out of the records, this machine's, `erasing.json` and the team's; and so out of those of an
-    // erase that finishes, without the phrase, what such an erase stopped midway had found (by id, or a
-    // peer's), whose pending record left the engineer out.
-    let by = match ask {
-        Ask::Text(p) if p.part_of(by) => "",
-        _ if e.plan.pending.as_ref().is_some_and(|p| p.text && p.by.is_empty()) => "",
-        _ => by,
-    };
-    // A peer's erase with nothing left to apply once under the fences: the erase stopped midway it was
-    // to finish was finished meanwhile.
-    let nothing_received = matches!(from, Source::Peer(h) if h.is_empty()) && matches!(ask, Ask::Ids(ids) if ids.is_empty());
-    if !e.plan.unknown.is_empty() || e.nothing_found() || (nothing_received && e.plan.pending.is_none()) {
-        return Ok(e.plan);
+    Ok(e)
+}
+
+impl Erase {
+    /// A peer may have an empty request under the fences when another erase already finished the
+    /// interrupted one.
+    fn empty_before_rewrite(&self, ask: Ask, from: Source) -> bool {
+        let nothing_received = matches!(from, Source::Peer(h) if h.is_empty()) && matches!(ask, Ask::Ids(ids) if ids.is_empty());
+        !self.plan.unknown.is_empty() || self.nothing_found() || (nothing_received && self.plan.pending.is_none())
     }
-    // Passes without writing, on a copy of the plan. Only an erase that reaches nothing new, with none
-    // pending, can find nothing left: every file is passed then, to see. Otherwise only the synced logs
-    // are, for the hashes `erasing.json` holds before the first rewrite.
-    let mut dry = Erase { plan: e.plan.clone(), sets: e.sets.clone(), found: Found::default() };
-    if e.plan.done_before && e.plan.pending.is_none() {
-        dry.dry_run(&targets).map_err(ForgetError::Unchanged)?;
-        if dry.plan.is_empty() {
-            // A peer's erase that left nothing here: this machine's record says it was applied.
-            if dry.plan.peer {
-                finish(home, &dry.plan, &dry.plan.record(now, by)).map_err(ForgetError::Unchanged)?;
+
+    /// Pass all files when checking a previously completed erase for leftovers, otherwise only the
+    /// synced logs. A completed plan needs no pending rewrite. Every other plan keeps the hashes
+    /// found here in its pending record before touching any log.
+    fn preflight(&mut self, targets: &[Target], who: Attribution) -> Result<Option<Plan>, ForgetError> {
+        let mut dry = Self { plan: self.plan.clone(), sets: self.sets.clone(), found: Found::default() };
+        if self.plan.done_before && self.plan.pending.is_none() {
+            dry.dry_run(targets).map_err(ForgetError::Unchanged)?;
+            if dry.plan.is_empty() {
+                // A peer's erase that left nothing here still needs to be recorded as applied.
+                if dry.plan.peer {
+                    finish(&self.plan.home, &dry.plan, &who.record(&dry.plan)).map_err(ForgetError::Unchanged)?;
+                }
+                return Ok(Some(dry.plan));
             }
-            return Ok(dry.plan);
+        } else {
+            targets.iter().filter(|t| t.synced).try_for_each(|t| dry.run(t, None)).map_err(ForgetError::Unchanged)?;
         }
-    } else {
-        targets.iter().filter(|t| t.synced).try_for_each(|t| dry.run(t, None)).map_err(ForgetError::Unchanged)?;
+        self.plan.hashes.extend(dry.found.hashes);
+        Ok(None)
     }
-    // Written before the first rewrite, with the hashes the dry passes saw: an erase stopped from here
-    // on stays guarded, and a run again finishes it. Before it is written no rewrite ran. No fenced
-    // writer runs under the fences, so the writing passes of those logs remove the same; the messages'
-    // writers take the log's lock instead and may append meanwhile, so their pass writes it again with
-    // what it removed beyond these before it lets that lock go (`Erase::run`).
-    e.plan.hashes.extend(dry.found.hashes);
-    // By text, the operation logs the phrase was found in are rewritten under their hand-offs'
-    // operation locks (`lock_ops`), taken here, before the first rewrite, and held to the end.
-    let ops = if e.sets.phrase.is_some() {
-        lock_ops(home, &mut targets, e.plan.hits.as_deref().unwrap_or_default()).map_err(ForgetError::Unchanged)?
-    } else {
-        Vec::new()
-    };
-    let record = |p: &Plan| p.record(now, by);
-    write_pending(home, &record(&e.plan)).map_err(|source| ForgetError::Unchanged(FileError { path: pending_path.clone(), source }))?;
-    step(Step::Rewrite);
-    let text = e.plan.by_text();
-    let stopped = |source: FileError| {
-        if text { ForgetError::StoppedText { source, pending: pending_path.clone() } } else { ForgetError::Stopped { source, pending: pending_path.clone() } }
-    };
-    e.rewrite(&targets, &record).map_err(stopped)?;
-    e.derived();
-    // The reach plan and the derived files `derived` named (a cache the outcome log's rewrite deleted
-    // already is no error to remove again).
-    for (p, _) in e.plan.deleted.iter().filter(|(_, why)| matches!(why, Deleted::ReachPlan | Deleted::Cache)) {
-        remove(p).map_err(at_file(p)).map_err(stopped)?;
+
+    /// Hold just the hand-off operation locks for logs matched by text, from before the pending
+    /// record is written through the guarded rewrites and the skipped-writer count.
+    fn rewrite_fenced<'a>(
+        &mut self,
+        targets: &mut Vec<Target>,
+        pending: PathBuf,
+        who: Attribution<'a>,
+        skipped: impl FnOnce() -> u64,
+    ) -> Result<GuardedErase<'a>, ForgetError> {
+        let _ops = if self.sets.phrase.is_some() {
+            lock_ops(&self.plan.home, targets, self.plan.hits.as_deref().unwrap_or_default()).map_err(ForgetError::Unchanged)?
+        } else {
+            Vec::new()
+        };
+        let guarded = GuardedErase::begin(&self.plan.home, pending, &self.plan, who)?;
+        guarded.rewrite(self, targets)?;
+        self.plan.skipped = skipped();
+        Ok(guarded)
     }
-    e.plan.skipped = skipped(&dirs).saturating_sub(skipped_before);
-    drop(ops);
-    drop(fences);
-    // The vector index (ids and vectors, no text) under its own lock, which a rebuild holds while it
-    // embeds: the fences are let go first, so no writer waits for that rebuild. Whether it holds an
-    // erased lesson is decided under that lock: a rebuild in flight may write one after the plan.
-    let lessons = home.join("lessons.jsonl");
-    if !e.sets.lessons.is_empty() {
-        let erased = |id: &str| e.sets.lessons.contains(id);
-        e.plan.vectors = crate::vectors::drop_index_naming(&lessons, &erased).map_err(at_file(&crate::vectors::model::index_dir(&lessons))).map_err(stopped)?;
+}
+
+/// The pending record is durable, so any failure from this point must leave its guard in place.
+struct GuardedErase<'a> {
+    pending: PathBuf,
+    text: bool,
+    who: Attribution<'a>,
+}
+
+impl<'a> GuardedErase<'a> {
+    fn begin(home: &Path, pending: PathBuf, plan: &Plan, who: Attribution<'a>) -> Result<Self, ForgetError> {
+        if let Err(source) = write_pending(home, &who.record(plan)) {
+            return Err(ForgetError::Unchanged(FileError { path: pending, source }));
+        }
+        step(Step::Rewrite);
+        Ok(Self { pending, text: plan.by_text(), who })
     }
-    let plan = e.plan;
-    step(Step::Finish);
-    finish(home, &plan, &plan.record(now, by)).map_err(stopped)?;
-    if plan.vectors {
-        crate::vectors::refresh(&lessons);
+
+    fn stopped(&self, source: FileError) -> ForgetError {
+        let pending = self.pending.clone();
+        if self.text { ForgetError::StoppedText { source, pending } } else { ForgetError::Stopped { source, pending } }
     }
-    Ok(plan)
+
+    fn rewrite(&self, e: &mut Erase, targets: &[Target]) -> Result<(), ForgetError> {
+        // A message writer uses the log lock rather than the fence, so its rewrite may remove hashes
+        // beyond the preflight; `Erase::run` updates the pending record before releasing that lock.
+        e.rewrite(targets, &|p| self.who.record(p)).map_err(|err| self.stopped(err))?;
+        e.derived();
+        for (p, _) in e.plan.deleted.iter().filter(|(_, why)| matches!(why, Deleted::ReachPlan | Deleted::Cache)) {
+            remove(p).map_err(at_file(p)).map_err(|err| self.stopped(err))?;
+        }
+        Ok(())
+    }
+
+    fn complete(&self, home: &Path, mut e: Erase, from: Source) -> Result<Plan, ForgetError> {
+        // A rebuild can embed while holding the index lock, so the store's fences have been let go.
+        // Check under the index lock: a rebuild in flight may have added a lesson after preflight.
+        let lessons = home.join("lessons.jsonl");
+        if !e.sets.lessons.is_empty() {
+            let erased = |id: &str| e.sets.lessons.contains(id);
+            e.plan.vectors = crate::vectors::drop_index_naming(&lessons, &erased)
+                .map_err(at_file(&crate::vectors::model::index_dir(&lessons)))
+                .map_err(|err| self.stopped(err))?;
+        }
+        let plan = e.plan;
+        step(Step::Finish);
+        finish(home, &plan, &self.who.record(&plan)).map_err(|err| self.stopped(err))?;
+        // Dropping erased vectors is required. Rebuilding after mesh erases is optional automation,
+        // even when a mesh session finished an interrupted manual erase.
+        if plan.vectors && (from == Source::Here || crate::evolution::automatic().learning) {
+            crate::vectors::refresh(&lessons);
+        }
+        Ok(plan)
+    }
 }
 
 /// By text, the operation locks (handoff/wal.rs `Op`) of the hand-offs whose operation logs the search
@@ -4320,7 +4391,8 @@ mod tests {
             drop(held);
         });
         rx.recv().unwrap();
-        let busy = apply_within(&home, Ask::Ids(&["Lsec"]), "ann@example.com", 99, std::time::Duration::from_millis(50), Source::Here);
+        let who = Attribution { by: "ann@example.com", now: 99 };
+        let busy = apply_within(&home, Ask::Ids(&["Lsec"]), who, std::time::Duration::from_millis(50), Source::Here);
         assert!(matches!(busy, Err(ForgetError::Fence(crate::fence::FenceError::Busy { .. }))), "{busy:?}");
         let said = chain(&busy.unwrap_err());
         assert!(said.starts_with("nothing was changed: ") && said.contains("try again"), "{said}");

@@ -38,7 +38,9 @@ docs/relay.md in the borg repository: https://github.com/debe/borg_ai/blob/main/
   metadata above, never lesson content (end-to-end encrypted between member keys).
 - The mesh does not use `HTTPS_PROXY`. Where the only way out is an HTTP proxy, run a company relay
   reachable inside the network, or use `"disabled"` over the VPN.
+<!-- borg:learning -->
 - Vectors are fetched separately, with curl: see [vectors](vectors.md) for `BORG_VECTOR_URL` and proxies.
+<!-- borg:end -->
 
 ## Admin, once
 
@@ -53,13 +55,14 @@ borg service install                # runs `borg mesh serve` (syncs every 60 s a
 `borg setup --team NAME --paths DIR... [--relay URL|disabled]` does this in one pass: it writes the
 team entry (asking for off paths), runs `borg mesh init` and offers a first invite (with
 `--relay disabled`, an invite needs the mesh daemon running first, which setup starts as a service at
-its end, so it says that instead).
+its end when the plan includes services, so it says that instead).
 
 Never start `borg mesh serve` by hand beside the service: it is the same node twice. Each team
 collective's daemon gets a port of its own (the one it served on last, else 7878, else any free one),
-so all of them run at once on one machine. `borg setup` installs the services at its end (its plan
-names that step, so the engineer confirms it), and `borg install <h> --apply` and `borg update` keep
-them up to date (a systemd user unit `borg-mesh-<collective>.service` on Linux, a launchd agent `borg.mesh.<collective>.plist` on macOS,
+so all of them run at once on one machine. `borg setup` names the service step in its plan when it
+will run; `borg install <h> --apply` with messaging or learning enabled and `borg update` keep
+ them up to date (a systemd user unit `borg-mesh-<collective>.service` on Linux, a launchd agent
+ `borg.mesh.<collective>.plist` on macOS,
 beside one for `borg web`). After a `borg mesh init` or `borg mesh join` outside setup, run
 `borg service install`. `borg service` shows their state; `borg service remove` stops them and keeps
 them off (ask the engineer first). A unit of the same name the engineer wrote is taken over and kept as
@@ -70,16 +73,20 @@ hand.
 
 ```sh
 borg mesh invite                                         # QR code and a BORG1... ticket; role member, 1 use, 7 days
-borg mesh invite --role steer --expires 2d --uses 1 --png invite.png
+borg mesh invite --expires 2d --uses 1 --png invite.png
 borg mesh invites                                        # open tickets
 borg mesh invites --revoke <id>                          # withdraw one
 borg mesh revoke <key>                                   # remove a member
-borg handoff off                                         # switch hand-offs off for the collective (`on` again)
 ```
 
+Anyone holding an unused ticket can join, so it goes through a private channel. The admin's `serve`
+must be running while the member joins.
+<!-- borg:messaging -->
+
 Roles: `member`, `steer` (may also pause, resume and veto other members' sessions, as the admin may),
-`observe` (may not steer). Anyone holding an unused ticket can join,
-so it goes through a private channel. The admin's `serve` must be running while the member joins.
+`observe` (may not steer). Use `borg mesh invite --role steer` for an invitation with steering rights.
+An admin can switch hand-offs off with `borg handoff off` (`borg handoff on` re-enables offers).
+<!-- borg:end -->
 
 ## Joiner
 
@@ -92,8 +99,7 @@ borg mesh join BORG1... --paths ~/work --apply    # writes it (with a backup), d
 directories for the team collective; without it the join writes the placeholder path
 `~/CHANGE-ME/repos-of-<name>`, which routes no repo: replace it (show the diff first), or join again
 with `--paths`. Then check with `borg collective <repo>`: it must name the team collective with `may sync: true`.
-Then the mesh daemon runs as a service like the admin's (`borg service install` if the join ran
-outside setup).
+Run the mesh daemon as a service like the admin's (`borg service install` if setup did not install it).
 
 ## Other commands
 

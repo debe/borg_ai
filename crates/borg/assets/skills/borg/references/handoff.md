@@ -133,13 +133,13 @@ wins (`… was taken by … first` when the take did). After a take it fences bo
 `borg handoff done <id>`; nothing is deleted. `--why` is one line the team sees.
 
 `borg handoff done <id>`: once taken, taken back or aborted; by whoever took it, the offering engineer,
-an admin or a steerer. It deletes the hand-off's refs from each repo's remote it has a clone of, lifts
-the fences on this machine (other machines once they ask the remote, at a fenced session's stop), and
-removes the work tree this machine's take made when it is clean and holds no ignored file (one with
-ignored files is listed with them), and the local refs; the branch `borg/handoff/<id>` stays and is
-listed (delete it once merged). `… is open` means nobody holds it: take
-it back or abort it. A listing names refs the remote still holds of an aborted, done or unknown
-hand-off; `borg doctor` names branches left by done ones.
+an admin or a steerer. It deletes the hand-off's refs from each repo's remote it has a clone of and
+lifts the fences here (on other machines once they ask the remote). It removes work trees this take
+made when they are clean, hold no ignored files and are not the current tree. It removes the local
+refs and any hand-off branch that is not checked out and whose commits another branch, remote-tracking
+branch or tag holds. It lists what it keeps. `… is open` means nobody holds it: take it back or abort it.
+A listing names refs the remote still holds of an aborted, done or unknown hand-off; `borg doctor`
+names branches left by done ones.
 
 An admin's `borg handoff off` switches hand-offs off for the collective: offers and new takes are
 refused, open ones are aborted by their owners' machines, taken ones stay; `borg handoff on` reopens

@@ -140,69 +140,102 @@ fn challenges_and_stdin(path: &str, rest: &[&str]) -> (Vec<conscience::Challenge
 
 /// `borg learn [--session ID]`.
 fn learn_cmd(rest: &[&str]) {
+    if !borg::evolution::learning_allowed() {
+        return;
+    }
     borg::stats::set_purpose("learn");
     let session = rest.iter().position(|a| *a == "--session").and_then(|i| rest.get(i + 1)).copied();
-    // Unless BORG_REVIEW_FIX=off: the ended session's review → fix findings (its harness's sub-agent
-    // runs) become episodes first, each in the store its repo routes to; a store other than this one
-    // is learned here too, for this session.
-    // Unless BORG_TRANSCRIPT_CAPTURE=off (sweep.rs): the ended session's whole transcript, and every
-    // session's left idle since its last sweep, add the corrections and answers no hook captured.
-    let mut others = Vec::new();
-    if learn::learning()
-        && let Ok(cfg) = borg::collective::load()
-    {
-        let root = borg::collective::root_of(&learn::home());
-        let mut homes = std::collections::BTreeSet::new();
-        if let Some(s) = session
-            && borg::review_fix::on()
-        {
-            homes.extend(borg::review_fix::record_session(&borg::review_fix::home_dir(), s, cfg.as_ref(), &root).1);
-        }
-        // The stores `borg correct` recorded this session's corrections into (moves.rs).
-        if let Some(s) = session {
-            homes.extend(borg::moves::corrected_homes(s));
-        }
-        if borg::sweep::on() {
-            if let Some(s) = session {
-                homes.extend(borg::sweep::session_end(s, cfg.as_ref(), &root));
-            }
-            homes.extend(borg::sweep::idle(cfg.as_ref(), &root, learn::now_ms()));
-        }
-        // Every store whose settle may have an idle session to settle, wherever this learn runs (by hand,
-        // or from any collective's session end): its idle sessions get the session-end judge there
-        // (learn.rs `idle_stores`).
-        homes.extend(learn::idle_stores(cfg.as_ref(), &root, learn::now_ms()));
-        others = homes.into_iter().filter(|h| *h != learn::home()).collect();
-    }
-    // The ended session's deliveries no verdict settled: one judge call with the whole session in view
-    // (hook.rs `judge_session`), in its store (learn.rs `judge_in`), before learning settles the rest
-    // and credits its tests. Each idle session a store's settle settles is judged there the same way.
+    let Some(others) = collect_evidence(session) else { return };
     let here = learn::home();
-    if let Some(s) = session {
+    if let Some(s) = session
+        && borg::evolution::learning_allowed()
+    {
         let _ = learn::judge_in(&here, s);
     }
     for home in &others {
-        learn_store(home, session);
+        if learn_store(home, session).is_none() {
+            return;
+        }
     }
-    let (new, merged, waiting) = learn_store(&here, session);
+    let Some((new, merged, waiting)) = learn_store(&here, session) else { return };
     println!("{new} new lessons, {merged} merged into existing ones");
     if waiting > 0 {
         eprintln!("borg learn: {waiting} episodes still pending (the model gave no answer, or an erase came during the call), re-run `borg learn` later");
     }
 }
 
+// A child of a hook may finish its current transaction. It must not start another phase once disabled.
+fn learning_phase() -> Option<()> {
+    borg::evolution::learning_allowed().then_some(())
+}
+
+fn collect_evidence(session: Option<&str>) -> Option<Vec<std::path::PathBuf>> {
+    // Unless BORG_REVIEW_FIX=off: the ended session's review → fix findings (its harness's sub-agent
+    // runs) become episodes first, each in the store its repo routes to; a store other than this one
+    // is learned here too, for this session.
+    // Unless BORG_TRANSCRIPT_CAPTURE=off (sweep.rs): the ended session's whole transcript, and every
+    // session's left idle since its last sweep, add the corrections and answers no hook captured.
+    if !learn::learning() {
+        return Some(Vec::new());
+    }
+    let Ok(cfg) = collective::load() else { return Some(Vec::new()) };
+    let here = learn::home();
+    let root = collective::root_of(&here);
+    let mut homes = std::collections::BTreeSet::new();
+    if let Some(s) = session
+        && borg::review_fix::on()
+    {
+        homes.extend(borg::review_fix::record_session(&borg::review_fix::home_dir(), s, cfg.as_ref(), &root).1);
+    }
+    // The stores `borg correct` recorded this session's corrections into (moves.rs).
+    learning_phase()?;
+    if let Some(s) = session {
+        homes.extend(borg::moves::corrected_homes(s));
+    }
+    sweep_evidence(session, cfg.as_ref(), &root, &mut homes)?;
+    // Idle sessions are judged in the stores that will settle them (`learn::idle_stores`).
+    learning_phase()?;
+    homes.extend(learn::idle_stores(cfg.as_ref(), &root, learn::now_ms()));
+    homes.remove(&here);
+    Some(homes.into_iter().collect())
+}
+
+fn sweep_evidence(
+    session: Option<&str>,
+    cfg: Option<&collective::Config>,
+    root: &std::path::Path,
+    homes: &mut std::collections::BTreeSet<std::path::PathBuf>,
+) -> Option<()> {
+    if borg::sweep::on() {
+        if let Some(s) = session {
+            learning_phase()?;
+            homes.extend(borg::sweep::session_end(s, cfg, root));
+        }
+        learning_phase()?;
+        homes.extend(borg::sweep::idle(cfg, root, learn::now_ms()));
+    }
+    Some(())
+}
+
 /// Learn one store's waiting episodes, then its facets, vectors and today's counts.
-fn learn_store(home: &std::path::Path, session: Option<&str>) -> (usize, usize, usize) {
+fn learn_store(home: &std::path::Path, session: Option<&str>) -> Option<(usize, usize, usize)> {
+    learning_phase()?;
     let store = home.join("lessons.jsonl");
     let from = borg::facets::len_of(&store);
-    let got = learn::learn_in_reporting(home, session, &learn::ask_claude, learn::learning(), learn::now_ms(), &mut learn::print_step);
+    let got = learn::learn_in_reporting(home, session, &learn::ask_claude);
+    learning_phase()?;
     facets_for_written(&store, from);
+    learning_phase()?;
     cues_for_written(&store, from);
+    learning_phase()?;
     borg::vectors::refresh(&store);
     // Session end runs this in the background: publish today's counts (stats.rs) and the redacted
     // outcomes (outcome.rs `publish`) for the mesh.
+    learning_phase()?;
     borg::stats::rollup(home);
+    learning_phase()?;
     borg::outcome::publish(home);
+    learning_phase()?;
     // The selection policy's fit (select/summary.rs `refit`), after the session's lessons settled so its
     // deliveries count; never in a hook, which reads the fit cached here. A store with no outcomes has
     // nothing to fit.
@@ -211,8 +244,9 @@ fn learn_store(home: &std::path::Path, session: Option<&str>) -> (usize, usize, 
     }
     // The store's ranking (rank.rs `refresh`), from its pool log and the verdicts beside it, likewise
     // never in a hook, which reads the model saved here.
+    learning_phase()?;
     borg::rank::refresh(home);
-    got
+    Some(got)
 }
 
 /// Each lesson's memory (memory.rs) from the outcomes beside it, as JSON lines; with --session,
@@ -298,8 +332,16 @@ fn hook_cmd(name: &str, event: &str) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((name, rest)) = raw.split_first()
+        && name == "schedule"
+    {
+        std::process::exit(borg::schedule::main(rest));
+    }
+    let Some(args): Option<Vec<_>> = raw.iter().map(|s| s.to_str()).collect() else {
+        eprintln!("borg: expected UTF-8 command arguments");
+        std::process::exit(2);
+    };
     // A stop's check, detached (check_async.rs): started by the stop hook with its job file, never a
     // command of the table (`borg check` alone stays unknown).
     if let ["check", "--job", job] = args.as_slice() {
@@ -321,7 +363,11 @@ fn main() {
         print!("{h}");
         return;
     }
-    match args.as_slice() {
+    dispatch(&args);
+}
+
+fn dispatch(args: &[&str]) {
+    match args {
         // The harness's event on stdin (hook.rs); an unknown harness fails open, like any hook error.
         ["hook", name, event] => hook_cmd(name, event),
         ["collective", rest @ ..] => collective_cmd(rest),
@@ -329,6 +375,12 @@ fn main() {
         ["mesh", rest @ ..] => exec("mesh", rest),
         // The live page (crates/borg-web): its web stack stays out of the hook binary too.
         ["web", rest @ ..] => exec("web", rest),
+        _ => learning_commands(args),
+    }
+}
+
+fn learning_commands(args: &[&str]) {
+    match args {
         ["learn", rest @ ..] => learn_cmd(rest),
         ["vectors", rest @ ..] if rest.contains(&"--query") => {
             eprintln!("borg vectors: unknown flag --query (borg debug vectors --query)");
@@ -338,6 +390,12 @@ fn main() {
         ["debug", rest @ ..] => debug_cmd(rest),
         // `borg memory export|absorb|release|forget|reword` (memory_export.rs, forget.rs, variants.rs); `borg debug memory` is the memory view.
         ["memory", rest @ ..] => std::process::exit(borg::memory_export::main(rest)),
+        _ => setup_commands(args),
+    }
+}
+
+fn setup_commands(args: &[&str]) {
+    match args {
         ["setup", rest @ ..] => std::process::exit(borg::install::setup::main(rest)),
         ["completions", rest @ ..] => std::process::exit(borg::completions::main(rest)),
         // Crossing a collective boundary, on the engineer's word only (moves.rs).
@@ -347,6 +405,12 @@ fn main() {
             borg::stats::set_purpose("reach");
             std::process::exit(borg::reach::main(rest))
         }
+        _ => import_commands(args),
+    }
+}
+
+fn import_commands(args: &[&str]) {
+    match args {
         ["assimilate", rest @ ..] if rest.contains(&"--from-dir") => {
             borg::stats::set_purpose("assimilate");
             std::process::exit(borg::assimilate_dir::main(rest, &|prompt: &str, schema: &Value| learn::ask_model(prompt, schema)))
@@ -363,6 +427,12 @@ fn main() {
             borg::stats::set_purpose("assimilate");
             std::process::exit(borg::assimilate::main(rest, &learn::ask_claude))
         }
+        _ => decision_commands(args),
+    }
+}
+
+fn decision_commands(args: &[&str]) {
+    match args {
         ["queen", rest @ ..] => std::process::exit(borg::queen::main(rest)),
         ["notes", rest @ ..] => std::process::exit(borg::notes::main(rest, Some(borg::notes::regress_learn::after_notes))),
         ["regress", rest @ ..] => std::process::exit(borg::notes::regress_cli::main(rest)),
@@ -371,13 +441,25 @@ fn main() {
             std::process::exit(borg::review_fix::main(rest, &learn::ask_claude))
         }
         ["trust", rest @ ..] => std::process::exit(borg::trust::main(rest)),
+        _ => team_commands(args),
+    }
+}
+
+fn team_commands(args: &[&str]) {
+    match args {
         ["top", rest @ ..] => std::process::exit(borg::top::main(rest)),
         ["no", rest @ ..] => std::process::exit(borg::veto::main(rest)),
         [cmd @ ("tell" | "ask" | "pause" | "resume" | "inbox"), rest @ ..] => std::process::exit(borg::msg::main(cmd, rest)),
         ["listen", rest @ ..] => std::process::exit(borg::listen::main(rest)),
         ["handoff", rest @ ..] => std::process::exit(borg::handoff::main(rest)),
         ["why", rest @ ..] => std::process::exit(borg::why::main(rest)),
-        [cmd @ ("install" | "uninstall" | "status" | "doctor"), rest @ ..] => std::process::exit(install::main(cmd, rest)),
+        _ => system_commands(args),
+    }
+}
+
+fn system_commands(args: &[&str]) {
+    match args {
+        [cmd @ ("evolution" | "install" | "uninstall" | "status" | "doctor"), rest @ ..] => std::process::exit(install::main(cmd, rest)),
         // A newer release, and installing it (update.rs); the prompt hook runs `--check --quiet` daily.
         ["update", rest @ ..] => std::process::exit(borg::update::main(rest)),
         // The mesh daemons and borg web as services of the machine's manager (service.rs).

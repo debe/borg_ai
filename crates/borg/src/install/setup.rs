@@ -20,26 +20,31 @@ mod collectives;
 mod config;
 mod prompt;
 mod steps;
+mod vectors;
 
 use std::io::IsTerminal;
 use std::path::Path;
 
 use crate::harness::{self, Harness, Level};
 use crate::install::own::Own;
+use crate::install::refresh::Guidance;
+use crate::install::selection::{self, Review};
 use crate::install::{self, Action, Change, Targets};
 use crate::{collective, learn, runner};
 use collectives::Mesh;
 use prompt::Prompt;
 
-const USAGE: &str = "usage: borg setup [--yes] [--no-vectors] [--harness HARNESS,...|all] [--private DIR...] \
+const USAGE: &str = "usage: borg setup [--features LIST] [--max-cpu N|auto] [--max-memory-mib N|auto] [--yes] [--no-vectors] [--harness HARNESS,...|all] [--private DIR...] \
 [--team NAME --paths DIR... [--relay URL|disabled]] [--join TICKET [--paths DIR...]] [--home DIR]";
 
 /// The flags (completions.rs lists these).
-pub const FLAGS: &[&str] = &["--yes", "--no-vectors", "--harness", "--private", "--team", "--paths", "--relay", "--join", "--home"];
+pub const FLAGS: &[&str] =
+    &["--yes", "--no-vectors", "--harness", "--private", "--team", "--paths", "--relay", "--join", "--home", "--features", "--max-cpu", "--max-memory-mib"];
 
 /// The flags; each answers its question.
 #[derive(Debug, Default)]
 pub struct Opts {
+    selection: selection::Options,
     yes: bool,
     no_vectors: bool,
     harness: Option<String>,
@@ -55,19 +60,33 @@ pub struct Opts {
 impl Opts {
     /// Sets `flag` from the arguments after it; how many of them it took.
     fn set(&mut self, flag: &str, rest: &[&str]) -> Result<usize, SetupError> {
-        let values: Vec<String> = rest.iter().take_while(|a| !a.starts_with("--")).map(|a| (*a).to_string()).collect();
         match flag {
             "--yes" | "-y" => self.yes = true,
             "--no-vectors" => self.no_vectors = true,
-            "--private" => self.private = Some(values.clone()),
-            "--paths" => self.paths.clone_from(&values),
-            _ => {
-                let slot = self.value(flag).ok_or_else(|| SetupError::UnknownFlag { flag: flag.to_string() })?;
-                *slot = Some(values.first().ok_or_else(|| SetupError::NeedsValue { flag: flag.to_string() })?.clone());
-                return Ok(1);
+            "--private" | "--paths" => {
+                let values: Vec<_> = rest.iter().take_while(|a| !a.starts_with("--")).map(|a| (*a).to_string()).collect();
+                let n = values.len();
+                if flag == "--private" {
+                    self.private = Some(values);
+                } else {
+                    self.paths = values;
+                }
+                return Ok(n);
             }
+            _ => return self.single(flag, rest.first().copied()),
         }
-        Ok(if matches!(flag, "--private" | "--paths") { values.len() } else { 0 })
+        Ok(0)
+    }
+
+    fn single(&mut self, flag: &str, value: Option<&str>) -> Result<usize, SetupError> {
+        let get = || value.filter(|s| !s.is_empty() && !s.starts_with("--")).ok_or_else(|| SetupError::NeedsValue { flag: flag.to_string() });
+        if selection::FLAGS.contains(&flag) {
+            self.selection.set(flag, get()?).map_err(SetupError::Selection)?;
+        } else {
+            let slot = self.value(flag).ok_or_else(|| SetupError::UnknownFlag { flag: flag.to_string() })?;
+            *slot = Some(get()?.to_owned());
+        }
+        Ok(1)
     }
 
     fn value(&mut self, flag: &str) -> Option<&mut Option<String>> {
@@ -108,7 +127,11 @@ impl Opts {
 fn parse(args: &[&str]) -> Result<Opts, SetupError> {
     let mut o = Opts::default();
     let mut i = 0;
-    while let Some(flag) = args.get(i) {
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(&flag) = args.get(i) {
+        if !seen.insert(if flag == "-y" { "--yes" } else { flag }) {
+            return Err(SetupError::Selection("repeated option"));
+        }
         i += 1 + o.set(flag, args.get(i + 1..).unwrap_or_default())?;
     }
     o.check()?;
@@ -149,6 +172,9 @@ type Wire = (&'static dyn Harness, Vec<Change>);
 
 /// Everything setup will do, shown before the confirmation.
 struct Plan {
+    review: Review,
+    want: config::Want,
+    refresh: Guidance,
     config: Option<Change>,
     mesh: Option<Mesh>,
     /// What the vector step will do, if anything.
@@ -160,19 +186,31 @@ struct Plan {
     services_change: bool,
 }
 
+impl Plan {
+    fn prepare(o: &Opts, ask: &mut Prompt, t: &Targets, review: Review) -> Result<Self, SetupError> {
+        ask.heading("1. What is here");
+        let found = detect(t);
+        let (want, config, mesh) = configuration(o, ask, t.features.uses_store())?;
+        ask.heading("3. Wiring");
+        let requested = harnesses(o, ask, &found)?;
+        let wiring = wiring(&requested, t)?;
+        let refresh = Guidance::plan(t, &requested);
+        let mesh = mesh.filter(|m| !steps::done(m));
+        let services = t.features.uses_store() && t.env && !crate::service::off();
+        let services_change = services && services_pending(&crate::service::checks());
+        let vectors = if t.features.learning { vectors::plan(o.no_vectors) } else { None };
+        Ok(Self { review, want, refresh, config, mesh, vectors, wiring, services, services_change })
+    }
+
+    fn has_steps(&self) -> bool {
+        self.config.is_some() || !self.wiring.is_empty() || self.mesh.is_some() || self.vectors.is_some() || self.services_change
+    }
+}
+
 fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, SetupError> {
-    let t = o.home.as_deref().map_or_else(Targets::from_env, |h| Targets::under(Path::new(h)).probing());
-    ask.heading("1. What is here");
-    let found = detect(&t);
-    ask.heading("2. Collectives");
-    let (want, mesh) = collectives::choose(o, ask, collective::config_path().exists())?;
-    let config = config::change(&collective::config_path(), &want)?;
-    ask.heading("3. Wiring");
-    let wiring = wiring(&harnesses(o, ask, &found)?, &t)?;
-    let mesh = mesh.filter(|m| !steps::done(m));
-    let services = o.home.is_none() && !crate::service::off();
-    let services_change = services && services_pending(&crate::service::checks());
-    let plan = Plan { config, mesh, vectors: steps::vectors_plan(o.no_vectors), wiring, services, services_change };
+    let review = choose(o, ask)?;
+    let t = Targets::selected(o.home.as_deref().map(Path::new), review.policy.features);
+    let plan = Plan::prepare(o, ask, &t, review)?;
     ask.heading("4. The plan");
     if !show(&plan, &t) {
         println!("nothing to change");
@@ -181,42 +219,94 @@ fn run(o: &Opts, ask: &mut Prompt) -> Result<i32, SetupError> {
         return Ok(0);
     }
     let mut warns = Vec::new();
-    let (code, mesh, services) = carry_out(o, &plan, &want, &t, ask, &mut warns);
+    let (code, mesh, services) = carry_out(&plan, &t, ask, o.no_vectors, &mut warns)?;
+    if code != 0 {
+        for w in warns {
+            eprintln!("WARN {w}");
+        }
+        eprintln!("setup incomplete; fix the reported paths and run `borg setup` again");
+        return Ok(code);
+    }
+    println!("{}", selection::RELOAD);
     ask.heading("5. Check");
-    Ok(verify(o, &warns, mesh, services).max(code))
+    Ok(verify(o, &warns, mesh, services))
 }
 
-/// Once the engineer confirmed `plan`: the config (`want`) first, then the rest ([`act`]) and the services. The
-/// exit code, the mesh command that finished, and whether the services run.
-fn carry_out<'p>(o: &Opts, plan: &'p Plan, want: &config::Want, t: &Targets, ask: &mut Prompt, warns: &mut Vec<String>) -> (i32, Option<&'p Mesh>, bool) {
-    let stamp = format!("{}Z", install::utc(learn::now_ms()));
-    // Wiring without the config would put every repo into the implicit `default` team collective.
-    match plan.config.as_ref().map_or(0, |c| steps::config(c, want, &stamp)) {
-        0 => {
-            let (code, mesh) = act(o, plan, t, ask, &stamp, warns);
-            // Borg's background services (service.rs): a mesh daemon per team collective, and borg web.
-            // Not under `--home`, a sandbox no service manager serves; not after `borg service remove`.
-            (code, mesh, plan.services && crate::service::auto())
-        }
-        code => {
-            warns.push(
-                "nothing else was done (mesh, vectors, wiring, services): the collectives config could not be written; fix that and run `borg setup` again"
-                    .into(),
-            );
-            (code, None, false)
+fn choose(o: &Opts, ask: &mut Prompt) -> Result<Review, SetupError> {
+    let mut review = Review::read(crate::evolution::path()?)?;
+    let mut options = o.selection;
+    if options.features.is_none() {
+        let default = review.policy.features.to_string();
+        loop {
+            let value = ask.line("Features (messaging,learning,scheduling or none)", &default);
+            if value == default {
+                break;
+            }
+            match value.parse() {
+                Ok(f) => {
+                    options.features = Some(f);
+                    break;
+                }
+                Err(reason) => println!("{reason}; choose a comma-separated list or none"),
+            }
         }
     }
+    review.select(options)?;
+    Ok(review)
 }
 
-/// After the config is written: the mesh command, the vectors, the wiring, the import. The exit code (1
-/// for a failed mesh command or write) and the mesh command that finished.
-fn act<'p>(o: &Opts, plan: &'p Plan, t: &Targets, ask: &mut Prompt, stamp: &str, warns: &mut Vec<String>) -> (i32, Option<&'p Mesh>) {
-    let mesh = plan.mesh.as_ref().filter(|m| steps::mesh(m, plan.services, ask, warns));
-    let failed = i32::from(plan.mesh.is_some() && mesh.is_none());
-    steps::vectors(o.no_vectors, ask, warns);
-    let code = steps::wire(&plan.wiring, t, stamp).max(failed);
-    steps::import(ask);
-    (code, mesh)
+type Configuration = (config::Want, Option<Change>, Option<Mesh>);
+
+fn configuration(o: &Opts, ask: &mut Prompt, uses_store: bool) -> Result<Configuration, SetupError> {
+    if !uses_store && o.private.is_none() && o.team.is_none() && o.join.is_none() {
+        return Ok((config::Want::default(), None, None));
+    }
+    ask.heading("2. Collectives");
+    let path = collective::config_path();
+    let (want, mesh) = collectives::choose(o, ask, path.exists())?;
+    let config = config::change(&path, &want)?;
+    Ok((want, config, mesh))
+}
+
+type Outcome<'a> = (i32, Option<&'a Mesh>, bool);
+
+/// No policy lock across prompts, model calls or downloads. Revalidate on either side of each batch.
+fn carry_out<'p>(plan: &'p Plan, t: &Targets, ask: &mut Prompt, no_vectors: bool, warns: &mut Vec<String>) -> Result<Outcome<'p>, SetupError> {
+    let stamp = format!("{}Z", install::utc(learn::now_ms()));
+    let configure = || plan.config.as_ref().map_or(0, |c| steps::config(c, &plan.want, &stamp));
+    let Some(lock) = plan.review.begin(&stamp, configure)? else {
+        warns.push("nothing else was done (mesh, vectors, wiring, services): the config or evolution policy could not be written".into());
+        return Ok((1, None, false));
+    };
+    drop(lock);
+    let mesh = prepare_dependents(plan, ask, no_vectors, warns)?;
+    let lock = plan.review.batch()?;
+    let code = steps::wire(&plan.wiring, t, &stamp).max(plan.refresh.apply(t, &stamp)).max(i32::from(plan.mesh.is_some() && mesh.is_none()));
+    drop(lock);
+    let services = finish(plan, ask, code == 0)?;
+    Ok((code, mesh, services))
+}
+
+fn finish(plan: &Plan, ask: &mut Prompt, complete: bool) -> Result<bool, SetupError> {
+    if complete && plan.review.policy.features.learning {
+        steps::import(ask, &plan.review)?;
+    }
+    drop(plan.review.batch()?);
+    Ok(complete && plan.services && crate::service::auto())
+}
+
+fn prepare_dependents<'p>(plan: &'p Plan, ask: &mut Prompt, no_vectors: bool, warns: &mut Vec<String>) -> Result<Option<&'p Mesh>, SetupError> {
+    let mesh = if let Some(m) = &plan.mesh {
+        drop(plan.review.batch()?);
+        steps::mesh(m, plan.services, ask, warns, &plan.review)?.then_some(m)
+    } else {
+        None
+    };
+    if plan.review.policy.features.learning {
+        drop(plan.review.batch()?);
+        vectors::apply(no_vectors, ask, warns, &plan.review)?;
+    }
+    Ok(mesh)
 }
 
 /// Step 1: harness CLIs on PATH (the ones wired by default), the model CLI, git identity, the config.
@@ -225,6 +315,9 @@ fn detect(t: &Targets) -> Vec<&'static dyn Harness> {
     for h in harness::visible() {
         let cli = if found.iter().any(|f| f.name() == h.name()) { "installed" } else { "not installed" };
         println!("{:<9} {cli}; {}", h.name(), install::wiring(h, t));
+    }
+    if !t.features.learning {
+        return found;
     }
     let spec = std::env::var("BORG_PREDICT_MODEL").ok();
     match runner::availability(spec.as_deref(), &runner::on_path) {
@@ -300,6 +393,8 @@ fn wiring(hs: &[&'static dyn Harness], t: &Targets) -> Result<Vec<Wire>, SetupEr
 /// Prints the plan; whether there is anything to do. Each harness's changes as [`shown`].
 fn show(p: &Plan, t: &Targets) -> bool {
     p.config.iter().for_each(|c| print!("{}", install::diff(&c.path, c.before.as_deref(), c.after.as_deref())));
+    let policy = p.review.show();
+    let refresh = p.refresh.show();
     for (h, changes) in &p.wiring {
         let own = t.own(*h);
         for c in changes {
@@ -313,7 +408,7 @@ fn show(p: &Plan, t: &Targets) -> bool {
     if p.services_change {
         println!("then: borg service install (a mesh daemon per team collective, and borg web, as services)");
     }
-    p.config.is_some() || !p.wiring.is_empty() || p.mesh.is_some() || p.vectors.is_some() || p.services_change
+    policy || refresh || p.has_steps()
 }
 
 /// Whether `borg service install` would change anything, from `borg doctor`'s service lines
@@ -362,6 +457,10 @@ fn verify(o: &Opts, warns: &[String], mesh: Option<&Mesh>, services: bool) -> i3
 /// prints.
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
+    #[error(transparent)]
+    Policy(#[from] crate::evolution::EvolutionError),
+    #[error("{0}")]
+    Selection(&'static str),
     #[error("unknown flag {flag}")]
     UnknownFlag { flag: String },
     #[error("{flag} needs a value")]
@@ -468,7 +567,17 @@ mod tests {
         assert!(services_pending(&[runs, missing]), "a unit to write and start");
 
         let t = Targets::under(Path::new("/nonexistent-borg-setup-test"));
-        let plan = |services_change| Plan { config: None, mesh: None, vectors: None, wiring: Vec::new(), services: true, services_change };
+        let plan = |services_change| Plan {
+            review: Review::read(t.home.join("evolution.json")).unwrap(),
+            want: config::Want::default(),
+            refresh: Guidance::default(),
+            config: None,
+            mesh: None,
+            vectors: None,
+            wiring: Vec::new(),
+            services: true,
+            services_change,
+        };
         assert!(!show(&plan(false), &t), "a second run: nothing to change");
         assert!(show(&plan(true), &t), "only the services change: still asked before anything is written or started");
     }
@@ -476,7 +585,12 @@ mod tests {
     #[test]
     fn every_listed_flag_parses() {
         for f in FLAGS {
-            let rest: &[&str] = if matches!(*f, "--yes" | "--no-vectors") { &[] } else { &["x"] };
+            let rest: &[&str] = match *f {
+                "--yes" | "--no-vectors" => &[],
+                "--features" => &["messaging"],
+                "--max-cpu" | "--max-memory-mib" => &["auto"],
+                _ => &["x"],
+            };
             let mut o = Opts::default();
             assert!(o.set(f, rest).is_ok(), "{f}");
         }

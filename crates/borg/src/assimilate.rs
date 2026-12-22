@@ -299,6 +299,7 @@ struct Replay {
     answers_only: bool,
     /// How a prompt becomes a correction (`BORG_CORRECTION_GATE`).
     gate: learn::Gate,
+    veto: bool,
     /// Each piece of state with the cwd it was seen in.
     task: (String, String),
     said: (String, String),
@@ -329,6 +330,7 @@ impl Replay {
             ended_batch: c.ended_batch,
             refused_batch: c.refused_batch,
             gate: learn::gate(),
+            veto: crate::veto::enabled() && crate::evolution::learning_allowed(),
             ..Default::default()
         };
         if !c.cwd.is_empty() {
@@ -422,7 +424,7 @@ impl Replay {
         }
         // "borg no <reason>", as the prompt hook reads it (veto.rs): a veto episode that answers a pending
         // wordless denial, never the session's task nor a correction.
-        if let Some(reason) = crate::veto::enabled().then(|| crate::veto::reason_in(t)).flatten() {
+        if let Some(reason) = self.veto.then(|| crate::veto::reason_in(t)).flatten() {
             self.denied = None;
             let mut f = self.found(ms, "", None, reason);
             f.episode.id = crate::veto::episode_id(&self.session, ms);
@@ -1016,7 +1018,7 @@ fn ag_user(r: &mut Replay, ms: i64, step: &AgStep) {
     r.calls.clear();
     r.ended_batch.clear();
     r.refused_batch.clear();
-    let veto = crate::veto::enabled() && crate::veto::reason_in(said).is_some();
+    let veto = r.veto && crate::veto::reason_in(said).is_some();
     match question.as_str() {
         Some(q) if r.denied.is_none() && !veto && human_prompt(said) => {
             let asked = Asked { question: q.to_string(), typed: said.to_string(), ..Asked::default() };
@@ -1550,7 +1552,9 @@ fn opencode_gated(export: &Value, gate: learn::Gate) -> Vec<Found> {
     }
     let info = &export["info"];
     // 1.x names its version on the session; 2.x's export names none.
-    let mut r = Replay { session: s(&info["id"]), harness: harness::opencode::Opencode.name(), version: s(&info["version"]), gate, ..Default::default() };
+    let mut r = Replay::resume(&s(&info["id"]), harness::opencode::Opencode.name(), Carry::default());
+    r.version = s(&info["version"]);
+    r.gate = gate;
     r.at(info["directory"].as_str().or(info["location"]["directory"].as_str()).unwrap_or_default());
     for step in export["messages"].as_array().into_iter().flatten().flat_map(opencode_steps) {
         match step {
@@ -1753,13 +1757,7 @@ fn read_antigravity(opts: &Options, report: &mut Report, known: &mut BTreeSet<Pa
     }
 }
 
-/// Mine the sources, route every episode and, with `apply`, record and learn them per collective.
-/// `cfg` and `base` are the collectives config and the root store (`BORG_HOME`); `ask` is the model.
-pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str) -> Option<Value>) -> Report {
-    let mut report = Report::default();
-    let mut found: Vec<Found> = Vec::new();
-    // Where the engineer works: opencode 2 can only list sessions per project.
-    let mut known = collective_dirs(cfg);
+fn read_files(opts: &Options, report: &mut Report, known: &mut BTreeSet<PathBuf>, found: &mut Vec<Found>) {
     // Every format names its files after the session (Claude `<id>.jsonl`, omp `<ts>_<id>.jsonl`, Codex
     // `rollout-<time>-<id>.jsonl`): --session reads only the files that can be it.
     let maybe = |f: &PathBuf| opts.session.as_deref().is_none_or(|s| f.file_name().is_some_and(|n| n.to_string_lossy().contains(s)));
@@ -1778,7 +1776,14 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str)
             found.extend(r.out);
         }
     }
-    read_antigravity(opts, &mut report, &mut known, &mut found);
+}
+
+fn read_sources(opts: &Options, cfg: Option<&Config>, report: &mut Report) -> Vec<Found> {
+    let mut found = Vec::new();
+    // Read the file-based sources first: opencode 2 can only list sessions per known project.
+    let mut known = collective_dirs(cfg);
+    read_files(opts, report, &mut known, &mut found);
+    read_antigravity(opts, report, &mut known, &mut found);
     if let Some(from) = &opts.opencode {
         let mut n = 0;
         let mut each = |v: &Value| {
@@ -1800,9 +1805,14 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str)
     let wanted = |f: &Found| opts.session.as_deref().is_none_or(|s| f.episode.session == s);
     found.retain(|f| !obsolete(f, &opts.skip) && opts.since.is_none_or(|s| f.episode.ms >= s) && wanted(f));
     found.sort_by_key(|f| f.episode.ms);
+    found
+}
 
-    // Route each episode by its own cwd; off episodes are counted and dropped here.
-    let mut by: BTreeMap<String, (PathBuf, bool, Vec<Found>)> = BTreeMap::new();
+type Tallies = BTreeMap<String, (Tally, Vec<Found>)>;
+
+/// Route each episode by its own cwd. Off episodes are counted and dropped before deduplication.
+fn fresh_by_store(found: Vec<Found>, cfg: Option<&Config>, base: &Path, report: &mut Report) -> Tallies {
+    let mut tallies = Tallies::new();
     let mut off_sessions = HashSet::new();
     for f in found {
         let session = f.episode.session.clone();
@@ -1811,32 +1821,46 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str)
                 report.off_episodes += 1;
                 off_sessions.insert(session);
             }
-            Some(p) => by.entry(p.name).or_insert_with(|| (p.home, p.may_sync, Vec::new())).2.push(p.found),
+            Some(p) => {
+                let (_, episodes) = tallies.entry(p.name).or_insert_with(|| (Tally { home: p.home, may_sync: p.may_sync, ..Tally::default() }, Vec::new()));
+                episodes.push(p.found);
+            }
         }
     }
     report.off_sessions = off_sessions.len();
-
-    // Episodes not in their collective's store yet; the rest are counted as known.
-    let mut tallies: BTreeMap<String, (Tally, Vec<Found>)> = BTreeMap::new();
-    for (name, (home, may_sync, eps)) in by {
-        let mut t = Tally { home, may_sync, ..Default::default() };
-        let fresh = unknown(&t.home, eps, &mut t.known, &mut report.harnesses);
-        tallies.insert(name, (t, fresh));
+    for (tally, episodes) in tallies.values_mut() {
+        *episodes = unknown(&tally.home, std::mem::take(episodes), &mut tally.known, &mut report.harnesses);
     }
+    tallies
+}
 
-    // --limit keeps the newest new episodes across collectives, so the next run takes the next batch.
+/// `--limit` keeps the newest fresh episodes across collectives. Both passes use the same ordered
+/// stores and episodes, so an index identifies a tie without copying a store name per episode.
+fn keep_newest(tallies: &mut Tallies, n: usize) {
+    let mut newest: Vec<_> = tallies.values().flat_map(|(_, fresh)| fresh).enumerate().map(|(i, f)| (f.episode.ms, i)).collect();
+    if n >= newest.len() {
+        return;
+    }
+    newest.sort_by_key(|(ms, _)| std::cmp::Reverse(*ms));
+    let keep: HashSet<_> = newest.into_iter().take(n).map(|(_, i)| i).collect();
+    let mut index = 0;
+    for (_, fresh) in tallies.values_mut() {
+        fresh.retain(|_| {
+            let selected = keep.contains(&index);
+            index += 1;
+            selected
+        });
+    }
+}
+
+/// Mine the sources, route every episode and, with `apply`, record and learn them per collective.
+/// `cfg` and `base` are the collectives config and the root store (`BORG_HOME`); `ask` is the model.
+pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str) -> Option<Value>) -> Report {
+    let mut report = Report::default();
+    let found = read_sources(opts, cfg, &mut report);
+    let mut tallies = fresh_by_store(found, cfg, base, &mut report);
     if let Some(n) = opts.limit {
-        let mut newest: Vec<(i64, String, usize)> =
-            tallies.iter().flat_map(|(name, (_, fresh))| fresh.iter().enumerate().map(move |(i, f)| (f.episode.ms, name.clone(), i))).collect();
-        newest.sort_by_key(|(ms, ..)| std::cmp::Reverse(*ms));
-        let keep: HashSet<(String, usize)> = newest.into_iter().take(n).map(|(_, name, i)| (name, i)).collect();
-        for (name, (_, fresh)) in tallies.iter_mut() {
-            let mut i = 0;
-            fresh.retain(|_| {
-                i += 1;
-                keep.contains(&(name.clone(), i - 1))
-            });
-        }
+        keep_newest(&mut tallies, n);
     }
 
     let mut new: Vec<&Episode> = tallies.values().flat_map(|(_, fresh)| fresh).map(|f| &f.episode).collect();
@@ -1861,7 +1885,7 @@ pub fn run(opts: &Options, cfg: Option<&Config>, base: &Path, ask: &dyn Fn(&str)
         if opts.apply {
             apply_fresh(&mut t, fresh, cands, &mut engineers);
             eprintln!("learning {name}: one model call per episode, in order (each sees the lessons before it)");
-            (t.new_lessons, t.merged, t.pending) = learn::learn_in_reporting(&t.home, None, ask, learn::learning(), learn::now_ms(), &mut learn::print_step);
+            (t.new_lessons, t.merged, t.pending) = learn::learn_in_reporting(&t.home, None, ask);
             crate::vectors::refresh(&t.home.join("lessons.jsonl"));
         }
         report.collectives.insert(name, t);
@@ -2269,7 +2293,7 @@ mod tests {
 
     #[test]
     fn a_veto_prompt_is_replayed_as_the_hook_reads_it() {
-        let mut r = Replay { session: "sess-veto-1".into(), ..Default::default() };
+        let mut r = Replay::resume("sess-veto-1", "claude", Carry::default());
         r.prompt(1, "fix the merge lookup");
         r.prompt(2, "borg no: never read the commit log");
         r.prompt(3, "no, use the review API");

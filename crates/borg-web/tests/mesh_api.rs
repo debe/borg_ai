@@ -153,7 +153,14 @@ fn seed(home: &Path, a: &str, b: &str, now: i64) -> Seeded {
     std::fs::write(presence::synced_path(home), json!({ b: at(1500) }).to_string()).unwrap();
     std::fs::write(home.join("mesh").join("peers.json"), json!({ b: "127.0.0.1:4433" }).to_string()).unwrap();
     // Ann's drone on this machine.
-    presence::touch(home, "corp", "claude", "prompt", &json!({"session_id": "s-a", "cwd": "/work/app", "prompt": "fix the parser"}), now).unwrap();
+    presence::touch(
+        (home, "corp"),
+        ("claude", "prompt"),
+        &json!({"session_id": "s-a", "cwd": "/work/app", "prompt": "fix the parser"}),
+        now,
+        borg::evolution::Features::default(),
+    )
+    .unwrap();
     Seeded { to_all: to_all.id, to_ann: to_ann.id, offer: h, msgs: msgs.into() }
 }
 

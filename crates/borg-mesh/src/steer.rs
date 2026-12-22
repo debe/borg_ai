@@ -15,13 +15,11 @@
 //! - **Enforce** (`enforce`), every round and after the membership changed: an admission whose node
 //!   lost the right to steer goes, so its pause no longer holds here, and so does an expired one
 //!   (borg steer.rs `keep_bounded`), so the file goes and the hook is back to one failed stat.
-//! - **Veto**: when a round admitted any, and at every `enforce` (a failed record, or one made while
-//!   learning was off, is retried), borg veto.rs `apply_messages` records each veto for a session of
-//!   this node once.
+//! - **Veto**: after admission and at every `enforce`, `borg::veto::apply_messages` retries unrecorded vetoes
+//!   for sessions of this node, only when messaging and learning are both on.
 //!
 //! 0.3.0 sent signed directives in its `Live` frame; they are ignored (sync.rs `Live`).
 
-use std::fmt;
 use std::path::Path;
 
 use borg::msg::Message;
@@ -29,36 +27,9 @@ use borg::steer::{Admission, Dropped, Role};
 
 use crate::membership::Membership;
 
-/// Why another node's privileged message does not count here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refusal {
-    /// A member whose role may not steer (`member`, `observe`).
-    Role(String),
-    Revoked,
-    Unknown,
-}
+mod roles;
 
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Refusal::Role(r) => write!(f, "role {r} may not steer"),
-            Refusal::Revoked => write!(f, "revoked node"),
-            Refusal::Unknown => write!(f, "unknown node"),
-        }
-    }
-}
-
-/// The role a privileged message from `node` counts under in `m`.
-///
-/// # Errors
-/// The `Refusal` when it does not count.
-pub fn check(m: &Membership, node: &str) -> Result<Role, Refusal> {
-    match m.role_of(node) {
-        Some(r) => Role::of_member(r).ok_or_else(|| Refusal::Role(r.to_string())),
-        None if m.revoked.iter().any(|x| x.key == node) => Err(Refusal::Revoked),
-        None => Err(Refusal::Unknown),
-    }
-}
+pub use roles::{Refusal, check};
 
 /// What a round admitted and refused.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +39,8 @@ pub struct Admitted {
 }
 
 /// Admits the privileged messages among `got`, lines new to this node `me` whose origin verified as
-/// their node, under `m` (module doc). Refused ones are logged. The caller records the vetoes among
-/// them (`veto::apply_messages`) once it holds no lock, as that reads the whole log and the outcomes.
+/// their node, under `m` (module doc). Refused ones are logged. The caller runs `borg::veto::apply_messages` once
+/// it holds no lock, as that reads the whole log and the outcomes.
 ///
 /// # Errors
 /// When the admissions cannot be written.

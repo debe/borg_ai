@@ -276,35 +276,49 @@ pub fn pause_reason(m: &Message, role: Role) -> String {
     format!("[borg] This session is paused by {}: wait for the engineer, do not retry. It runs again after `borg resume`.", who(m, role))
 }
 
+/// The session's known start and the hook's current time, both in milliseconds.
+type SessionTimes = (Option<i64>, i64);
+
 /// The hook's call around everything else the hook would answer (`inner`: the checkpoint). At a tool
 /// call it refuses while paused and says nothing otherwise (`inner` is not called); at a stop while
 /// paused it neither blocks nor runs `inner`. `started` is the session's start (presence.rs).
 ///
 /// The same refusal fences a session whose hand-off someone else took (handoff/fence.rs), scoped to
 /// the repos it handed off: there only its edits are refused, and its stop runs as ever.
-pub fn around(home: &Path, event: &str, input: &Value, started: Option<i64>, now: i64, inner: impl FnOnce() -> Option<Value>) -> Option<Value> {
+pub fn around(home: &Path, event: &str, input: &Value, times: SessionTimes, inner: impl FnOnce() -> Option<Value>) -> Option<Value> {
+    let (started, now) = times;
     // Fast path: nobody ever steered this collective on this machine.
     let steered = active(home);
     if !steered && event != "pre_tool" {
         return inner();
     }
     let session = input.get("session_id").and_then(Value::as_str).unwrap_or_default();
-    let tool = || input.get("tool_name").and_then(Value::as_str).unwrap_or_default().into();
-    let deny = |why: String| json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}});
     match event {
         "pre_tool" => {
+            let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or_default();
             if let Some((m, role)) = steered.then(|| pause(home, session, started, now)).flatten() {
-                crate::stats::count(home, crate::stats::PAUSE_REFUSED, session, |ev| ev.why = tool());
-                return Some(deny(pause_reason(&m, role)));
+                crate::stats::count(home, crate::stats::PAUSE_REFUSED, session, |ev| ev.why = tool.into());
+                return Some(deny(&pause_reason(&m, role)));
             }
-            let why = crate::handoff::refusal(home, session, input)?;
-            crate::stats::count(home, crate::stats::HANDOFF_REFUSED, session, |ev| ev.why = tool());
-            Some(deny(why))
+            let out = ownership_refusal(home, input)?;
+            crate::stats::count(home, crate::stats::HANDOFF_REFUSED, session, |ev| ev.why = tool.into());
+            Some(out)
         }
         // Paused: the session stopping is the session waiting; no conscience round, no question.
         "stop" if paused(home, session, started, now) => None,
         _ => inner(),
     }
+}
+
+/// A recorded hand-off refusal does not depend on steering or the feature selection.
+pub(crate) fn ownership_refusal(home: &Path, input: &Value) -> Option<Value> {
+    let session = input.get("session_id").and_then(Value::as_str).unwrap_or_default();
+    let why = crate::handoff::refusal(home, session, input)?;
+    Some(deny(&why))
+}
+
+fn deny(why: &str) -> Value {
+    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": why}})
 }
 
 /// Drops entries past the TTL (with slack) and keeps the `KEEP` newest, in their order.
@@ -425,13 +439,13 @@ mod tests {
     }
 
     fn pre(home: &Path, session: &str, now: i64) -> Option<Value> {
-        around(home, "pre_tool", &ev(session), Some(0), now, || panic!("not called at pre_tool"))
+        around(home, "pre_tool", &ev(session), (Some(0), now), || panic!("not called at pre_tool"))
     }
 
     #[test]
     fn nothing_steered_is_untouched_and_free() {
         let home = tmp("none");
-        let out = around(&home, "stop", &ev("s1"), Some(0), 10, || Some(json!({"decision": "block", "reason": "conscience"})));
+        let out = around(&home, "stop", &ev("s1"), (Some(0), 10), || Some(json!({"decision": "block", "reason": "conscience"})));
         assert_eq!(out, Some(json!({"decision": "block", "reason": "conscience"})));
         assert_eq!(pre(&home, "s1", 10), None);
         assert!(!home.exists(), "no file written when nobody steers");
@@ -471,18 +485,18 @@ mod tests {
         arrive(&home, &steer(Kind::Pause, PEER, "s1", "", 100), Some(Role::Admin));
         assert!(pre(&home, "s1", 200).is_some());
         assert_eq!(pre(&home, "s2", 200), None, "another session runs on");
-        assert_eq!(around(&home, "stop", &ev("s1"), Some(0), 200, || panic!("no conscience while paused")), None, "stopping is waiting");
-        assert_eq!(around(&home, "prompt", &ev("s1"), Some(0), 200, || Some(json!({"x": 1}))), Some(json!({"x": 1})), "a prompt runs as ever");
+        assert_eq!(around(&home, "stop", &ev("s1"), (Some(0), 200), || panic!("no conscience while paused")), None, "stopping is waiting");
+        assert_eq!(around(&home, "prompt", &ev("s1"), (Some(0), 200), || Some(json!({"x": 1}))), Some(json!({"x": 1})), "a prompt runs as ever");
         arrive(&home, &steer(Kind::Veto, PEER, "s1@n9", "no", 250), Some(Role::Admin));
         assert!(pre(&home, "s1", 260).is_some(), "a veto does not lift the pause");
         arrive(&home, &steer(Kind::Resume, PEER, "s1", "", 300), Some(Role::Admin));
         assert_eq!(pre(&home, "s1", 400), None, "resumed");
         let c = Some(json!({"decision": "block", "reason": "c"}));
-        assert_eq!(around(&home, "stop", &ev("s1"), Some(0), 400, || c.clone()), c);
+        assert_eq!(around(&home, "stop", &ev("s1"), (Some(0), 400), || c.clone()), c);
         // A broadcast pause holds for the sessions running when it was sent.
         arrive(&home, &steer(Kind::Pause, PEER, msg::ALL, "freeze", 500), Some(Role::Steer));
-        assert!(around(&home, "pre_tool", &ev("old"), Some(400), 600, || None).is_some());
-        assert_eq!(around(&home, "pre_tool", &ev("new"), Some(500 + msg::SKEW_MS + 1), 600, || None), None, "started after it");
+        assert!(around(&home, "pre_tool", &ev("old"), (Some(400), 600), || None).is_some());
+        assert_eq!(around(&home, "pre_tool", &ev("new"), (Some(500 + msg::SKEW_MS + 1), 600), || None), None, "started after it");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -495,11 +509,11 @@ mod tests {
         let local = format!("{}@{here}", msg::LOCAL);
         arrive(&home, &steer(Kind::Pause, PEER, &local, "", 100), Some(Role::Steer));
         arrive(&home, &steer(Kind::Pause, &here, &format!("{}@{PEER}", msg::LOCAL), "", 100), Some(Role::Local));
-        assert_eq!(around(&home, "pre_tool", &ev("s1"), Some(0), 200, || None), None, "a peer's local@<this node>, or this node's local@<a peer>");
+        assert_eq!(around(&home, "pre_tool", &ev("s1"), (Some(0), 200), || None), None, "a peer's local@<this node>, or this node's local@<a peer>");
         arrive(&home, &steer(Kind::Pause, &here, &local, "hold", 300), Some(Role::Local));
-        assert!(around(&home, "pre_tool", &ev("s1"), Some(0), 400, || None).is_some(), "this node's own local pause");
+        assert!(around(&home, "pre_tool", &ev("s1"), (Some(0), 400), || None).is_some(), "this node's own local pause");
         arrive(&home, &steer(Kind::Resume, &here, &local, "", 500), Some(Role::Local));
-        assert_eq!(around(&home, "pre_tool", &ev("s1"), Some(0), 600, || None), None, "resumed with local");
+        assert_eq!(around(&home, "pre_tool", &ev("s1"), (Some(0), 600), || None), None, "resumed with local");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -518,7 +532,7 @@ mod tests {
         let home = tmp("broken");
         std::fs::create_dir_all(admitted_path(&home)).expect("a directory where the file should be");
         assert_eq!(pre(&home, "s1", 1), None);
-        assert_eq!(around(&home, "stop", &ev("s1"), Some(0), 1, || Some(json!({"x": 1}))), Some(json!({"x": 1})));
+        assert_eq!(around(&home, "stop", &ev("s1"), (Some(0), 1), || Some(json!({"x": 1}))), Some(json!({"x": 1})));
         let _ = std::fs::remove_dir_all(&home);
         arrive(&home, &steer(Kind::Pause, PEER, "s1", "", 100), Some(Role::Steer));
         std::fs::write(msg::path(&home), "garbage {\n").expect("garbled log");

@@ -1,4 +1,4 @@
-//! The installed `borg` skill (install/skill.rs `FILES`) names only commands and flags that exist: every
+//! The installed `borg` skill names only commands and flags that exist: every
 //! `borg <command>` in it is in `borg help`, every `borg mesh <command>` in borg-mesh's usage, and every
 //! flag it gives `setup`, `install`, `uninstall`, `vectors` or `mesh` is one that command accepts. So the
 //! skill cannot drift from the CLI it teaches.
@@ -6,11 +6,12 @@
 // Not production code: tests, benches and examples may unwrap, expect and panic (docs/design/errors.md).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use borg::install::skill::FILES;
+use borg::evolution::Features;
+use borg::install::skill::{FILES, rendered};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -57,7 +58,92 @@ fn flags(words: &[String]) -> Vec<String> {
 }
 
 fn all_mentions() -> Vec<(String, Vec<String>)> {
-    FILES.iter().flat_map(|(_, md)| code(md)).flat_map(|s| mentions(&s)).collect()
+    rendered(Features { scheduling: true, ..Features::default() }).iter().flat_map(|(_, md)| code(md)).flat_map(|s| mentions(&s)).collect()
+}
+
+fn skill_description(skill: &str) -> String {
+    let (front, _) = skill.strip_prefix("---\n").and_then(|s| s.split_once("\n---\n")).expect("frontmatter first");
+    let mut front: BTreeMap<String, String> = serde_norway::from_str(front).expect("strict YAML, as Codex and opencode parse it");
+    assert_eq!(front.get("name").map(String::as_str), Some("borg"));
+    let description = front.remove("description").expect("a description");
+    assert!(description.len() <= 1024, "opencode's limit");
+    description
+}
+
+fn check_local_links(from: &str, body: &str, files: &BTreeMap<&str, &str>, pattern: &regex::Regex) {
+    for link in pattern.captures_iter(body).map(|m| m.get(1).unwrap().as_str()) {
+        if link.contains("://") {
+            continue;
+        }
+        let (file, anchor) = link.split_once('#').unwrap_or((link, ""));
+        let dest = if file.is_empty() { PathBuf::from(from) } else { Path::new(from).parent().unwrap().join(file) };
+        let text = files.get(dest.to_str().unwrap()).unwrap_or_else(|| panic!("{from} links to missing {link}"));
+        if !anchor.is_empty() {
+            let headings = text.lines().filter_map(|s| s.trim_start_matches('#').strip_prefix(' '));
+            assert!(headings.map(slug).any(|s| s == anchor), "{from} links to missing {link}");
+        }
+    }
+}
+
+fn slug(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            '_' | '-' => Some(c),
+            _ => c.is_alphanumeric().then_some(c),
+        })
+        .collect()
+}
+
+fn check_selection(features: Features, links: &regex::Regex) {
+    let variant = rendered(features);
+    let files: BTreeMap<_, _> = variant.iter().map(|(rel, text)| (*rel, text.as_ref())).collect();
+    let desc = skill_description(files["SKILL.md"]);
+    for word in ["borg", "collective", "mesh"] {
+        assert!(desc.contains(word), "{features}: {desc}");
+    }
+    assert_eq!(desc.contains("messages between sessions"), features.messaging);
+    assert_eq!(desc.contains("vectors"), features.learning);
+    assert_eq!(desc.contains("heavy builds"), features.scheduling);
+    assert_eq!(files.contains_key("references/handoff.md"), features.messaging);
+    assert_eq!(files.contains_key("references/vectors.md"), features.learning);
+    for (&rel, &text) in &files {
+        assert!(!text.contains("<!-- borg:"), "{rel} exposed a template marker for {features}");
+        check_local_links(rel, text, &files, links);
+    }
+    assert_guidance(&files, features);
+}
+
+fn assert_guidance(files: &BTreeMap<&str, &str>, features: Features) {
+    for (enabled, terms) in [
+        (features.messaging, &["borg tell", "borg handoff", "borg pause", "borg ask", "borg inbox", "--role steer"][..]),
+        (features.learning, &["borg vectors", "borg learn", "borg correct", "borg assimilate", "BORG_REGRESS=learn", "BORG_PREDICT_MODEL", "BORG_SELECT"][..]),
+        (features.scheduling, &["borg schedule run", "borg schedule resize", "borg schedule status", "BORG_SCHEDULE_CPU", "BORG_SCHEDULE_MEMORY_MIB", "--no-daemon", "Schedule ready work"][..]),
+    ] {
+        for term in terms {
+            assert_eq!(files.values().any(|text| text.contains(term)), enabled, "{features}: {term}");
+        }
+    }
+    assert!(files["SKILL.md"].contains("borg memory forget <id>"), "erasure remains documented");
+}
+
+#[test]
+fn every_selection_loads_as_a_skill_and_teaches_only_enabled_automation() {
+    let pattern = regex::Regex::new(r"\]\(([^\s)]+)\)").unwrap();
+    for messaging in [false, true] {
+        for learning in [false, true] {
+            for scheduling in [false, true] {
+                check_selection(Features { messaging, learning, scheduling }, &pattern);
+            }
+        }
+    }
+    let raw = BTreeMap::from(FILES);
+    let desc = skill_description(raw["SKILL.md"]);
+    assert!(desc.contains("messages between sessions") && desc.contains("vectors"));
+    for (rel, text) in &raw {
+        check_local_links(rel, text, &raw, &pattern);
+    }
 }
 
 #[test]
@@ -74,7 +160,7 @@ fn every_markdown_file_of_the_skill_is_installed() {
             }
         }
     }
-    let shipped: BTreeSet<String> = FILES.iter().map(|(f, _)| (*f).to_string()).collect();
+    let shipped: BTreeSet<String> = rendered(Features { scheduling: true, ..Features::default() }).into_iter().map(|(f, _)| f.to_string()).collect();
     assert_eq!(on_disk.into_iter().collect::<BTreeSet<_>>(), shipped, "install/skill.rs FILES lists every file under assets/skills/borg");
 }
 

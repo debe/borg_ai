@@ -47,7 +47,10 @@
 // borg is found via $BORG_BIN, else `borg` on PATH. Plain erasable TypeScript, so omp (Bun) loads
 // it as an extension and `node --test` runs its contract test without a build step.
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 
 type Json = Record<string, unknown>;
 
@@ -215,7 +218,7 @@ export function runBorg(event: string, payload: Canonical, timeoutMs: number, si
 		};
 		// Before spawning: a spawn failure (ENOENT) is emitted later, with no listener to take it.
 		if (signal?.aborted) return resolve(null);
-		let child: ReturnType<typeof spawn>;
+		let child: ChildProcess;
 		try {
 			// BORG_STOP_BUDGET_MS: at a stop borg keeps its model call and its expert drone inside this
 			// timeout, so its answer arrives.
@@ -276,18 +279,47 @@ export function shownIds(out: unknown): Set<string> {
 
 /** A wake of the waiter: its text and the ids of its messages (none from an older waiter: never taken
  *  as shown), for the answer and for the hooks that show them meanwhile. */
-export type Wake = { wake: string; ids: string[] };
+export type Wake = { wake: string; ids: string[]; policy_sha256?: string };
 
-/** One line of the waiter (`borg listen --stream`): a wake to send in, a note, or its last line. */
-export type StreamLine = Wake | { note: string } | { end: string };
+/** The policy's exact bytes, without blocking on a non-file. A dangling symlink is not absence. */
+function policyStamp(): string | null {
+	const home = process.env.HOME;
+	if (!home) return "missing";
+	const path = `${home}/.config/borg/evolution.json`;
+	try {
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+		try {
+			return fstatSync(fd).isFile() ? createHash("sha256").update(readFileSync(fd)).digest("hex") : null;
+		} finally {
+			closeSync(fd);
+		}
+	} catch (e) {
+		if (!(e instanceof Error && "code" in e && e.code === "ENOENT")) return null;
+	}
+	try {
+		for (let at = path; at !== dirname(at); at = dirname(at)) {
+			const entry = lstatSync(at, { throwIfNoEntry: false });
+			if (!entry) continue;
+			if (at === path) return null;
+			return (entry.isSymbolicLink() ? statSync(at) : entry).isDirectory() ? "missing" : null;
+		}
+		return "missing";
+	} catch {
+		return null;
+	}
+}
+
+/** A cancellation concerns only wakes still held for a later turn, never an ongoing send. */
+export type StreamLine = Wake | { cancel_policy: string } | { note: string } | { end: string };
 
 export function streamLine(line: string): StreamLine | undefined {
 	try {
 		const v = JSON.parse(line);
 		if (typeof v?.wake === "string" && v.wake.trim()) {
 			const ids = Array.isArray(v.ids) ? v.ids.filter((i: unknown) => typeof i === "string") : [];
-			return { wake: v.wake, ids };
+			return { wake: v.wake, ids, ...(v.policy_sha256 === undefined ? {} : { policy_sha256: typeof v.policy_sha256 === "string" ? v.policy_sha256 : "" }) };
 		}
+		if (typeof v?.cancel_policy === "string") return { cancel_policy: v.cancel_policy };
 		if (typeof v?.note === "string") return { note: v.note };
 		if (typeof v?.end === "string") return { end: v.end };
 	} catch {}
@@ -296,7 +328,7 @@ export function streamLine(line: string): StreamLine | undefined {
 
 /** Tells the waiter `child` whether the wake for `ids` went in (`sent`) or omp refused it (`failed`): one
  *  JSON line on its stdin. Fails open: a waiter gone meanwhile hears nothing. */
-export function answerWake(child: ReturnType<typeof spawn> | undefined, how: "sent" | "failed", ids: string[]): void {
+export function answerWake(child: ChildProcess | undefined, how: "sent" | "failed", ids: string[]): void {
 	try {
 		if (ids.length && child?.stdin?.writable) child.stdin.write(`${JSON.stringify({ [how]: ids })}\n`);
 	} catch {}
@@ -305,8 +337,8 @@ export function answerWake(child: ReturnType<typeof spawn> | undefined, how: "se
 /** The session's waiter, `borg listen --stream --session <id> --dir <cwd>`: each wake to `onWake`,
  *  `onEnd` once it exits; its stdin takes the answers (`answerWake`). Its stderr is dropped; a spawn
  *  failure ends it at once (fails open). */
-export function startStream(session: string, cwd: string, onWake: (wake: Wake) => void, onEnd: () => void): ReturnType<typeof spawn> | undefined {
-	let child: ReturnType<typeof spawn>;
+export function startStream(session: string, cwd: string, onWake: (wake: Wake) => void, onCancel: (stamp: string) => void, onEnd: () => void): ChildProcess | undefined {
+	let child: ChildProcess;
 	try {
 		child = spawn(process.env.BORG_BIN || "borg", ["listen", "--stream", "--session", session, "--dir", cwd], { stdio: ["pipe", "pipe", "ignore"] });
 	} catch {
@@ -322,6 +354,7 @@ export function startStream(session: string, cwd: string, onWake: (wake: Wake) =
 			const line = streamLine(rest.slice(0, nl));
 			rest = rest.slice(nl + 1);
 			if (line && "wake" in line) onWake(line);
+			else if (line && "cancel_policy" in line) onCancel(line.cancel_policy);
 		}
 	});
 	let ended = false;
@@ -819,7 +852,7 @@ export default function borg(pi: any): void {
 	};
 
 	// Each listening session's waiter (`borg listen --stream`) in this omp process.
-	const streams = new Map<string, ReturnType<typeof spawn>>();
+	const streams = new Map<string, ChildProcess>();
 	// Each session's turn: whether omp runs one, the wakes held until it ends, and the messages its hooks
 	// handed the model (`shown`), cleared at its end: a later wake names only messages not shown when the
 	// waiter looked (listen.rs `news`), and the set never grows for the session's life. `read`: how many
@@ -839,21 +872,35 @@ export default function borg(pi: any): void {
 			ui.setStatus("borg", footer(streams.has(session), t?.held.reduce((n, w) => n + w.ids.filter(isMessage).length, 0) ?? 0, t?.read ?? 0));
 		} catch {}
 	};
-	/** Whether the turn `t` handed the model every message the wake `w` names; never for one that names
-	 *  none (an older waiter's). */
-	const allShown = (t: Turn, w: Wake) => w.ids.length > 0 && w.ids.every((i) => t.seen.has(i));
+	/** A wake fully delivered by hooks needs no new turn, but the waiter still needs its receipt. */
+	const settledByHooks = (session: string, t: Turn, w: Wake) => {
+		if (!w.ids.length || !w.ids.every((i) => t.seen.has(i))) return false;
+		answerWake(streams.get(session), "sent", w.ids);
+		return true;
+	};
 	/** Sends the session's `wakes` in, as one message that starts the next turn, and tells its waiter
 	 *  whether it went in; false when omp refused it (the waiter then wakes the session again). */
 	const wakeIn = (session: string, wakes: Wake[]): boolean => {
+		const child = streams.get(session);
+		// Legacy streams have no stamp: reload the harness after upgrading to protect those too.
+		if (wakes.some((w) => w.policy_sha256 !== undefined)) {
+			const stamp = policyStamp();
+			wakes = wakes.filter((w) => {
+				if (w.policy_sha256 === undefined || w.policy_sha256 === stamp) return true;
+				answerWake(child, "failed", w.ids);
+				return false;
+			});
+		}
+		if (!wakes.length) return false;
 		const ids = wakes.flatMap((w) => w.ids);
 		try {
 			// The ids ride in `details`, which omp hands the renderer and keeps from the model.
 			const details = { ids: wakes.map((w) => w.ids) };
 			pi.sendMessage({ customType: "borg-listen", content: wakes.map((w) => w.wake).join("\n\n"), display: true, details }, { deliverAs: "nextTurn", triggerTurn: true });
-			answerWake(streams.get(session), "sent", ids);
+			answerWake(child, "sent", ids);
 			return true;
 		} catch {
-			answerWake(streams.get(session), "failed", ids);
+			answerWake(child, "failed", ids);
 			return false;
 		}
 	};
@@ -876,14 +923,14 @@ export default function borg(pi: any): void {
 			if (!t.seen.has(i) && isMessage(i)) t.read++;
 			t.seen.add(i);
 		}
-		t.held = t.held.filter((w) => !allShown(t, w));
+		t.held = t.held.filter((w) => !settledByHooks(session, t, w));
 	};
 	/** The session's waiter, unless one runs: its wakes go in as a custom message that starts the next
 	 *  turn, at once on an idle session, else once its turn ended (`idle`). */
 	const arm = (session: string, cwd: string) => {
 		if (streams.has(session)) return;
 		// Declared first: a spawn that fails ends the stream before startStream returns.
-		let child: ReturnType<typeof spawn> | undefined;
+		let child: ChildProcess | undefined;
 		child = startStream(
 			session,
 			cwd,
@@ -892,11 +939,21 @@ export default function borg(pi: any): void {
 				// One whose messages the turn showed before it arrived (the waiter looked before that hook)
 				// is dropped at once.
 				if (t.busy) {
-					if (!allShown(t, wake)) t.held.push(wake);
+					if (!settledByHooks(session, t, wake)) t.held.push(wake);
 				} else {
 					// The wake's own turn: a later wake waits for its end.
 					t.busy = wakeIn(session, [wake]);
 				}
+				paint(session);
+			},
+			(stamp) => {
+				if (streams.get(session) !== child) return;
+				const t = turn(session);
+				t.held = t.held.filter((w) => {
+					if (w.policy_sha256 !== stamp) return true;
+					answerWake(child, "failed", w.ids);
+					return false;
+				});
 				paint(session);
 			},
 			() => {

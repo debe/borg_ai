@@ -32,9 +32,9 @@
 //! `kickstart -k`) instead of reloading every file. A unit is restarted when its file changed or that
 //! version is not this borg's, started when it does not run (a unit systemd restarts after failures
 //! does not), so the several `borg install <h> --apply` of one update restart once.
-//! `borg service remove` writes `off: true` and removes the units; `borg setup` and `borg install <h>
-//! --apply` (`auto`) then leave them off, and `borg update` skips its `borg service install` step.
-//! `borg service install` turns them on again: it records that first, whatever its steps do.
+//! `borg service remove` writes `off: true` and removes the units; setup, install and update then
+//! leave them off. An update without messaging or learning uses `borg service restart` to refresh
+//! only existing units. `borg service install` turns services on again before applying its steps.
 //!
 //! Every path comes from HOME (and XDG_CONFIG_HOME) and every command goes through a `Run`, so tests
 //! use a temporary home and stub managers; a systemd user manager whose HOME is another is left alone,
@@ -564,13 +564,18 @@ impl<'a> Host<'a> {
         format!("gui/{}/{label}", self.uid)
     }
 
-    /// The managed web's process, if it runs.
-    fn web_pid(&self) -> Option<u32> {
+    pub(crate) fn owns_web(&self) -> bool {
         let name = self.backend.name(&Service::Web);
-        // No unit of borg's: no manager to ask.
-        if !std::fs::read_to_string(self.dir.join(self.backend.file(&name))).is_ok_and(|t| owned(&t)) {
+        std::fs::read_to_string(self.dir.join(self.backend.file(&name))).is_ok_and(|t| owned(&t))
+    }
+
+    /// The managed web's process, if it runs under this HOME's manager.
+    fn web_pid(&self) -> Option<u32> {
+        if !self.owns_web() {
             return None;
         }
+        self.reach().ok()?;
+        let name = self.backend.name(&Service::Web);
         self.states(&[name.as_str()]).remove(&name).and_then(|s| s.pid)
     }
 
@@ -689,7 +694,7 @@ fn units(h: &Host, wanted: &[Service]) -> Vec<Unit> {
         .collect()
 }
 
-/// Borg's own files in the unit directory that no wanted unit is: (name, path).
+/// Borg's own files other than the supplied units: (name, path). An empty slice finds all of them.
 fn orphans(h: &Host, units: &[Unit]) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(&h.dir)
         .into_iter()
@@ -746,6 +751,17 @@ impl Report {
     fn fail(&mut self, line: String) {
         self.lines.push(line);
         self.failed = true;
+    }
+
+    fn print(&self) -> i32 {
+        for line in &self.lines {
+            if self.failed && !line.starts_with("service") {
+                eprintln!("borg service: {line}");
+            } else {
+                println!("{line}");
+            }
+        }
+        i32::from(self.failed)
     }
 
     /// Runs a manager command, a failure reported as `what`.
@@ -923,26 +939,37 @@ fn install(h: &Host, wanted: &[Service], rec: &mut Record) -> Report {
     r
 }
 
-/// `borg service restart`: every installed borg unit restarted (started when it does not run).
-fn restart(h: &Host, wanted: &[Service], rec: &mut Record) -> Report {
+/// `borg service restart`: start or restart installed borg units, without reconciling collectives
+/// or installing files. It also serves updates that must not provision services.
+fn restart(h: &Host, rec: &mut Record) -> Report {
+    if rec.off {
+        return Report::skip("services: off (borg service remove); `borg service install` turns them on".into());
+    }
+    if let Some(why) = h.dev() {
+        return Report::skip(format!("services: none, {why}"));
+    }
+    let here = orphans(h, &[]);
+    if here.is_empty() {
+        return Report::skip("services: none installed".into());
+    }
+    if let Err(why) = h.reach() {
+        return Report::failure(format!("services: could not restart installed units: {why}"));
+    }
+    restart_installed(h, &here, rec)
+}
+
+fn restart_installed(h: &Host, here: &[(String, PathBuf)], rec: &mut Record) -> Report {
     let mut r = Report::default();
-    let units = units(h, wanted);
-    let (here, missing): (Vec<&Unit>, Vec<&Unit>) = units.iter().partition(|u| u.now.as_deref().is_some_and(owned));
-    for u in missing {
-        r.lines.push(format!("service {}: not installed (borg service install)", u.name));
-    }
-    let names: Vec<&str> = here.iter().map(|u| u.name.as_str()).collect();
-    if names.is_empty() {
-        return r;
-    }
+    let names: Vec<&str> = here.iter().map(|(name, _)| name.as_str()).collect();
     let ok = match h.backend {
         Backend::Systemd => r.call(h, &[&["restart"], &names[..]].concat(), "restarting"),
         Backend::Launchd => {
             let states = h.states(&names);
-            here.iter().fold(true, |ok, u| {
-                let did = match states.contains_key(&u.name) {
-                    true => r.call(h, &["kickstart", "-k", &h.target(&u.name)], "restarting"),
-                    false => r.call(h, &["bootstrap", &h.domain(), &u.path.display().to_string()], "loading"),
+            here.iter().fold(true, |ok, (name, path)| {
+                let did = if states.contains_key(name) {
+                    r.call(h, &["kickstart", "-k", &h.target(name)], "restarting")
+                } else {
+                    r.call(h, &["bootstrap", &h.domain(), &path.display().to_string()], "loading")
                 };
                 ok && did
             })
@@ -1107,12 +1134,30 @@ fn ensure(h: &Host, rec: &mut Record) -> Report {
         return Report::skip(format!("services: none, {why}"));
     }
     if let Err(why) = h.reach() {
-        return Report::skip(format!("services: {why}"));
+        let advice = match &why {
+            ServiceError::NoSession | ServiceError::NotOnPath { .. } | ServiceError::NoAnswer { .. } => "; run `borg mesh serve` and `borg web` by hand",
+            _ => "",
+        };
+        return Report::skip(format!("services: {why}{advice}"));
     }
     match wanted_here(&h.base) {
         Ok(w) => install(h, &w, rec),
         Err(e) => Report::failure(format!("services: left as they are, the collectives config is invalid ({e})")),
     }
+}
+
+fn status(h: &Host, rec: &Record) -> i32 {
+    let kind = match h.backend {
+        Backend::Systemd => "systemd user units",
+        Backend::Launchd => "launchd agents",
+    };
+    let by = rec.version.as_deref().map_or_else(|| "never (re)started by borg".to_string(), |v| format!("last (re)started by borg {v}"));
+    println!("services: {kind} in {}; {by}", h.dir.display());
+    let checks = checks_on(h, wanted_here(&h.base));
+    for (level, message) in &checks {
+        println!("{} {message}", level.tag());
+    }
+    i32::from(checks.iter().any(|(level, _)| *level == Level::Fail))
 }
 
 /// `borg service [status|install|restart|remove]`; the exit code.
@@ -1135,19 +1180,7 @@ pub fn main(args: &[&str]) -> i32 {
     };
     let mut rec = Record::read(&h.base);
     let r = match verb {
-        "status" => {
-            let kind = match h.backend {
-                Backend::Systemd => "systemd user units",
-                Backend::Launchd => "launchd agents",
-            };
-            let by = rec.version.as_deref().map_or_else(|| "never (re)started by borg".to_string(), |v| format!("last (re)started by borg {v}"));
-            println!("services: {kind} in {}; {by}", h.dir.display());
-            let checks = checks_on(&h, wanted_here(&h.base));
-            for (l, m) in &checks {
-                println!("{} {m}", l.tag());
-            }
-            return i32::from(checks.iter().any(|(l, _)| *l == Level::Fail));
-        }
+        "status" => return status(&h, &rec),
         // On before anything else: a step that fails, or an install that cannot run here, must not
         // leave `off` on disk (updates would leave the services alone).
         "install" if rec.off => {
@@ -1158,23 +1191,10 @@ pub fn main(args: &[&str]) -> i32 {
             }
         }
         "install" => ensure(&h, &mut rec),
-        "restart" if rec.off => Report::skip("services: off (borg service remove); `borg service install` turns them on".into()),
-        "restart" => match (h.dev(), h.reach(), wanted_here(&h.base)) {
-            (Some(why), _, _) => Report::skip(format!("services: none, {why}")),
-            (_, Err(why), _) => Report::skip(format!("services: {why}")),
-            (_, _, Err(e)) => Report::failure(format!("services: the collectives config is invalid ({e})")),
-            (None, Ok(()), Ok(w)) => restart(&h, &w, &mut rec),
-        },
+        "restart" => restart(&h, &mut rec),
         _ => remove(&h, &mut rec),
     };
-    for l in &r.lines {
-        if r.failed && !l.starts_with("service") {
-            eprintln!("borg service: {l}");
-        } else {
-            println!("{l}");
-        }
-    }
-    i32::from(r.failed)
+    r.print()
 }
 
 /// How `borg service` runs its manager without a services setup: none here, or a write that failed.
@@ -1184,9 +1204,9 @@ pub enum ServiceError {
     NoManager { os: &'static str },
     #[error("HOME is not set")]
     NoHome,
-    #[error("no systemd user session here (XDG_RUNTIME_DIR is not set): none installed; {BY_HAND}")]
+    #[error("no systemd user session here (XDG_RUNTIME_DIR is not set)")]
     NoSession,
-    #[error("no {manager} on PATH: none installed; {BY_HAND}")]
+    #[error("no {manager} on PATH")]
     NotOnPath { manager: &'static str },
     /// The manager's probe failed; `why`: the first line of its stderr.
     #[error("{}", no_answer(*backend, why))]
@@ -1213,13 +1233,10 @@ pub struct OtherHome {
     ours: PathBuf,
 }
 
-/// What a services error tells to do instead.
-const BY_HAND: &str = "run `borg mesh serve` and `borg web` by hand";
-
 fn no_answer(backend: Backend, why: &str) -> String {
     match backend {
-        Backend::Systemd => format!("no systemd user session here (systemctl --user show-environment: {why}): none installed; {BY_HAND}"),
-        Backend::Launchd => format!("no launchd session here (launchctl managername: {why}): none installed; {BY_HAND}"),
+        Backend::Systemd => format!("no systemd user session here (systemctl --user show-environment: {why})"),
+        Backend::Launchd => format!("no launchd session here (launchctl managername: {why})"),
     }
 }
 

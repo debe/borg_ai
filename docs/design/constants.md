@@ -24,6 +24,22 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 ## Protocol
 
+### Local scheduling
+
+| File | Name | Value | Meaning |
+|---|---|---|---|
+| `borg/src/schedule/store.rs` | `DRAINED`, `ACTIVE` | 1, 2 | An empty local queue remains downgradeable. Active ownership needs revision and dispatch state. |
+| `borg/src/schedule/history.rs` | `VERSION` | 1 | Local feedback is independent of the queue format; an unknown version is not a cold start. |
+| `borg/src/schedule/model.rs` | `KEY_DOMAIN` | `borg-schedule-v1` | Length-prefixed command identity, independent of the label |
+| `borg/src/schedule/types.rs` | `MAX` | 1,024 bits | Width of the supported CPU mask; reject IDs that do not fit |
+| `borg/src/schedule/platform.rs` | `UUID_LEN` | 36 | Boot identity including the UUID separators |
+| `borg/src/schedule/run/child.rs` | `GO`, `READY` | 1, 1 | One-byte permit and pre-exec marker on separate pipes |
+| `borg/src/schedule/io/counters.rs` | `DISK_FIELDS_BETWEEN_READS_AND_WRITES` | 3 | Skip merges, sectors and time between read and write completions in diskstats |
+| `borg/src/schedule/leaf/linux/controls.rs` | `NONBLOCK_MEMORY_HIGH` | Linux 6.16 | First upstream kernel with nonblocking soft-threshold writes |
+| `borg/src/schedule/leaf/linux/nest.rs` | `MANAGER_WAIT` | 2 s | How long systemd may take to confirm a dedicated service; without an answer the job keeps static placement |
+| `borg/src/schedule/leaf/linux/nest.rs` | `WANTED` | `memory`, `cpuset` | Delegated controllers Borg shares below `borg-origin` |
+| `borg/src/schedule/leaf/linux/delegation.rs` | `BPF_PROG_QUERY`, `BPF_F_QUERY_EFFECTIVE`, `CGROUP_HOOKS` | 16, 1, Linux 6.18 cgroup attach types | Kernel interface for verifying inherited policy before using a sibling group |
+
 ### Messages and the mesh
 
 | File | Name | Value | Meaning |
@@ -122,6 +138,29 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/harness/opencode.rs`, `opencode/tui/tui.tsx` | `TUI_SINCE`, `SINCE` | 2.4.0 | The first opencode whose `registerCodeBlockRenderer` hands the TUI plugin a block's text (opencode's CHANGELOG at v2.4.0; loaded live on 2.5.1). `borg install` writes `plugins/borg-tui/` only for an `opencode --version` that meets it (`AdapterPart::since`; an unknown version does not); the plugin itself registers nothing on an older or unknown `app.version` |
 
 ## Guard
+
+### Local scheduling
+
+| File | Name | Value | Runaway it stops |
+|---|---|---|---|
+| `borg/src/schedule/store.rs` | `MAX_JOBS`, `ADMIN` | 256, 2 s | Bound the local queue, outstanding receipts and the wait on a writer for reports, history and jobs that hold nothing |
+| `borg/src/schedule/store.rs` | `HELD` | 60 s | A granted or finished job outwaits a busy queue lock instead of giving up its start or its release; a stop signal ends it |
+| `borg/src/schedule/store.rs` | `STATE_BYTES_LIMIT` | 16 MiB | Reject oversized state before allocating for a queue or history generation |
+| `borg/src/worktree.rs` | `POINTER_BYTES_LIMIT` | 8 KiB | Read a Git path and its framing, not an arbitrarily large marker |
+| `borg/src/schedule/cli.rs` | `DEFAULT_WAIT` | 900 s | Bounded admission wait, never a runtime limit |
+| `borg/src/schedule/queue.rs` | `MAX_BYPASSES`, `IO_HOLD_MS` | 2, 2,000 ms | No third overtake of a blocked job and no repeatedly extended storage delay |
+| `borg/src/schedule/store.rs` | `DEADLINE_MS` | 5,000 ms | Expire unclaimed requests and unread receipts; bound caller wait |
+| `borg/src/schedule/run.rs` | `STOP_GRACE` | 2 s | Escalate cancellation of a group that ignored the forwarded signal; then also say that processes outlived the command |
+| `borg/src/schedule/types.rs` | `PROFILES` | 256 | Bound recent command profiles and their decision cursors |
+| `borg/src/schedule/model.rs` | `SAMPLES` | 32 | Bound per-command observations and forecast work |
+| `borg/src/schedule/io.rs` | `SUSTAINED` | 2 s | A burst of fast samples is not sustained I/O pressure |
+| `borg/src/schedule/io/counters.rs`, `borg/src/schedule/control/window.rs` | `MAX_GAP` | 1 s | A sampling gap longer than two ordinary intervals breaks continuity |
+| `borg/src/schedule/control.rs` | `MIN_MEMORY_SAVING_PCT`, `MEMORY_GROWTH_DIVISOR` | 10%, 4 | Avoid tiny idle returns and grow by at most a quarter per adjustment |
+| `borg/src/schedule/control/window.rs` | `MEMORY_PRESSURE_INTERVALS`, `MEMORY_NEAR_PCT`, `MEMORY_STALL_PCT` | 2, 90%, 1% | Without an actual high event, require repeated near-limit stalls, not just cache use |
+| `borg/src/schedule/control/window.rs` | `MEMORY_GROWTH_COOLDOWN`, `MEMORY_CLEAN_INTERVALS`, `MEMORY_CLEAN_TIME`, `MEMORY_WINDOW` | 2 s, 20, 10 s, 32 | Space increases; require a sustained low-pressure window for a safe return, retaining bounded evidence |
+| `borg/src/schedule/control/window.rs` | `MEMORY_MARGIN_NUM`, `MEMORY_MARGIN_DEN` | 5, 4 | Allow a quarter above the observed window peak, never below base |
+| `borg/src/schedule/control/window.rs` | `CPU_BUSY_PCT`, `CPU_STALL_PCT`, `CPU_PRESSURE_INTERVALS`, `CPU_PRESSURE_TIME` | 85%, 10%, 4, 2 s | Require both CPU saturation and sustained runnable work waiting |
+| `borg/src/schedule/control/window.rs` | `CPU_IDLE_PCT`, `CPU_IDLE_TIME`, `OPERATOR_IDLE_COOLDOWN` | 60%, 5 s, 10 s | Require sustained use below 60% of the narrower width; do not immediately undo an operator increase |
 
 ### Lesson delivery and selection
 
@@ -292,6 +331,11 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 | File | Name | Value | Source |
 |---|---|---|---|
+| `borg/src/schedule/platform.rs` | `MIB` | 1,048,576 bytes | Convert byte-accurate kernel counters to the grant unit |
+| `borg/src/schedule/model.rs` | `CYCLE`, `ARMS`, `BASELINE` | 20, 3, 1 | Combined probe and refresh cadence; reference width between its two immediate neighbors |
+| `borg/src/schedule/io/counters.rs` | `NS_PER_SECOND`, `PERCENT` | 10⁹, 100 | Disk and pressure rate units |
+| `borg/src/schedule/control/window.rs` | `NS_PER_US` | 1,000 | Compare cumulative PSI microseconds with elapsed nanoseconds |
+| `borg/src/schedule/leaf/linux/controls.rs` | `MEMORY_MARGIN` | 5/4 | Revalidate the same quarter margin in bytes immediately before a return |
 | `borg/src/clock.rs` | `DAY_MS` | 24 h | A unit. Every "a day" or "a week" in borg is a multiple of it |
 | `borg-web/ui/src/util.rs` | `DAY_MS`, `DAY_S` | 24 h | clock.rs `DAY_MS` (the page is a wasm workspace of its own) |
 | `borg/src/stats.rs`, `borg-mesh/src/invite.rs` | `DAY` | 24 h | clock.rs `DAY_MS`, the tests' unit |
@@ -351,6 +395,14 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 | File | Name | Value | Why it is enough, or its citation |
 |---|---|---|---|
+| `borg/src/schedule/run.rs` | `POLL`, `TICK` | 50 ms, 500 ms | Short cancellation and queue checks; one common live sampling interval, also the slowest retry of a waiting job when the queue did not change |
+| `borg/src/schedule/store.rs` | `LOCK_POLL` | 5 ms | Retry a busy queue lock often enough to catch the gap between other owners |
+| `borg/src/schedule/io.rs` | `INTERVAL` | 500 ms | Prepared storage benchmark uses the supervisor cadence |
+| `borg/src/schedule/model.rs` | `MEMORY_CLEAN`, `PEAK_PERCENTILE`, `PEAK_MARGIN`, `OOM_MARGIN` | 5, 95, 5/4, 3/2 | Keep a prior and pressure floor until five clean tree measurements; give the upper tail and event-time thresholds headroom |
+| `borg/src/schedule/model.rs` | `IO_SAMPLES`, `IO_STALLS` | 8, 2 | Classify from repeated stalls among recent measured jobs, not from transfer rate |
+| `borg/src/schedule/model.rs` | `BASELINE_CLEAN`, `ARM_CLEAN`, `PROBE_EVERY`, `REFRESH_EVERY` | 5, 3, 4, 5 | Require clean reference and neighbor samples, probe sparingly and refresh the reference |
+| `borg/src/schedule/model.rs` | `ARM_RECENT`, `ARM_COOLDOWN`, `SLOW_FACTOR` | 3, 8, 2 | Disqualify recent unsafe results, including over twice the reference median; wait eight eligible completions before probing again |
+| `borg/src/schedule/model.rs` | `WALL_WEIGHT`, `GAIN_BAR` | 4, 95% | Favor wall time while charging width; require a five percent cost improvement |
 | `borg/src/select/policy.rs` | `ALPHA` | 0.10 | The share of the fixed rule's replayed quality (mistakes avoided) the learned policy may risk below it while it learns, at the gate and in the monitor; a quality bound, not a cost. The default of a collective's `risk` (collectives.json, select.rs `risk_of`), the engineer's tolerance: the gate's allowance in a decision is the ledger's (accrued at `ALPHA`) scaled by `risk` / `ALPHA`, for deviations on evidence and the question-count test alike; `risk` 0 turns the test off. The monitor keeps `ALPHA`. Kept by dated decision, 2026-10-31, with the allowance scaling with the fixed rule's modelled value: about one deviation in 9 to 10 checks in both main stores (a team store's allowance 0.076, spent by a ledger quantile of −0.102) |
 | `borg/src/judge_length.rs` | `HOLD` | 0.85 | A prompt-size step is within the judge's effective length while its answered share's lower bound is at least this share of the reference's: NoLiMa's effective-length threshold (Modarressi et al., ICML 2025, arXiv 2502.05167) |
 | `borg/src/judge_length.rs` | `STEP` | ×1.5 | The prompt-size steps the judge's answered share is measured in, edges `END_START_BUDGET` × 1.5^j: finer than NoLiMa's ×2, so the budget moves by at most half again per decision (0.7.6 pre-registration, 2026-11-01) |
@@ -418,6 +470,12 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 ## Baseline
 
+| File | Name | Value | Reference rule |
+|---|---|---|---|
+| `borg/src/schedule/platform.rs` | `CPU_RESERVE`, `MEMORY_RESERVE_DIVISOR` | 1, 5 | Leave one lane and a fifth of RAM for other work unless explicit ceilings replace headroom |
+| `borg/src/schedule/model.rs` | `COLD_CPU`, `COLD_MIB` | 2, 1,024 MiB | Starting grant, bounded by effective capacity |
+| `borg/src/schedule/io.rs` | `STREAK`, `STALL_PCT`, `RECOVER_PCT` | 4, 10%, 5% | Four active, stalled intervals to back off; four below the lower threshold to recover |
+
 The fixed selection rule, the default (and the learned policy's wherever it has no evidence to deviate and its gate admits no test).
 For a session that had none of the lessons already, these values decide exactly as 0.5.0 did. They are
 the reference the learned policy is measured against, not knobs to tune.
@@ -460,6 +518,7 @@ later value would be compared against.
 
 | File | Name | Value | What is shown |
 |---|---|---|---|
+| `borg/src/schedule/mod.rs` | `TOP_JOBS` | 3 | First local tickets; summarize overflow to leave room for messages |
 | `borg/src/presence.rs` | `IDLE_MS` | 30 min | A session without a hook this long shows as idle; nothing paces, prunes or decides by it |
 | `borg/src/presence.rs` | `FILES`, `PROMPT_CHARS` | 3 files, 100 chars | A presence record's recent files and prompt |
 | `borg/src/top.rs` | `RECENT` | 5 | Messages `borg top` lists |

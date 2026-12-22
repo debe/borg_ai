@@ -1,9 +1,11 @@
 # Collectives
 
-A collective is one separate memory. Every repo path routes to exactly one collective or to none
+A collective is one separate store. Every repo path routes to exactly one collective or to none
 (`off`). A drone reads and writes only its own collective's store, so nothing crosses between
-collectives on its own: `borg move` and `borg correct --collective` cross on the engineer's word
-([below](#crossing-a-boundary)). The mapping lives only on this machine and is never synced.
+collectives on its own. The mapping lives only on this machine and is never synced.
+<!-- borg:learning -->
+See [crossing a boundary](#crossing-a-boundary) for moving lessons or recording a correction separately.
+<!-- borg:end -->
 
 ## The file
 
@@ -35,10 +37,12 @@ wiring borg if some repos must stay private.
 | `name` | entry | The collective's name; its store is `$BORG_HOME/collectives/<name>/` |
 | `paths` | entry | Directories whose repos belong to it; `~/` is expanded |
 | `share` | entry | `"team"` (default): may sync over the mesh. `"local"`: never leaves this machine |
-| `mode` | entry | Ignored since 0.7.6 (live mode is gone: every check runs at the turn end); still accepted, and `borg doctor` notes it once. Drop it |
 | `relay` | entry | Mesh only: absent or `"default"` (n0's public relays), `"disabled"` (LAN/VPN only) or a self-hosted `iroh-relay` URL. `BORG_RELAY` overrides it. See [team](team.md) |
+<!-- borg:learning -->
+| `mode` | entry | Ignored since 0.7.6 (live mode is gone: every check runs at the turn end); still accepted, and `borg doctor` notes it once. Drop it |
 | `experts` | entry | Local checkouts of dependencies the turn-end check may cite: `{"name", "repo", "match": [...], "drone": false}`. `"drone": true` also asks a read-only, time-bounded agent in that checkout when its index has nothing |
 | `budget` | entry | Optional, absent by default: the pool tokens this collective's checks may read per session, on average. Without it lesson selection's spend is measured and shown, never priced; with it the learned policy (the default) prices a larger pool to stay within it, and the fixed rule (`BORG_SELECT=fixed`) reads none. A value that is not a positive number counts as none. Set it only when the engineer asks for a spend limit: quality, not spend, is what selection optimises |
+<!-- borg:end -->
 
 ## Routing rules
 
@@ -69,8 +73,9 @@ repos then route off.
 4. Run `borg doctor` (the collectives lines) and `borg collective <dir>` for each repo you moved.
 
 Renaming a collective starts an empty store under the new name; the old store stays where it was.
-Moving a repo from a `team` to a `local` collective does not withdraw lessons already synced. Its
-waiting corrections stay in the old store, unlearned, until `borg move <repo-path> --to <collective>`
+Moving a repo from a `team` to a `local` collective does not withdraw records already synced.
+<!-- borg:learning -->
+Its waiting corrections stay in the old store, unlearned, until `borg move <repo-path> --to <collective>`
 moves them; `borg doctor` names the command.
 
 ## Crossing a boundary
@@ -87,6 +92,7 @@ Nothing crosses between collectives on its own. Two commands cross on the engine
 A personal lesson (commit style, tone) stays in the collective it was learned in, in that store's
 `personal.jsonl`: delivered only to this engineer, never synced. `borg doctor` lists lessons and
 evidence that sit outside the collective their repo routes to, with the `borg move` for each.
+<!-- borg:end -->
 
 ## Worked examples
 
@@ -118,8 +124,7 @@ engineer alone.
 ```
 
 **A company collective.** There is no separate company type: it is a `share: "team"` collective
-synced over the mesh, usually with the company's own relay and confidential repos kept off. Experts
-let the turn-end check cite an internal library's checkout.
+synced over the mesh, usually with the company's own relay and confidential repos kept off.
 
 ```json
 {
@@ -130,24 +135,30 @@ let the turn-end check cite an internal library's checkout.
       "name": "acme",
       "paths": ["~/work/acme"],
       "share": "team",
-      "relay": "https://relay.acme.example",
-      "experts": [
-        { "name": "acme-core", "repo": "~/work/acme/core", "match": ["acme-core", "com.acme.core"] }
-      ]
+      "relay": "https://relay.acme.example"
     },
     { "name": "private", "paths": ["~/personal"], "share": "local" }
   ]
 }
 ```
 
-Every member of a mesh must use the same `relay`; `borg mesh join` copies the admin's. An expert repo
-under an `off` path or inside another `local` collective is never consulted.
+Every member of a mesh must use the same `relay`; `borg mesh join` copies the admin's.
+<!-- borg:learning -->
+Experts let the turn-end check cite an internal library's checkout. The `acme` entry could add:
+
+```json
+{"experts": [{"name": "acme-core", "repo": "~/work/acme/core", "match": ["acme-core", "com.acme.core"]}]}
+```
+
+An expert repo under an `off` path or inside another `local` collective is never consulted.
+<!-- borg:end -->
 
 **Joined a team with a ticket.** `borg mesh join <ticket> --paths DIR... --apply` adds the collective
 with those repo directories. Without `--paths` it writes the placeholder path
 `~/CHANGE-ME/repos-of-<name>`; replace it with the real repo directories (or join again with
 `--paths`), since until then no repo routes into the team collective.
 
+<!-- borg:learning -->
 ## Decision → fix links
 
 At session end borg links each commit the session landed to the earlier decisions whose lines it
@@ -167,3 +178,4 @@ and why. A replay has no test runs or prompts, so a live run can make fix links 
 `borg why <path>:<line>` shows a link from either end.
 A rebase drops notes unless the repo has `git config notes.rewriteRef refs/notes/borg`; suggest it,
 and let the engineer run it.
+<!-- borg:end -->

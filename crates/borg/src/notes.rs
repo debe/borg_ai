@@ -38,7 +38,7 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{collective, learn};
+use crate::{collective, evolution, learn};
 
 pub mod links;
 pub mod reasoning;
@@ -434,6 +434,17 @@ pub struct Attached {
     pub replicated: usize,
 }
 
+fn for_commit(l: &Landed, within: &str, repo: &str, commit: &str, force: bool) -> Option<Excerpt> {
+    if !force && has_note(l.repo, commit) {
+        return None;
+    }
+    let mut e = Excerpt { collective: within.to_owned(), ..excerpt(l.dir, l.session, repo, commit, learn::now_ms()) };
+    if force && let Some(old) = note_of(l.repo, commit) {
+        (e.fixed_by, e.fixes) = (old.fixed_by, old.fixes);
+    }
+    Some(e)
+}
+
 /// Notes for `l.commits` from `l.session` in the collective `l.route` names (an off route attaches
 /// nothing); excerpts go to `l.store`'s reasoning.jsonl only if the route may sync. `force`
 /// replaces an existing borg note (an explicitly named commit), keeping the links it lists.
@@ -443,15 +454,15 @@ pub struct Attached {
 pub fn attach(l: &Landed, force: bool) -> Result<Attached, NotesError> {
     let collective::Route::Collective { name: within, .. } = l.route else { return Ok(Attached::default()) };
     let may_sync = collective::may_sync(l.route);
-    let name = l.repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = l.repo.file_name().unwrap_or_default().to_string_lossy();
     let mut done = Attached::default();
     for c in l.commits {
-        if !force && has_note(l.repo, c) {
-            continue;
+        if !evolution::learning_allowed() {
+            break;
         }
-        let mut e = Excerpt { collective: within.clone(), ..excerpt(l.dir, l.session, &name, c, learn::now_ms()) };
-        if let Some(old) = note_of(l.repo, c).filter(|_| force) {
-            (e.fixed_by, e.fixes) = (old.fixed_by, old.fixes);
+        let Some(e) = for_commit(l, within, &name, c, force) else { continue };
+        if !evolution::learning_allowed() {
+            break;
         }
         write_note(l.repo, &e)?;
         if may_sync && append_reasoning(l.store, &e).map_err(at_store(l.store))? {
@@ -501,6 +512,9 @@ pub fn latest_session(dir: &Path, repo: &str) -> Option<(String, Start)> {
 /// then starts `borg learn` itself.
 #[must_use]
 pub fn on_end(session: &str, input: &Value) -> bool {
+    if !evolution::automatic().learning {
+        return false;
+    }
     let dir = state_dir();
     let started = std::fs::read_to_string(state(&dir, session, "head")).ok().and_then(|t| serde_json::from_str::<Start>(&t).ok());
     if started.is_none() {
@@ -511,6 +525,7 @@ pub fn on_end(session: &str, input: &Value) -> bool {
     Command::new(exe)
         .args(["notes", "attach", "--session", session, "--dir", cwd, "--then-learn", "--store"])
         .arg(store)
+        .env("BORG_AUTOMATIC_LEARN", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -521,6 +536,9 @@ pub fn on_end(session: &str, input: &Value) -> bool {
 /// `--then-learn`: `borg learn [--session ID]` in the background once attach is done, whatever it
 /// did, on the store the run used (`--store`, else the caller's `BORG_HOME`).
 fn then_learn(args: &[&str]) {
+    if !evolution::learning_allowed() {
+        return;
+    }
     let flag = |f: &str| args.iter().position(|a| *a == f).and_then(|i| args.get(i + 1)).copied();
     let Ok(exe) = std::env::current_exe() else { return };
     let mut c = Command::new(exe);
@@ -551,6 +569,9 @@ pub type After = fn(&Landed) -> String;
 /// `borg notes attach [<commit>] [--session ID] [--dir DIR] [--store DIR] [--then-learn]`, or
 /// `borg notes fetch [<commit>...] [--dir DIR]` (runs `borg-mesh fetch`: the network is there).
 pub fn main(args: &[&str], after: Option<After>) -> i32 {
+    if !evolution::learning_allowed() {
+        return 0;
+    }
     if args.first() == Some(&"fetch") {
         let beside = std::env::current_exe().ok().map(|e| e.with_file_name("borg-mesh")).filter(|p| p.exists());
         return match Command::new(beside.unwrap_or_else(|| "borg-mesh".into())).args(args).status() {
@@ -644,7 +665,7 @@ fn run(args: &[&str], after: Option<After>) -> Result<String, NotesError> {
     let landed = Landed { dir: &p.dir, session: &session, repo, store: &p.store, route: &p.route, commits: &commits, start: start.as_ref() };
     let done = attach(&landed, commit.is_some())?;
     // What runs after (regress.rs) is for the session's landed commits, not for a named one.
-    let then = after.filter(|_| commit.is_none()).map(|f| f(&landed)).unwrap_or_default();
+    let then = after.filter(|_| commit.is_none() && evolution::learning_allowed()).map(|f| f(&landed)).unwrap_or_default();
     Ok(message(&done, &p.route, &then))
 }
 

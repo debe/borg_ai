@@ -67,6 +67,8 @@ fn completed(bash: &str, case: &str) -> BTreeSet<String> {
 /// flag of its own, or an off repo) without starting a server, the network or a model.
 const PROBES: &[(&str, &[&str])] = &[
     ("setup", &["--zz-probe"]),
+    ("evolution", &[]),
+    ("schedule", &["--zz-probe"]),
     ("install", &[]),
     ("uninstall", &[]),
     ("status", &[]),

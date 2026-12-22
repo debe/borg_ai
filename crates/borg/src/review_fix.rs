@@ -572,7 +572,7 @@ pub fn apply(report: &Report, only: Option<&[String]>, cfg: Option<&Config>, bas
     let (recorded, homes) = record(report.findings.iter().filter(|f| only.is_none_or(|o| o.contains(&f.id))), cfg, base);
     let (mut new, mut merged) = (0, 0);
     for home in &homes {
-        let (n, m, _) = learn::learn_in_reporting(home, None, ask, learn::learning(), learn::now_ms(), &mut learn::print_step);
+        let (n, m, _) = learn::learn_in_reporting(home, None, ask);
         new += n;
         merged += m;
     }

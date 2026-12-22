@@ -17,10 +17,13 @@
 //! see [`home_overrides`]), so a test can never reach a real config or store.
 
 pub mod change;
+mod diagnose;
 mod gate;
 mod orphans;
 mod own;
 mod parts;
+mod refresh;
+mod selection;
 pub mod setup;
 pub mod skill;
 pub mod writes;
@@ -32,6 +35,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::collective::{self, Route, Share};
+use crate::evolution::Features;
 pub use crate::harness::Level;
 use crate::harness::version::Version;
 use crate::harness::wiring::{Hooks, WiringError};
@@ -40,6 +44,9 @@ use crate::{learn, outcome};
 use change::read;
 pub use change::{Action, Change, Note, apply, diff};
 pub use writes::{Replan, write};
+
+/// Shared automation and location flags for install and evolution.
+pub const FLAGS: &[&str] = &["--features", "--max-cpu", "--max-memory-mib", "--apply", "--home"];
 
 /// `all` (every visible harness) or one harness by name.
 fn parse(s: &str) -> Option<Vec<&'static dyn Harness>> {
@@ -57,6 +64,7 @@ pub struct Targets {
     /// Whether each harness's own config-dir variables count (not under `--home`).
     env: bool,
     cli: gate::Cli,
+    features: Features,
 }
 
 fn var(k: &str) -> Option<PathBuf> {
@@ -68,22 +76,30 @@ impl Targets {
     /// unknown (tests; `--home` adds `Targets::probing`).
     #[must_use]
     pub fn under(home: &Path) -> Self {
-        Targets { home: home.to_path_buf(), env: false, cli: gate::Cli::Given(None) }
+        Targets { home: home.to_path_buf(), env: false, cli: gate::Cli::Given(None), features: Features::default() }
     }
 
     /// The real locations, honouring each harness's own config-dir variables, each CLI's version asked.
     #[must_use]
-    pub fn from_env() -> Self {
-        Targets { home: var("HOME").unwrap_or_default(), env: true, cli: gate::Cli::Probe }
+    pub fn from_env(features: Features) -> Self {
+        Targets { home: var("HOME").unwrap_or_default(), env: true, cli: gate::Cli::Probe, features }
+    }
+
+    fn configured_dir(&self, key: &str) -> Option<PathBuf> {
+        if self.env { var(key) } else { None }
     }
 
     pub fn path(&self, h: &dyn Harness) -> PathBuf {
-        h.target(&self.home, &|k| if self.env { var(k) } else { None })
+        h.target(&self.home, &|k| self.configured_dir(k))
     }
 
     /// Where `h` loads the `borg` skill from; None for a harness without skills.
     pub fn skill_dir(&self, h: &dyn Harness) -> Option<PathBuf> {
-        skill::dir(h, &self.home, &|k| if self.env { var(k) } else { None })
+        skill::dir(h, &self.home, &|k| self.configured_dir(k))
+    }
+
+    fn skill_location(&self, h: &dyn Harness) -> Option<skill::Location> {
+        skill::location(h, &self.home, &|k| self.configured_dir(k))
     }
 }
 
@@ -116,7 +132,7 @@ pub fn plan(action: Action, h: &dyn Harness, t: &Targets, bin: &Path) -> Result<
         None => parts::copied(action, path, before, h.wiring().adapter(), &mut notes).into_iter().collect(),
     };
     changes.extend(parts::plan(action, h, t, cli, &mut notes)?);
-    let (skill, left) = skill::plan(action, t.skill_dir(h).as_deref())?;
+    let (skill, left) = skill::plan(action, t.skill_location(h).as_ref(), t.features)?;
     changes.extend(skill);
     notes.extend(left);
     if action == Action::Install {
@@ -146,11 +162,6 @@ pub fn utc(ms: i64) -> String {
     let (days, rem) = (secs.div_euclid(day_s), secs.rem_euclid(day_s));
     let (y, m, d) = crate::clock::civil_from_days(days);
     format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
-fn human(ms: i64) -> String {
-    let s = utc(ms);
-    format!("{}-{}-{} {}:{}:{} UTC", &s[0..4], &s[4..6], &s[6..8], &s[9..11], &s[11..13], &s[13..15])
 }
 
 // ---------------------------------------------------------------- status
@@ -198,7 +209,7 @@ pub fn collectives(cfg: Option<&collective::Config>, base: &Path) -> Vec<Route> 
 #[must_use]
 pub fn wiring(h: &dyn Harness, t: &Targets) -> String {
     let line = hooks_line(h, t);
-    match skill::status(h.name(), t.skill_dir(h).as_deref()) {
+    match skill::status(h.name(), t.skill_location(h).as_ref(), t.features) {
         Some(skill) => format!("{line}; {skill}"),
         None => line,
     }
@@ -234,112 +245,25 @@ fn hooks_line(h: &dyn Harness, t: &Targets) -> String {
 }
 
 fn print_status(t: &Targets) {
-    let base = learn::home();
-    let cfg = collective::load();
-    match &cfg {
-        Err(e) => println!("COLLECTIVES CONFIG INVALID: {e}\n  every repo routes OFF: borg captures and asks nothing until it is fixed (borg doctor)"),
-        Ok(None) => println!("config: {} (absent: every repo is in collective \"default\")", collective::config_path().display()),
-        Ok(Some(c)) => println!("config: {} (default: {}, off: {:?})", collective::config_path().display(), c.default, c.off),
-    }
-    let routes = match &cfg {
-        Ok(c) => collectives(c.as_ref(), &base),
-        Err(_) => Vec::new(), // nothing is routed anywhere; listing stores would suggest otherwise
-    };
-    for r in &routes {
-        let Route::Collective { name, home, share } = r else { continue };
-        let s = stats(home);
-        println!("\ncollective {name} ({share:?}, may sync: {})", collective::may_sync(r));
-        println!("  store        {}", home.display());
-        println!("  lessons      {}", s.lessons);
-        // Held outside borg (absorb.rs), and of them the ones a correction merged into since.
-        let (absorbed, recurred) = crate::memory_export::summary(home);
-        println!("  absorbed     {absorbed}, recurred {recurred}");
-        println!("  episodes     {}", s.episodes);
-        if let Some(l) = crate::forget::stopped_line(home, name) {
-            println!("  erase        {l}");
-        }
-        println!("  outcomes     {}", s.outcomes);
-        println!("  queen open   {}", crate::queen::open(home).len());
-        println!("  trust        {}", crate::trust::summary(home));
-        println!("  last capture {}", s.last_capture_ms.map(human).unwrap_or_else(|| "never".into()));
-        // Corrections and answers per source: the hooks' live capture and each harness's transcript (sweep.rs).
-        let sources: Vec<String> = crate::sweep::sources(home).into_iter().map(|(k, (n, ms))| format!("{k} {n} (last {})", human(ms))).collect();
-        println!("  captures     {}", if sources.is_empty() { "none yet".to_string() } else { sources.join("; ") });
-        let g = crate::prefilter::tally(&home.join("state"));
-        println!("  stop gate    {} turn ends skipped at 0 tokens, {} asked the model (${:.2} so far)", g.skipped, g.asked, g.cost);
-        // The turn-end check: detached or at the stop, and what the detached ones did (check_async.rs).
-        let model = std::env::var("BORG_PREDICT_MODEL").unwrap_or_default();
-        let line = crate::top::async_line(
-            &crate::stats::async_tally(&crate::stats::live(home)),
-            crate::check_async::on(),
-            crate::check_async::call_limit_in(home, &model, &std::env::var("BORG_HARNESS").unwrap_or_default()),
-            crate::whole::line_format().name(),
-        );
-        println!("  turn check   {line}");
-        // Live mode's checks during the turn, before it was removed in 0.7.6: history only.
-        if g.live_checks > 0 {
-            println!("  live checks  {} during the turn before 0.7.6, {} lessons read (${:.2})", g.live_checks, g.live_lessons, g.live_cost);
-        }
-        println!(
-            "  cost         {} extra rounds (Stop blocks, {} questions, ~{} tokens); {} free deliveries ({} lessons, ~{} tokens, no extra round)",
-            g.rounds,
-            g.questions,
-            g.block_chars / crate::whole::CHARS_PER_TOKEN,
-            g.free,
-            g.free_lessons,
-            g.free_chars / crate::whole::CHARS_PER_TOKEN
-        );
-        // A detached check's questions, delivered after the turn they judged (no extra round).
-        if g.late > 0 {
-            println!(
-                "  questions    {} asked after their turn ({} in a wake, ~{} tokens, no extra round)",
-                g.late_questions,
-                g.late_woken,
-                g.late_chars / crate::whole::CHARS_PER_TOKEN
-            );
-        }
-        println!(
-            "  judge        {} model calls also judged {} asked lessons ({} settled; ~{} prompt tokens added, no extra call)",
-            g.judge_calls,
-            g.judged,
-            g.judge_resolved,
-            g.judge_chars / crate::whole::CHARS_PER_TOKEN
-        );
-        // The store's lesson selection (top.rs `selection`, tested there).
-        let selection = crate::top::selection(&home.join("lessons.jsonl"), crate::select::policy());
-        // The judge's effective length per model: the session-end judge's budget (judge_length.rs).
-        for (i, l) in selection.judge.iter().enumerate() {
-            println!("  {:<12} {}", if i == 0 { "judge length" } else { "" }, crate::top::judge_length_line(l));
-        }
-        println!("  selection    {}", crate::top::selection_line(&selection));
-        println!("  ranking      {}", crate::top::ranking_line(selection.ranking.as_ref(), selection.ranking_refused.as_deref()));
-        match s.last_asked {
-            None => println!("  last asked   never"),
-            Some((ms, ids)) => {
-                println!("  last asked   {}", human(ms));
-                for l in ids {
-                    println!("               {l}");
-                }
-            }
-        }
-    }
-    // This borg, the latest release, and the members of each synced collective by version (update.rs).
+    let routes = if t.features.uses_store() { diagnose::status_routes(t.features) } else { Vec::new() };
     println!("\nversion");
     println!("  this borg    {}", crate::update::VERSION);
-    println!("  latest       {}", crate::update::release_line(crate::update::checked().as_ref(), learn::now_ms()));
+    if t.features.uses_store() {
+        println!("  latest       {}", crate::update::release_line(crate::update::checked().as_ref(), learn::now_ms()));
+    } else {
+        for warning in diagnose::erase_warnings() {
+            println!("  {warning}");
+        }
+    }
     for r in routes.iter().filter(|r| collective::may_sync(r)) {
         let Route::Collective { name, home, .. } = r else { continue };
-        for l in crate::update::member_lines(home) {
-            println!("  {name:<12} {l}");
-        }
-        for l in crate::update::erase_lines(home, learn::now_ms()) {
+        for l in crate::update::member_lines(home).into_iter().chain(crate::update::erase_lines(home, learn::now_ms())) {
             println!("  {name:<12} {l}");
         }
     }
     println!("\nharnesses");
     for &h in harness::ALL {
         let line = wiring(h, t);
-        // A hidden harness (the simulated one) only once someone wired it.
         if !h.hidden() || !line.starts_with("not wired") {
             println!("  {:<9} {line}", h.name());
         }
@@ -401,7 +325,7 @@ pub fn wiring_checks(t: &Targets, borg_found: bool) -> Vec<(Level, String)> {
             Some(k) => hook_checks(h, &k, t),
             None => adapter_checks(h, t, borg_found),
         };
-        let skill = skill::checks(h.name(), t.skill_dir(h).as_deref(), !found.is_empty());
+        let skill = skill::checks(h.name(), t.skill_location(h).as_ref(), !found.is_empty(), t.features);
         out.extend(found.into_iter().chain(skill));
     }
     if out.is_empty() {
@@ -622,51 +546,13 @@ fn doctor(t: &Targets) -> i32 {
         }
     }
     let borg_found = env_bin.as_deref().is_some_and(executable) || on_path.is_some();
-    // A newer release, or a release check that keeps failing (update.rs).
-    checks.push(crate::update::doctor_check(learn::now_ms()));
     checks.extend(harness_checks(harness::visible(), t));
     checks.extend(wiring_checks(t, borg_found));
-    let cfg = collective::load();
-    checks.extend(collective_checks(&cfg, &learn::home()));
-    if let Ok(cwd) = std::env::current_dir() {
-        checks.extend(orphans::hive_worktree_checks(&cwd));
+    if t.features.uses_store() {
+        checks.extend(diagnose::stores(t));
+    } else {
+        checks.extend(diagnose::erase_warnings().into_iter().map(|line| (Level::Warn, line)));
     }
-    if let Ok(c) = &cfg {
-        let routes = collectives(c.as_ref(), &learn::home());
-        checks.extend(crate::vectors::doctor::checks(&routes));
-        // What the harnesses' transcripts name against what Borg captured (sweep.rs).
-        checks.extend(crate::sweep::doctor(c.as_ref(), &learn::home(), &t.home, learn::now_ms()));
-        checks.extend(crate::presence::mesh_checks(&routes));
-        // Hand-offs switched off, and what done hand-offs left in this machine's clones (handoff/).
-        for r in &routes {
-            if let Route::Collective { home, .. } = r {
-                checks.extend(crate::handoff::doctor(home).into_iter().map(|w| (Level::Warn, w)));
-            }
-        }
-        // Lessons and evidence outside the collective their repo routes to, with the `borg move` that
-        // fixes each (moves.rs): shown, never acted on.
-        let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-        checks.extend(crate::moves::doctor(c.as_ref(), &collective::root_of(&learn::home()), &learn::engineer(&cwd)));
-        let emails: BTreeSet<String> = routes
-            .iter()
-            .filter_map(|r| match r {
-                Route::Collective { home, .. } => Some(store_emails(home)),
-                Route::Off => None,
-            })
-            .flatten()
-            .collect();
-        let aliases = c.as_ref().map(collective::Config::aliases).unwrap_or_default();
-        checks.extend(alias_hints(&emails, &git_identities(), &aliases).into_iter().map(|h| (Level::Warn, h)));
-    }
-    // Borg's background services (service.rs); not under `--home`, a sandbox no manager serves.
-    if t.env {
-        checks.extend(crate::service::checks());
-    }
-    let spec = std::env::var("BORG_PREDICT_MODEL").ok();
-    checks.push(match crate::runner::availability(spec.as_deref(), &crate::runner::on_path) {
-        Ok(m) => (Level::Ok, m),
-        Err(m) => (Level::Warn, m.to_string()),
-    });
     for (l, msg) in &checks {
         println!("{} {msg}", l.tag());
     }
@@ -676,52 +562,26 @@ fn doctor(t: &Targets) -> i32 {
 // ---------------------------------------------------------------- CLI
 
 fn usage_line() -> String {
-    format!("usage: borg install|uninstall <{}|all> [--apply] [--home DIR] | borg status [--home DIR] | borg doctor [--home DIR]", harness::names("|"))
+    format!(
+        "usage: borg install <{}|all> | borg evolution [--features LIST] [--max-cpu N|auto] [--max-memory-mib N|auto] [--apply] [--home DIR] | borg uninstall <harness|all> [--apply] [--home DIR] | borg status|doctor [--home DIR]",
+        harness::names("|")
+    )
 }
 
-/// `borg install|uninstall|status|doctor`; returns the exit code.
+/// `borg evolution|install|uninstall|status|doctor`; returns the exit code.
+#[must_use]
 pub fn main(cmd: &str, args: &[&str]) -> i32 {
-    let mut apply_flag = false;
-    let mut home: Option<PathBuf> = None;
-    let mut which_h: Option<&str> = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match *a {
-            "--apply" => apply_flag = true,
-            "--home" => match it.next() {
-                Some(d) => home = Some(PathBuf::from(d)),
-                None => return usage(),
-            },
-            h if which_h.is_none() && !h.starts_with('-') => which_h = Some(h),
-            _ => return usage(),
+    let args = match selection::Args::parse(cmd, args) {
+        Ok(args) => args,
+        Err(reason) => {
+            eprintln!("borg {cmd}: {reason}");
+            return usage();
         }
-    }
-    let targets = match &home {
-        Some(h) => {
-            isolate(cmd, h);
-            Targets::under(h).probing()
-        }
-        None => Targets::from_env(),
     };
-    match cmd {
-        "status" if which_h.is_none() && !apply_flag => {
-            print_status(&targets);
-            0
-        }
-        "doctor" if which_h.is_none() && !apply_flag => doctor(&targets),
-        "install" | "uninstall" => {
-            let Some(hs) = which_h.and_then(parse) else { return usage() };
-            let action = if cmd == "install" { Action::Install } else { Action::Uninstall };
-            let code = run(action, &hs, &targets, &bin(), apply_flag);
-            // The services too (service.rs): how a borg updated by an older one gets them, since its
-            // update runs this on the new binary. Never under `--home`, a sandbox no manager serves.
-            if action == Action::Install && apply_flag && home.is_none() {
-                crate::service::auto();
-            }
-            code
-        }
-        _ => usage(),
-    }
+    args.execute(cmd).unwrap_or_else(|e| {
+        eprintln!("borg {cmd}: {e}");
+        1
+    })
 }
 
 /// The borg the hooks run: `$BORG_BIN`, else this binary.
@@ -790,18 +650,19 @@ fn run(action: Action, hs: &[&dyn Harness], t: &Targets, bin: &Path, apply_flag:
             }
         }
     }
-    footer(action, apply_flag, code);
+    footer(action, apply_flag, code, t.features);
     code
 }
 
 /// After a clean run: the dry-run note, or after an install what is left that install never does.
-fn footer(action: Action, apply_flag: bool, code: i32) {
+fn footer(action: Action, apply_flag: bool, code: i32, features: Features) {
     if code != 0 {
         return;
     }
     if !apply_flag {
         println!("(dry run: nothing written; add --apply to write, with a backup of every changed file)");
     } else if action == Action::Install
+        && features.learning
         && let Some(hint) = crate::vectors::doctor::hint()
     {
         println!("{hint}");
@@ -903,7 +764,8 @@ mod tests {
     /// loads, and the skill's files wherever the harness loads skills.
     fn files_per_install(t: &Targets) -> usize {
         let parts = |h: &dyn Harness| parts::placed(t, h).iter().filter(|(_, p)| crate::harness::version::meets(gate::cli_version(t, h), p.since)).count();
-        harness::visible().map(|h| 1 + parts(h) + t.skill_dir(h).map_or(0, |_| skill::FILES.len())).sum()
+        let count = skill::rendered(t.features).len();
+        harness::visible().map(|h| 1 + parts(h) + t.skill_dir(h).map_or(0, |_| count)).sum()
     }
 
     #[test]
@@ -1044,7 +906,7 @@ mod tests {
             t.own(OPENCODE).tidy();
             n
         };
-        let skill = t.skill_dir(OPENCODE).map_or(0, |_| skill::FILES.len());
+        let skill = t.skill_dir(OPENCODE).map_or(0, |_| skill::rendered(t.features).len());
         assert_eq!(apply_all(Action::Install), 2 + skill, "the adapter, its part and the skill");
         assert_eq!(std::fs::read_to_string(&tui).unwrap(), opencode::TUI);
         assert_eq!(apply_all(Action::Install), 0, "idempotent");
@@ -1450,7 +1312,7 @@ mod tests {
         let home = tmp("noted");
         let t = Targets::under(&home);
         let (change, notes) = plan(Action::Install, &Noted("git"), &t, Path::new("/b/borg")).unwrap();
-        assert_eq!(change.len(), 1 + skill::FILES.len(), "the hook config and the skill");
+        assert_eq!(change.len(), 1 + skill::rendered(t.features).len(), "the hook config and the skill");
         assert_eq!(notes, [Note { about: None, text: "run /hooks in noted and trust borg".into() }]);
         assert_eq!(plan(Action::Uninstall, &Noted("git"), &t, Path::new("/b/borg")).unwrap().1, Vec::<Note>::new());
         let checks = harness_checks([&Noted("git") as &dyn Harness].into_iter(), &t);

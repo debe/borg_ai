@@ -27,7 +27,7 @@
 //! and `borg doctor` say the rest; `--json` leaves it out.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
 use serde::Serialize;
@@ -1530,17 +1530,31 @@ pub fn gather(dir: Option<&str>, now: i64) -> Result<(Vec<crate::top_live::Coll>
 }
 
 /// The printed screen, with the line on borg itself first (`version_line`; not in `--json`).
-fn screen(dir: Option<&str>, json_out: bool, now: i64) -> Result<String, TopError> {
+fn screen(dir: Option<&str>, json_out: bool, now: i64, jobs: &[String]) -> Result<String, TopError> {
     let routes = routes(dir)?;
     let text = screen_of(&routes, dir.is_some(), &engineer_dir(dir), msg::caller, json_out, now);
+    if json_out {
+        return Ok(text);
+    }
     let stores = routes.iter().filter_map(|r| match r {
         Route::Collective { home, .. } => Some(home.as_path()),
         Route::Off => None,
     });
-    Ok(match version_line(stores, update::checked().as_ref(), update::on()).filter(|_| !json_out) {
-        Some(v) => format!("{v}\n\n{text}"),
-        None => text,
-    })
+    let mut header = String::new();
+    if let Some(v) = version_line(stores, update::checked().as_ref(), update::on()) {
+        header.push_str(&v);
+        header.push_str("\n\n");
+    }
+    for line in jobs {
+        header.push_str(line);
+        header.push('\n');
+    }
+    if header.is_empty() {
+        Ok(text)
+    } else {
+        header.push_str(&text);
+        Ok(header)
+    }
 }
 
 /// The printed screen (or `--json`) of the collectives `routes`, `one` when `--dir` named the one to
@@ -1616,13 +1630,24 @@ pub fn main(args: &[&str]) -> i32 {
     if !json_out && !once && std::io::stdout().is_terminal() {
         return crate::top_live::run(dir);
     }
-    match screen(dir, json_out, learn::now_ms()) {
+    print_screen(dir, json_out)
+}
+
+fn print_screen(dir: Option<&str>, json_out: bool) -> i32 {
+    // Local scheduling state does not depend on collective routing.
+    let jobs = if dir.is_none() && !json_out { crate::schedule::top_lines() } else { Vec::new() };
+    match screen(dir, json_out, learn::now_ms(), &jobs) {
         Ok(s) => {
             print!("{s}");
             0
         }
         Err(e) => {
             eprintln!("borg top: {e}");
+            if !jobs.is_empty() {
+                let mut out = std::io::stdout().lock();
+                // A closed pipe must not replace the configuration failure.
+                let _ = jobs.iter().try_for_each(|line| writeln!(out, "{line}"));
+            }
             1
         }
     }
@@ -1633,7 +1658,7 @@ fn usage(why: &str) -> i32 {
     2
 }
 
-/// Why `borg top` shows nothing: the collectives config cannot be read.
+/// Why `borg top` cannot show collectives: their config cannot be read.
 #[derive(Debug, thiserror::Error)]
 pub enum TopError {
     #[error(transparent)]

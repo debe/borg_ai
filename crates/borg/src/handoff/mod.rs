@@ -211,6 +211,9 @@ struct Ctx {
 
 /// `borg handoff …`.
 pub fn main(args: &[&str]) -> i32 {
+    if std::env::var_os(BACKGROUND_ENV).is_some() && !crate::evolution::automatic().messaging {
+        return 0;
+    }
     let a = match parse(args) {
         Ok(a) => a,
         Err(e) => {
@@ -218,34 +221,9 @@ pub fn main(args: &[&str]) -> i32 {
             return 2;
         }
     };
-    if a.to.is_some() && (a.brief.is_none() || matches!(a.words.first(), Some(v) if VERBS.contains(v))) {
-        return usage("--to names whom an offer asks: it goes with --brief");
-    }
-    if a.to.is_some_and(|t| !msg::token(t)) {
-        return usage("--to takes an engineer's email or name, or a node");
-    }
-    if a.why.is_some() && a.words.first() != Some(&"abort") {
-        return usage("--why gives an abort its reason: it goes with abort <id>");
-    }
-    let cmd = match (a.words.as_slice(), a.brief) {
-        ([], None) => Cmd::List,
-        (["take", id], None) => Cmd::Take(id),
-        (["take", ..], _) => return usage("take <id> takes one id and no brief"),
-        (["decline", id], None) => Cmd::Decline(id),
-        (["decline", ..], _) => return usage("decline <id> takes one id"),
-        (["abort", id], None) => Cmd::Abort(id),
-        (["abort", ..], _) => return usage("abort <id> takes one id, and --why its reason"),
-        (["done", id], None) => Cmd::Done(id),
-        (["done", ..], _) => return usage("done <id> takes one id"),
-        (["off"], None) => Cmd::Switch(true),
-        (["on"], None) => Cmd::Switch(false),
-        (["off" | "on", ..], _) => return usage("off and on take nothing else"),
-        (["withdraw" | "back", ..], _) => return usage("the offering engineer's `take <id>` takes it back; `abort <id>` closes it for good"),
-        (["list", ..], _) => return usage("`borg handoff` alone lists them"),
-        ([], Some(brief)) => Cmd::Offer(None, brief),
-        ([note], Some(brief)) => Cmd::Offer(Some(note), brief),
-        ([_], None) => return usage("an offer needs its brief: --brief <file>, or --brief - to read it from stdin"),
-        (_, _) => return usage("the note is one argument: quote it"),
+    let cmd = match command(&a) {
+        Ok(cmd) => cmd,
+        Err(why) => return usage(why),
     };
     // Routing compares path text, so a relative --dir is made absolute first, as hooks' cwd is.
     let dir = a.dir.map_or_else(|| std::env::current_dir().unwrap_or_default(), PathBuf::from);
@@ -274,9 +252,13 @@ pub fn main(args: &[&str]) -> i32 {
         },
         None => None,
     };
+    dispatch(&a, &cmd, home, cwd, &cwd_s)
+}
+
+fn dispatch(a: &Args<'_>, cmd: &Cmd<'_>, home: &Path, cwd: PathBuf, cwd_s: &str) -> i32 {
     let now = learn::now_ms();
     let (drones, names) = top::named(home, true, now);
-    let sender = match msg::sender(home, &drones, a.from, &cwd_s) {
+    let sender = match msg::sender(home, &drones, a.from, cwd_s) {
         Ok(s) if msg::token(&s.by) => s,
         Ok(s) => {
             eprintln!("borg handoff: {:?} is no session id borg can name", s.by);
@@ -287,10 +269,10 @@ pub fn main(args: &[&str]) -> i32 {
             return 1;
         }
     };
-    let (_, email) = msg::engineer_of(&cwd_s);
+    let (_, email) = msg::engineer_of(cwd_s);
     let me = Who { node: sender.node.clone().into(), session: sender.by.clone().into(), engineer: email.into(), harness: sender.harness.clone().into() };
-    let ctx = Ctx { home: home.clone(), cwd, me, now, names };
-    match cmd {
+    let ctx = Ctx { home: home.to_owned(), cwd, me, now, names };
+    match *cmd {
         Cmd::List => list(&ctx),
         Cmd::Take(id) => take(&ctx, id, a.resume),
         Cmd::Decline(id) => decline(&ctx, id),
@@ -308,6 +290,38 @@ pub fn main(args: &[&str]) -> i32 {
             offer(&ctx, note, brief, a.to)
         }
     }
+}
+
+fn command<'a>(a: &Args<'a>) -> Result<Cmd<'a>, &'static str> {
+    if a.to.is_some() && (a.brief.is_none() || matches!(a.words.first(), Some(v) if VERBS.contains(v))) {
+        return Err("--to names whom an offer asks: it goes with --brief");
+    }
+    if a.to.is_some_and(|t| !msg::token(t)) {
+        return Err("--to takes an engineer's email or name, or a node");
+    }
+    if a.why.is_some() && a.words.first() != Some(&"abort") {
+        return Err("--why gives an abort its reason: it goes with abort <id>");
+    }
+    Ok(match (a.words.as_slice(), a.brief) {
+        ([], None) => Cmd::List,
+        (["take", id], None) => Cmd::Take(id),
+        (["take", ..], _) => return Err("take <id> takes one id and no brief"),
+        (["decline", id], None) => Cmd::Decline(id),
+        (["decline", ..], _) => return Err("decline <id> takes one id"),
+        (["abort", id], None) => Cmd::Abort(id),
+        (["abort", ..], _) => return Err("abort <id> takes one id, and --why its reason"),
+        (["done", id], None) => Cmd::Done(id),
+        (["done", ..], _) => return Err("done <id> takes one id"),
+        (["off"], None) => Cmd::Switch(true),
+        (["on"], None) => Cmd::Switch(false),
+        (["off" | "on", ..], _) => return Err("off and on take nothing else"),
+        (["withdraw" | "back", ..], _) => return Err("the offering engineer's `take <id>` takes it back; `abort <id>` closes it for good"),
+        (["list", ..], _) => return Err("`borg handoff` alone lists them"),
+        ([], Some(brief)) => Cmd::Offer(None, brief),
+        ([note], Some(brief)) => Cmd::Offer(Some(note), brief),
+        ([_], None) => return Err("an offer needs its brief: --brief <file>, or --brief - to read it from stdin"),
+        (_, _) => return Err("the note is one argument: quote it"),
+    })
 }
 
 /// What a command line asks for.
@@ -516,7 +530,7 @@ fn wrote_file(dir: &Path, session: &str) -> PathBuf {
     crate::hook::state_file_in(dir, session).with_extension("wrote")
 }
 
-/// After a tool call of `session` (hook.rs `on_post_tool`, the event `input`): the places it may have
+/// After a tool call of `session` (hook.rs, the event `input`): the places it may have
 /// written, appended to its scratch once each, so an offer takes the repos the session wrote in and
 /// none it only read (`session_repos`).
 pub(crate) fn note_written(session: &str, input: &serde_json::Value) {

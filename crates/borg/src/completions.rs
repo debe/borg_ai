@@ -5,6 +5,8 @@
 //! (`known`) and all three shells, so a new command needs one entry here; `HARNESSES` stands for the
 //! harnesses' names (harness/mod.rs `ALL`). Paths complete as files where a command takes one (`why`).
 
+mod setup;
+
 /// In a subcommand list: every visible harness's name.
 pub const HARNESSES: &str = "<harnesses>";
 
@@ -24,32 +26,7 @@ const fn cmd(name: &'static str, help: &'static [(&'static str, &'static str)], 
 
 /// `borg help`: the commands grouped by what they are for.
 pub const GROUPS: &[(&str, &[Command])] = &[
-    (
-        "Setup",
-        &[
-            cmd("setup", &[("[--yes] [--no-vectors]", "guided setup: collectives, team, vectors, wiring")], &[], crate::install::setup::FLAGS),
-            cmd("install", &[("<HARNESS|all> [--apply]", "wire the hooks (a dry run without --apply)")], &[HARNESSES, "all"], &["--apply", "--home"]),
-            cmd("uninstall", &[("<HARNESS|all> [--apply]", "unwire them")], &[HARNESSES, "all"], &["--apply", "--home"]),
-            cmd("status", &[("", "each collective's lessons, outcomes and wiring")], &[], &["--home"]),
-            cmd("doctor", &[("", "what is broken: config, hooks, adapters, the model CLI")], &[], &["--home"]),
-            cmd(
-                "service",
-                &[("[status|install|restart|remove]", "borg's background services: a mesh daemon per team collective, and borg web")],
-                crate::service::SUBS,
-                &[],
-            ),
-            Command { path: true, ..cmd("collective", &[("[DIR]", "which collective a directory belongs to")], &[], &[]) },
-            cmd("vectors", &[("[--fetch|--rebuild] [--store LESSONS]", "the vector model and index")], &[], &["--fetch", "--rebuild", "--store"]),
-            cmd("completions", &[("<bash|zsh|fish>", "a shell completion script")], &["bash", "zsh", "fish"], &[]),
-            cmd("version", &[("", "borg's version (also --version, -V)")], &[], &[]),
-            cmd(
-                "update",
-                &[("[--check] [--quiet] [--json]", "install the latest release and refresh the wiring; --check: is there one (exit 10), who runs what")],
-                &[],
-                &["--check", "--quiet", "--json"],
-            ),
-        ],
-    ),
+    ("Setup", setup::COMMANDS),
     (
         "Learning",
         &[

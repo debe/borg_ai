@@ -1319,13 +1319,12 @@ pub fn steer_right(home: &Path, me: &str) -> Result<steer::Role, NoSteer> {
     }
 }
 
-/// This node's role in the held membership (its key, `node`, among the members), read unverified as
-/// `steer_right` reads it; None without a membership, when it cannot be read, or when it does not list
-/// this node.
+/// Only the published mesh key can name this member. A lookup (including erase diagnostics) must
+/// not mint a local statistics ID, which cannot be a membership key.
 #[must_use]
 pub fn role_here(home: &Path) -> Option<String> {
+    let me = member_key(home)?;
     let held: Held = serde_json::from_str(&std::fs::read_to_string(membership_path(home)).ok()?).ok()?;
-    let me = node(home);
     held.members.into_iter().find(|k| k.key == me).map(|k| k.role)
 }
 
@@ -2251,7 +2250,13 @@ pub fn node_pub_path(home: &Path) -> PathBuf {
 /// This node as a message names it: the member key borg-mesh publishes (`node_pub_path`), which the
 /// mesh checks a message's node against before it carries it, else (no mesh yet) the stats.rs node.
 pub fn node(home: &Path) -> String {
-    std::fs::read_to_string(node_pub_path(home)).ok().map(|t| t.trim().to_string()).filter(|k| is_node_key(k)).unwrap_or_else(|| stats::node(home))
+    member_key(home).unwrap_or_else(|| stats::node(home))
+}
+
+fn member_key(home: &Path) -> Option<String> {
+    let key = std::fs::read_to_string(node_pub_path(home)).ok()?;
+    let trimmed = key.trim();
+    is_node_key(trimmed).then(|| trimmed.to_owned())
 }
 
 /// Whether `s` has the form of a member key as `node` reads one (64 hex digits), not of an engineer's

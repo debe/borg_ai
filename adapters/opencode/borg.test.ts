@@ -8,9 +8,10 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, rmSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, chmodSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import plugin from "./borg.ts"
 import { fakeClient, fakeCtx } from "./fakes.ts"
 
@@ -220,6 +221,7 @@ test("borg's prompt context (a queen question) joins the engineer's message as a
   const home = mkdtempSync(join(tmpdir(), "borg-home-"))
   process.env.BORG_BIN = BORG
   process.env.BORG_HOME = home
+  process.env.HOME = join(home, "user")
   process.env.BORG_STATE = join(home, "state")
   process.env.BORG_CONFIG = join(home, "no-collectives.json")
   process.env.BORG_MATCH = "bm25"
@@ -261,6 +263,7 @@ test("real borg: conscience asks once per session, corrections and rejections be
   const home = mkdtempSync(join(tmpdir(), "borg-home-"))
   process.env.BORG_BIN = BORG
   process.env.BORG_HOME = home
+  process.env.HOME = join(home, "user")
   process.env.BORG_STATE = join(home, "state")
   delete process.env.BORG_LEARN
   process.env.BORG_LEARN_MODEL = "off" // episodes are recorded; the `borg learn` they start never calls a model
@@ -609,6 +612,7 @@ test("opencode 2: borg's prompt context (a queen question) reaches the drone as 
   const home = mkdtempSync(join(tmpdir(), "borg-home-"))
   process.env.BORG_BIN = BORG
   process.env.BORG_HOME = home
+  process.env.HOME = join(home, "user")
   process.env.BORG_STATE = join(home, "state")
   process.env.BORG_CONFIG = join(home, "no-collectives.json")
   process.env.BORG_MATCH = "bm25"
@@ -640,6 +644,7 @@ test("opencode 2, real borg: conscience asks once, a rejection with feedback bec
   const home = mkdtempSync(join(tmpdir(), "borg-home-"))
   process.env.BORG_BIN = BORG
   process.env.BORG_HOME = home
+  process.env.HOME = join(home, "user")
   process.env.BORG_STATE = join(home, "state")
   delete process.env.BORG_LEARN
   process.env.BORG_LEARN_MODEL = "off" // episodes are recorded; the `borg learn` they start never calls a model
@@ -686,6 +691,7 @@ test("real borg: a call declined without words makes the engineer's next prompt 
     const home = mkdtempSync(join(tmpdir(), "borg-home-"))
     process.env.BORG_BIN = BORG
     process.env.BORG_HOME = home
+    process.env.HOME = join(home, "user")
     process.env.BORG_STATE = join(home, "state")
     delete process.env.BORG_LEARN
     process.env.BORG_LEARN_MODEL = "off" // episodes are recorded; the `borg learn` they start never calls a model
@@ -949,6 +955,72 @@ const WAKE = "[borg listen] 1 message from other sessions waits for you (Two of 
 /** The waiter's line for a wake of one message, `id`. */
 const wakeLine = (text: string, id = "m000000000001") => JSON.stringify({ wake: text, n: 1, ids: [id] }) + "\n"
 
+for (const version of [1, 2]) {
+  test(`opencode ${version}: a held mixed wake fails when its policy disappears or cannot be read`, { timeout: 20_000 }, async () => {
+    const [bin, rec, wake, log, answers] = listenFake()
+    const old = { ...process.env }
+    process.env.BORG_BIN = bin
+    process.env.BORG_OPENCODE_LOG = log
+    process.env.STOP_ANSWER = '{"listen":true}'
+    process.env.HOME = join(dirname(bin), "home")
+    const path = join(process.env.HOME, ".config/borg/evolution.json")
+    mkdirSync(dirname(path), { recursive: true })
+    const body = '{"features":["messaging","learning"]}'
+    const hash = createHash("sha256").update(body).digest("hex")
+    const ids = ["m000000000001", "L@0a1b2c3d4e5f:Mdrain"]
+    const v2 = version === 2 ? await setupV2() : undefined
+    const v1 = v2 ? undefined : fakeClient(() => PLAN)
+    const hooks = v1 ? await load(v1.client, "/work/repo") : undefined
+    const stop = () => v2 ? v2.emit("session.execution.succeeded", { sessionID: SESSION }) : hooks!.event!(idleEvent)
+    const prompt = () => v2 ? v2.say("Return to the parser") : hooks!["chat.message"]!({ sessionID: SESSION }, userMessage("Return to the parser"))
+    const sent = v2?.asks ?? v1!.prompts
+    const emit = (stamp: string) => writeFileSync(wake, `${JSON.stringify({ wake: WAKE, ids, policy_sha256: stamp })}\n`)
+    try {
+      await stop()
+      await until(() => lines(rec).some((l) => l[0] === "stream"))
+      const replace = [
+        () => rmSync(path),
+        () => { rmSync(path); mkdirSync(path) },
+        () => symlinkSync(join(dirname(path), "removed-policy"), path),
+      ]
+      for (const [i, mutate] of replace.entries()) {
+        if (i < 2) writeFileSync(path, body)
+        else rmSync(path, { recursive: true })
+        await prompt()
+        emit(i < 2 ? hash : "missing")
+        await until(() => count(log, "a wake, held while the turn runs") === i + 1)
+        mutate()
+        await stop()
+        await until(() => answered(answers).length === i + 1)
+        assert.deepEqual(answered(answers)[i], { failed: ids }, "release both reservations")
+        assert.deepEqual(sent, [], "no stale text reaches opencode")
+      }
+      rmSync(path)
+      await prompt()
+      emit("missing")
+      await until(() => count(log, "a wake, held while the turn runs") === 4)
+      writeFileSync(wake, '{"cancel_policy":"missing"}\n')
+      await until(() => answered(answers).length === 4)
+      assert.deepEqual(answered(answers)[3], { failed: ids }, "release before idle")
+      await stop()
+      assert.deepEqual(sent, [], "do not resurrect an invalidated wake")
+      emit("missing")
+      await until(() => answered(answers).length === 5)
+      assert.deepEqual(answered(answers)[4], { sent: ids })
+      assert.equal(sent.length, 1)
+    } finally {
+      if (v2) await v2.cleanup()
+      else await hooks!.dispose!()
+      if (lines(rec).some((l) => l[0] === "stream")) await until(() => lines(rec).some((l) => l[0] === "stopped"))
+      for (const key of ["BORG_BIN", "BORG_OPENCODE_LOG", "HOME", "STOP_ANSWER"]) {
+        if (old[key] === undefined) delete process.env[key]
+        else process.env[key] = old[key]
+      }
+      rmSync(dirname(bin), { recursive: true, force: true })
+    }
+  })
+}
+
 test("opencode 1: a session's `borg listen` is bound by the plugin, its waiter starts there, a wake goes in by promptAsync only once idle, --off and the session's end stop it", { timeout: 20_000 }, async () => {
   const [bin, rec, wake, log] = listenFake()
   process.env.BORG_BIN = bin
@@ -1085,9 +1157,12 @@ test("opencode 2: a wake is answered `sent` once its synthetic input is taken in
   process.env.STOP_ANSWER = '{"listen":true}'
   const v2 = await setupV2()
   const send = v2.ctx.session.synthetic
-  let admit = () => {}
-  const admitted = new Promise<void>((r) => (admit = r))
-  v2.ctx.session.synthetic = async (input: any) => {
+  const { promise: admitted, resolve: admit } = Promise.withResolvers<void>()
+  const home = process.env.HOME
+  process.env.HOME = dirname(bin)
+  let sending = false
+  v2.ctx.session.synthetic = async (input: unknown) => {
+    sending = true
     await admitted
     await send(input)
   }
@@ -1095,13 +1170,15 @@ test("opencode 2: a wake is answered `sent` once its synthetic input is taken in
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
     await until(() => lines(rec).some((l) => l[0] === "stream"))
     delete process.env.STOP_ANSWER
-    writeFileSync(wake, wakeLine(WAKE))
-    await until(() => logged(log, ": a wake"))
-    await settle()
-    assert.deepEqual(answered(answers), [], "not before it went in")
+    const ids = ["m000000000001", "L@0a1b2c3d4e5f:Mdrain"]
+    writeFileSync(wake, `${JSON.stringify({ wake: WAKE, ids, policy_sha256: "missing" })}\n`)
+    await until(() => sending)
+    writeFileSync(wake, '{"cancel_policy":"missing"}\n{"note":"cancellation processed"}\n')
+    await until(() => logged(log, "cancellation processed"))
+    assert.deepEqual(answered(answers), [], "the in-flight send is not a held wake")
     admit()
     await until(() => answered(answers).length === 1)
-    assert.deepEqual(answered(answers), [{ sent: ["m000000000001"] }])
+    assert.deepEqual(answered(answers), [{ sent: ids }])
     assert.equal(v2.asks.length, 1)
     // The woken turn ends; the engineer then speaks: their prompt reaches borg, not taken for an echo.
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
@@ -1112,6 +1189,8 @@ test("opencode 2: a wake is answered `sent` once its synthetic input is taken in
     assert.ok(!logged(log, "taken as its echo"), "no echo counted on opencode 2")
   } finally {
     admit()
+    if (home === undefined) delete process.env.HOME
+    else process.env.HOME = home
     delete process.env.STOP_ANSWER
     delete process.env.BORG_OPENCODE_LOG
     await v2.cleanup()
@@ -1169,7 +1248,7 @@ const showing = (ids: string[], older = false) =>
 const SHOWN = showing(["m000000000001"])
 
 test("opencode 2: a wake held during a turn whose hook already showed its message is dropped, not sent at the stop", { timeout: 20_000 }, async () => {
-  const [bin, rec, wake, log] = listenFake()
+  const [bin, rec, wake, log, answers] = listenFake()
   process.env.BORG_BIN = bin
   process.env.BORG_OPENCODE_LOG = log
   process.env.STOP_ANSWER = '{"listen":true}'
@@ -1185,6 +1264,8 @@ test("opencode 2: a wake held during a turn whose hook already showed its messag
     await v2.hooks["tool.execute.after"]({ tool: "read", sessionID: SESSION, id: "c1", input: { path: "/work/repo/parser.rs" }, status: "completed", result: { content: [] } })
     delete process.env.POST_ANSWER
     assert.ok(logged(log, "1 held wake(s) dropped"), "the shown message's wake is dropped")
+    await until(() => answered(answers).length === 1)
+    assert.deepEqual(answered(answers), [{ sent: ["m000000000001"] }])
     await v2.emit("session.execution.succeeded", { sessionID: SESSION })
     assert.deepEqual(v2.asks, [], "no turn for a message the model already read")
   } finally {
@@ -1304,7 +1385,7 @@ test("opencode 2: an answer later than post_ms drops no held wake before a call 
 const wakeOf = (ids: string[]) => JSON.stringify({ wake: `[borg listen] ${ids.length} messages from other sessions wait for you.`, n: ids.length, ids }) + "\n"
 
 test("opencode 1: a held wake is dropped once the turn's hooks, over several, handed the model every message it names, and one that comes after they did as it comes; the next turn starts with none handed", { timeout: 20_000 }, async () => {
-  const [bin, rec, wake, log] = listenFake()
+  const [bin, rec, wake, log, answers] = listenFake()
   process.env.BORG_BIN = bin
   process.env.BORG_OPENCODE_LOG = log
   process.env.STOP_ANSWER = '{"listen":true}'
@@ -1337,6 +1418,8 @@ test("opencode 1: a held wake is dropped once the turn's hooks, over several, ha
     writeFileSync(wake, wakeOf(["m000000000003"]))
     await until(() => count(log, "held while the turn runs") === 2)
     assert.equal(count(log, "1 held wake(s) dropped"), 2, "dropped as it comes")
+    await until(() => answered(answers).length === 2)
+    assert.deepEqual(answered(answers), [{ sent: ["m000000000001", "m000000000002"] }, { sent: ["m000000000003"] }])
     await hooks.event!(idleEvent)
     assert.deepEqual(prompts, [], "no turn for messages the model already read")
     // The next turn: what the last one handed over is gone (borg claimed it shown, the waiter names it no

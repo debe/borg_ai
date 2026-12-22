@@ -568,7 +568,43 @@ impl Bounded {
 /// `cmd` exits (nothing it started, such as an MCP server, outlives it). The group also dies with this
 /// process, on every platform ([`Watchdog`]): a harness that kills `borg` (its own hook timeout) never
 /// leaves a model call running and spending.
-pub fn run_bounded(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Option<Bounded> {
+pub fn run_bounded(cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Option<Bounded> {
+    let mut child = bounded_child(cmd, input.is_some())?;
+    let group = libc::pid_t::try_from(child.id()).ok()?;
+    let watchdog = Watchdog::start(group, None);
+    let rx = relay(&mut child, input)?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // The leader is reaped. Only a group pinned by our watchdog is still safe to kill.
+                stop_group(group, watchdog, false);
+                return Some(Bounded { out: drain(&rx), status: Some(status) });
+            }
+            Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
+            result => {
+                stop_group(group, watchdog, result.is_ok());
+                if result.is_ok() {
+                    let _ = child.kill();
+                }
+                let _ = child.wait();
+                return Some(Bounded { out: drain(&rx), status: None });
+            }
+        }
+    }
+}
+
+fn stop_group(group: libc::pid_t, mut watchdog: Option<Watchdog>, leader_owned: bool) {
+    if leader_owned || watchdog.is_some() {
+        // SAFETY: either the leader or our unreaped watchdog still pins the original group.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    if let Some(w) = &mut watchdog {
+        w.stop();
+    }
+}
+
+fn bounded_child(mut cmd: Command, piped: bool) -> Option<std::process::Child> {
     use std::os::unix::process::CommandExt as _;
     cmd.process_group(0);
     #[cfg(target_os = "linux")]
@@ -587,22 +623,11 @@ pub fn run_bounded(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) ->
             });
         }
     }
-    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
-    let mut child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let group = child.id() as libc::pid_t;
-    let mut watchdog = Watchdog::start(group);
-    // The watchdog goes first: it must never outlive the group and later hit a reused id.
-    let mut kill_group = || {
-        if let Some(w) = &mut watchdog {
-            w.stop();
-        }
-        // SAFETY: kill(2) takes no pointers and touches no memory of this process, so the call is sound
-        // for any id. `-group` names the process group `cmd` leads (`process_group(0)`); after
-        // `try_wait` reaped the leader the id may already be free (ESRCH, ignored), and the kernel
-        // does not hand a pid out again while a group still uses it as its id (only a group already
-        // empty could in theory be reused within that instant: a wrong target, never unsoundness).
-        unsafe { libc::kill(-group, libc::SIGKILL) }
-    };
+    let stdin = if piped { Stdio::piped() } else { Stdio::null() };
+    cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()
+}
+
+fn relay(child: &mut std::process::Child, input: Option<&[u8]>) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
     if let (Some(data), Some(mut pipe)) = (input, child.stdin.take()) {
         // Written on a thread: a child that reads slowly must not block the deadline below.
         let data = data.to_vec();
@@ -620,22 +645,7 @@ pub fn run_bounded(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) ->
             }
         }
     });
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                kill_group(); // a straggler holding stdout open would block the reader forever
-                return Some(Bounded { out: drain(&rx), status: Some(status) });
-            }
-            Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                kill_group();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Some(Bounded { out: drain(&rx), status: None });
-            }
-        }
-    }
+    Some(rx)
 }
 
 /// A thread of `run_bounded` that may outlive it (a straggler holds the pipe): it starts with SIGINT,
@@ -646,34 +656,46 @@ fn helper(f: impl FnOnce() + Send + 'static) {
     drop(crate::reexec::spawn_without_stops(f));
 }
 
-/// Kills a process group once this process is gone, however it went (SIGKILL included): a `sh` in a
-/// group of its own, deaf to the terminal's signals, blocks reading a pipe whose only writer is this
-/// process (close-on-exec, so no other child holds it). The kernel closes it when this process dies,
-/// the read returns, and the group is killed. Linux's `PR_SET_PDEATHSIG` reaches only the direct
-/// child; this reaches the whole group, and works where that does not exist (macOS).
-struct Watchdog {
+/// A member of the child's own group waits for EOF from its only writer, this process. Even if
+/// the owner and leader both die before it wakes, its membership pins the original group and
+/// `kill 0` can only address that group. A scheduled job may also have a pinned cgroup.kill file:
+/// write it first, to cover workers that started a new session.
+pub(crate) struct Watchdog {
     child: std::process::Child,
     _writer: std::io::PipeWriter,
 }
 
 impl Watchdog {
-    /// None when the pipe or the `sh` cannot be made: the group then dies with `borg` only on Linux.
-    fn start(group: libc::pid_t) -> Option<Watchdog> {
+    pub(crate) fn start(group: libc::pid_t, tree: Option<&std::fs::File>) -> Option<Watchdog> {
         use std::os::unix::process::CommandExt as _;
         let (reader, writer) = std::io::pipe().ok()?;
-        let child = Command::new("/bin/sh")
-            .args(["-c", "trap '' HUP INT QUIT TERM; read -r _; kill -9 \"-$1\"", "sh", &group.to_string()])
-            .process_group(0)
-            .stdin(reader)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        Some(Watchdog { child, _writer: writer })
+        let output = match tree {
+            Some(file) => Stdio::from(file.try_clone().ok()?),
+            None => Stdio::null(),
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read -r _; printf 1; kill -9 0"]).process_group(group).stdin(reader).stdout(output).stderr(Stdio::null());
+        // SAFETY: only async-signal-safe disposition changes after fork. Ignore the group's
+        // graceful stops before exec, so even an immediate forwarding cannot disarm the guard.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+                    if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Some(Watchdog { child: command.spawn().ok()?, _writer: writer })
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Ends the watchdog without its kill, and reaps it.
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if self.child.kill().is_ok() {
             let _ = self.child.wait();
         }
@@ -712,11 +734,27 @@ mod tests {
         assert_eq!(c(Runner::Omp, Some("a b")).label(), "omp:a_b");
     }
 
+    #[test]
+    fn the_watchdog_still_owns_its_group_after_the_leader_is_reaped() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        let mut leader = Command::new("/bin/cat").stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let group = libc::pid_t::try_from(leader.id()).unwrap();
+        let watch = Watchdog::start(group, None).unwrap();
+        drop(leader.stdin.take());
+        assert!(leader.wait().unwrap().success());
+        let pid = libc::pid_t::try_from(watch.id()).unwrap();
+        // SAFETY: getpgid queries our still-owned child and takes no pointers.
+        assert_eq!(unsafe { libc::getpgid(pid) }, group);
+        drop(watch._writer);
+        let mut child = watch.child;
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
     /// `sleep` in a process group of its own, and whether it is still running after `wait`.
     fn group_alive_after(stop_first: bool) -> bool {
         use std::os::unix::process::CommandExt as _;
         let mut sleeper = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
-        let mut w = Watchdog::start(sleeper.id() as libc::pid_t).expect("a watchdog");
+        let mut w = Watchdog::start(sleeper.id() as libc::pid_t, None).expect("a watchdog");
         if stop_first {
             w.stop();
         }

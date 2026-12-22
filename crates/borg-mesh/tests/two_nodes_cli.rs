@@ -27,6 +27,9 @@ use borg_mesh::recon::Recon;
 use borg_mesh::sync::{self, Report, Signed, Store};
 use serde_json::{Value, json};
 
+#[path = "two_nodes_cli/evolution.rs"]
+mod evolution;
+
 /// The collective both machines are members of.
 const COLLECTIVE: &str = "team";
 
@@ -70,6 +73,10 @@ impl Machine {
     fn new(name: &str) -> Machine {
         let root = std::env::temp_dir().join(format!("borg-mesh-two-nodes-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        Self::at(root, name)
+    }
+
+    fn at(root: PathBuf, name: &str) -> Machine {
         let work = root.join("work/app");
         std::fs::create_dir_all(&work).unwrap();
         let git = |a: &[&str]| assert!(Command::new("git").arg("-C").arg(&work).args(a).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap().status.success());

@@ -157,6 +157,27 @@ struct Peer<'a> {
     alpn: &'a [u8],
 }
 
+/// The two halves of one stream and which end speaks first.
+struct Wire<'a> {
+    dialler: bool,
+    tx: &'a mut SendStream,
+    rx: &'a mut RecvStream,
+}
+
+impl Wire<'_> {
+    async fn swap(&mut self, message: impl Serialize) -> Result<Msg, SyncError> {
+        swap(self.dialler, self.tx, self.rx, message).await
+    }
+}
+
+/// What a dialled session announces and requests, and when its connection attempt began.
+#[derive(Clone, Copy)]
+struct DialRequest<'a> {
+    name: &'a str,
+    commits: &'a [String],
+    started: i64,
+}
+
 /// Whether a session on `alpn` syncs with this node: `ALPN`, a 0.7.0 to 0.13.x peer's `V15_ALPN`, a
 /// 0.6.x peer's `V14_ALPN`, a 0.4.0 or 0.5.x peer's `V13_ALPN`, or a 0.3.0 peer's `LEGACY_ALPN`.
 fn spoken(alpn: &[u8]) -> bool {
@@ -879,35 +900,39 @@ impl Node {
             return Err(SyncError::NotMember { key: t.key.as_str().into(), name: name.into() });
         }
         let started = borg::learn::now_ms();
-        let connecting = self.endpoint.connect_with_opts(t.endpoint_addr(&self.relay)?, alpn, ConnectOptions::new().with_additional_alpns(also));
-        let conn = connecting
-            .await
-            .map_err(|source| SyncError::Connect { target: target.into(), source: Box::new(source) })?
-            .await
-            .map_err(|source| SyncError::Connecting { target: target.into(), source: Box::new(source) })?;
+        let conn = self.connect(target, &t, alpn, also).await?;
         if !spoken(conn.alpn()) {
             return Err(self.mismatch(&conn, &t.key));
         }
-        let result = async {
-            let remote = authorise(&conn, &membership, name)?;
-            let (mut tx, mut rx) = conn.open_bi().await?;
-            let hello = Msg::Hello { collective: name.into(), listen: self.listen(), relay: self.announced(), borg: self.borg() };
-            let Msg::Hello { collective, borg, .. } = swap(true, &mut tx, &mut rx, hello).await? else {
-                return Err(SyncError::Expected("hello"));
-            };
-            if collective != name {
-                return Err(SyncError::Answered { theirs: collective.into(), name: name.into() });
-            }
-            let report = self.exchange(Peer { key: &remote, alpn: conn.alpn() }, true, &mut tx, &mut rx, membership, commits).await?;
-            let _ = tx.finish();
-            self.synced(&remote, conn.alpn(), started, borg);
-            Ok(report)
-        }
-        .await;
-        let result = result.map_err(|e| self.refused(&conn, &t.key).unwrap_or(e));
+        let request = DialRequest { name, commits, started };
+        let result = self.dial_session(&conn, membership, request).await.map_err(|e| self.refused(&conn, &t.key).unwrap_or(e));
         conn.close(0u32.into(), if result.is_ok() { b"done" } else { b"error" });
-        let result = erases::applied(&self.home, &self.place.dir, result).await;
-        vectors::reindexed(&self.home, result).await
+        self.complete_session(result).await
+    }
+
+    async fn connect(&self, target: &str, t: &Target, alpn: &[u8], also: Vec<Vec<u8>>) -> Result<Connection, SyncError> {
+        let connecting = self.endpoint.connect_with_opts(t.endpoint_addr(&self.relay)?, alpn, ConnectOptions::new().with_additional_alpns(also));
+        connecting
+            .await
+            .map_err(|source| SyncError::Connect { target: target.into(), source: Box::new(source) })?
+            .await
+            .map_err(|source| SyncError::Connecting { target: target.into(), source: Box::new(source) })
+    }
+
+    async fn dial_session(&self, conn: &Connection, membership: Membership, request: DialRequest<'_>) -> Result<Report, SyncError> {
+        let DialRequest { name, commits, started } = request;
+        let remote = authorise(conn, &membership, name)?;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let mut wire = Wire { dialler: true, tx: &mut tx, rx: &mut rx };
+        let hello = Msg::Hello { collective: name.into(), listen: self.listen(), relay: self.announced(), borg: self.borg() };
+        let Msg::Hello { collective, borg, .. } = wire.swap(hello).await? else { return Err(SyncError::Expected("hello")) };
+        if collective != name {
+            return Err(SyncError::Answered { theirs: collective.into(), name: name.into() });
+        }
+        let report = self.exchange(Peer { key: &remote, alpn: conn.alpn() }, wire, membership, commits).await?;
+        let _ = tx.finish();
+        self.synced(&remote, conn.alpn(), started, borg);
+        Ok(report)
     }
 
     /// Joins with an invite ticket (invite.rs): dials the admin that issued it, presents the signed
@@ -1031,63 +1056,93 @@ impl Node {
             let remote = authorise(conn, &members(&home)?, &name)?;
             return Err(self.mismatch(conn, &remote));
         }
-        let session = async {
-            let (name, home) = self.gate()?;
-            let (name, home) = (name.as_str(), home.as_path());
-            let membership = members(home)?;
-            let remote = authorise(conn, &membership, name)?;
-            let (mut tx, mut rx) = conn.accept_bi().await?;
-            let Msg::Hello { collective, listen, relay, borg } = recv(&mut rx).await? else { return Err(SyncError::Expected("hello")) };
-            if collective != name {
-                let refusal = SyncError::Serves { name: name.into(), theirs: collective.into() };
-                send(&mut tx, &Msg::Refused { reason: refusal.to_string() }).await?;
-                return Err(refusal);
-            }
-            heard(home, &remote, listen, relay, observed);
-            send(&mut tx, &Msg::Hello { collective: name.into(), listen: self.listen(), relay: self.announced(), borg: self.borg() }).await?;
-            let report = self.exchange(Peer { key: &remote, alpn: conn.alpn() }, false, &mut tx, &mut rx, membership, &[]).await?;
-            let _ = tx.finish();
-            conn.closed().await; // the dialler closes once it has read everything
-            self.synced(&remote, conn.alpn(), started, borg);
-            Ok(report)
-        };
         let result = if conn.alpn() == JOIN_ALPN {
             self.admit(conn, observed).await
         } else {
-            session.await.map_err(|e| {
-                let member = self.gate().ok().and_then(|(name, home)| authorise(conn, &members(&home).ok()?, &name).ok());
-                member.and_then(|remote| self.refused(conn, &remote)).unwrap_or(e)
-            })
+            self.answer_session(conn, observed, started).await.map_err(|e| self.answer_refusal(conn).unwrap_or(e))
         };
         if let Err(e) = &result {
             conn.close(1u32.into(), e.to_string().as_bytes());
         }
-        let result = erases::applied(&self.home, &self.place.dir, result).await;
-        vectors::reindexed(&self.home, result).await
+        self.complete_session(result).await
+    }
+
+    fn answer_refusal(&self, conn: &Connection) -> Option<SyncError> {
+        let (name, home) = self.gate().ok()?;
+        let remote = authorise(conn, &members(&home).ok()?, &name).ok()?;
+        self.refused(conn, &remote)
+    }
+
+    async fn answer_session(&self, conn: &Connection, observed: Option<SocketAddr>, started: i64) -> Result<Report, SyncError> {
+        let (name, home) = self.gate()?;
+        let membership = members(&home)?;
+        let remote = authorise(conn, &membership, &name)?;
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        let mut wire = Wire { dialler: false, tx: &mut tx, rx: &mut rx };
+        let PeerHello { listen, relay, borg } = receive_hello(&mut wire, &name).await?;
+        heard(&home, &remote, listen, relay, observed);
+        send(wire.tx, &Msg::Hello { collective: name, listen: self.listen(), relay: self.announced(), borg: self.borg() }).await?;
+        let report = self.exchange(Peer { key: &remote, alpn: conn.alpn() }, wire, membership, &[]).await?;
+        let _ = tx.finish();
+        conn.closed().await; // the dialler closes once it has read everything
+        self.synced(&remote, conn.alpn(), started, borg);
+        Ok(report)
+    }
+
+    /// Apply erases even after a failed session; embedding is separate, optional automation.
+    async fn complete_session(&self, result: Result<Report, SyncError>) -> Result<Report, SyncError> {
+        let report = erases::applied(&self.home, &self.place.dir, result).await?;
+        if vectors::changes_lessons(&report) && borg::evolution::automatic().learning {
+            let lessons = self.home.join(SYNCED[0]);
+            // Embedding blocks and the index runs its own runtime.
+            let _ = tokio::task::spawn_blocking(move || vectors::refresh_if_learning(&lessons)).await;
+        }
+        Ok(report)
     }
 
     pub async fn close(&self) {
         self.endpoint.close().await;
     }
 
+    /// Discover clones in the background so the machine record can name repositories no session
+    /// has opened. Recheck on the blocking worker before running Git or SSH.
+    fn discover_clones(&self) {
+        if !borg::evolution::automatic().messaging {
+            return;
+        }
+        let (home, config) = (self.home.clone(), self.place.config.clone());
+        drop(tokio::task::spawn_blocking(move || {
+            if borg::evolution::automatic().messaging {
+                borg::handoff::discover(&home, &config);
+            }
+        }));
+    }
+
     /// The session with `peer` after both sides know who they talk to (module doc, steps 2–6).
-    async fn exchange(
-        &self,
-        peer: Peer<'_>,
-        dialler: bool,
-        tx: &mut SendStream,
-        rx: &mut RecvStream,
-        mine: Membership,
-        ask: &[String],
-    ) -> Result<Report, SyncError> {
-        let Peer { key: remote, alpn } = peer;
-        let home = self.home.as_path();
+    async fn exchange(&self, peer: Peer<'_>, mut wire: Wire<'_>, mine: Membership, ask: &[String]) -> Result<Report, SyncError> {
         let mut report = Report::default();
-        let Msg::Membership { docs } = swap(dialler, tx, rx, Msg::Membership { docs: Membership::history(home) }).await? else {
+        let mine = self.exchange_membership(peer.key, &mut wire, mine, &mut report).await?;
+        self.local().stamp()?;
+        // What the erases took, loaded once for what this session offers (lines.rs `Deny`).
+        let mut session = Exchange { node: self, peer, mine, deny: Deny::load(&self.home), report };
+        session.sync_logs(&mut wire).await?;
+        session.follow_goals(&mut wire).await?;
+        let path = self.home.join(REASONING);
+        let me = self.me.public();
+        session.sync_replicas(&mut wire, &path, &me).await?;
+        session.sync_excerpts(&mut wire, &path, ask).await?;
+        session.sync_presence(&mut wire, &me).await?;
+        Ok(session.report)
+    }
+
+    /// Adopt membership and apply its quarantine and steering rules before any log is exchanged.
+    async fn exchange_membership(&self, remote: &str, wire: &mut Wire<'_>, mine: Membership, report: &mut Report) -> Result<Membership, SyncError> {
+        let home = self.home.as_path();
+        let Msg::Membership { docs } = wire.swap(Msg::Membership { docs: Membership::history(home) }).await? else {
             return Err(SyncError::Expected("membership"));
         };
         let mine = {
-            let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _w = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (held, _) = Membership::adopt(home, &docs).unwrap_or((mine, false));
             report.quarantined += origin::apply_if_new(home, &held, &self.cache)?.moved;
             steer::enforce(home, &held, borg::learn::now_ms()); // a node that lost the right to steer, or an expired steer, stops here
@@ -1096,113 +1151,7 @@ impl Node {
         if mine.role_of(remote).is_none() {
             return Err(SyncError::NoLongerMember { remote: remote.into(), collective: mine.collective.as_str().into() });
         }
-        self.local().stamp()?;
-        // What the erases took, loaded once for what this session offers (lines.rs `Deny`).
-        let deny = Deny::load(home);
-
-        // Lessons, and the other synced logs: reconcile with everyone. The playbooks: followed, nothing kept.
-        for file in synced(alpn) {
-            if file == PLAYBOOKS {
-                self.skip(dialler, tx, rx, (remote.to_string(), file.to_string(), 0)).await?;
-            } else {
-                self.reconcile(dialler, tx, rx, &home.join(file), (&mine, &deny), alpn == V13_ALPN, &mut report).await?;
-            }
-        }
-
-        // A 0.3.0 peer's hive goals (3b): followed, nothing kept.
-        let Msg::Goals { ids } = swap(dialler, tx, rx, Msg::Goals { ids: Vec::new() }).await? else {
-            return Err(SyncError::Expected("goals"));
-        };
-        for goal in legacy_goals(ids) {
-            for log in 0..LEGACY_GOAL_LOGS {
-                self.skip(dialler, tx, rx, (remote.to_string(), goal.clone(), log)).await?;
-            }
-        }
-
-        // Reasoning: each author hands its excerpts to their replicas.
-        let path = home.join(REASONING);
-        let me = self.me.public();
-        let (got, want) = {
-            // The records are held only between awaits: a store of another session copies what is held.
-            let held = self.cache.log(&path);
-            let (set, offer) = {
-                let origins = self.cache.origins(home);
-                let mut set = origin::admitted(&held, &origins, &mine);
-                set.retain(|h, _| !deny.hash(h));
-                let offer: BTreeSet<Hash> =
-                    set.keys().filter(|h| origins.signer(h).is_some_and(|(k, _)| k == me) && replicas(h, &mine, &me).any(|k| k == remote)).copied().collect();
-                (set, offer)
-            };
-            self.gate()?;
-            let Msg::Offer { hashes } = swap(dialler, tx, rx, Msg::Offer { hashes: offer.iter().map(|h| to_hex(h)).collect() }).await? else {
-                return Err(SyncError::Expected("offer"));
-            };
-            let offered: BTreeSet<Hash> = hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<_, _>>()?;
-            // A line an erase took is not asked for: an author that has not applied the erase offers it
-            // again each session (`store_lines` would refuse it, after it came).
-            let want: BTreeSet<Hash> = offered.into_iter().filter(|h| !held.contains(h) && !deny.hash(h)).collect();
-            let Msg::Want { hashes } = swap(dialler, tx, rx, Msg::Want { hashes: want.iter().map(|h| to_hex(h)).collect() }).await? else {
-                return Err(SyncError::Expected("want"));
-            };
-            // An excerpt of an erased episode never leaves (lines.rs `Deny::line`): read only for the lines
-            // the peer wants, not for the whole offer. The erase removed such excerpts here, and notes.rs and
-            // `store_lines` refuse new ones, so this is a defence for an excerpt that came in before.
-            let wanted: Vec<Hash> = hashes
-                .iter()
-                .map(|h| from_hex::<32>(h))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter(|h| offer.contains(h) && set.get(h).is_some_and(|l| !deny.line(REASONING, l, h)))
-                .collect();
-            let give: Vec<SignedRef> = signed(|h| set.get(h).copied(), &self.cache.origins(home), wanted.iter()).collect();
-            report.replicated += give.len();
-            self.gate()?; // again just before lines leave
-            let Msg::Lines { lines: got } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else {
-                return Err(SyncError::Expected("lines"));
-            };
-            (got, want)
-        }; // what was read is let go before the store grows, so the cache extends it in place
-        self.store_lines(&path, got, &want, &mine, Some(remote), &mut report)?;
-
-        // Excerpts by commit: any holder answers, whoever wrote them.
-        let ask: Vec<String> = ask.iter().take(MAX_ASK).cloned().collect();
-        let Msg::Ask { commits: theirs } = swap(dialler, tx, rx, Msg::Ask { commits: ask.clone() }).await? else {
-            return Err(SyncError::Expected("ask"));
-        };
-        let (got, want) = {
-            let held = self.cache.log(&path);
-            let give: Vec<SignedRef> = {
-                let origins = self.cache.origins(home);
-                let mut set = origin::admitted(&held, &origins, &mine);
-                set.retain(|h, _| !deny.hash(h));
-                let answer = set.iter().filter(|(h, l)| about(&theirs, l) && !deny.line(REASONING, l, h)).map(|(h, _)| h).take(MAX_ASK);
-                signed(|h| set.get(h).copied(), &origins, answer).collect()
-            };
-            report.answered += give.len();
-            self.gate()?; // again just before lines leave
-            let Msg::Lines { lines: got } = swap(dialler, tx, rx, MsgRef::Lines { lines: &give }).await? else {
-                return Err(SyncError::Expected("lines"));
-            };
-            let want: BTreeSet<Hash> =
-                got.iter().filter(|s| about(&ask, &s.line)).map(|s| lines::hash(&s.line)).filter(|h| !held.contains(h) && !deny.hash(h)).collect();
-            (got, want)
-        };
-        self.store_lines(&path, got, &want, &mine, None, &mut report)?;
-
-        // Live: presence, ephemeral (live.rs). The clones in the collective's paths are recorded in the
-        // background (git and ssh run: off the async workers, and the peer never waits for it), so the
-        // machine record names those no session opened from the next session on.
-        let (at, config) = (home.to_path_buf(), self.place.config.clone());
-        drop(tokio::task::spawn_blocking(move || borg::handoff::discover(&at, &config)));
-        let now = borg::learn::now_ms();
-        let live = Msg::Live { presence: live::outgoing(home, &self.me, now), directives: Directives };
-        self.gate()?; // again just before anything leaves
-        let Msg::Live { presence, .. } = swap(dialler, tx, rx, live).await? else {
-            return Err(SyncError::Expected("live"));
-        };
-        let _w = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        report.presence += live::receive(home, &mine, &me, presence, now)?;
-        Ok(report)
+        Ok(mine)
     }
 
     /// One log reconciled with the peer (step 3): the admitted set (`members`: the membership, and what
@@ -1312,6 +1261,140 @@ impl Node {
     ) -> Result<steer::Admitted, SyncError> {
         self.local().store_messages(path, keep, decided, m, now, report)
     }
+}
+
+/// An authenticated, still-admitted exchange: one membership and erase snapshot governs its offers.
+/// Each write still uses the store's live erase guard (see `Store::store_lines`).
+struct Exchange<'a> {
+    node: &'a Node,
+    peer: Peer<'a>,
+    mine: Membership,
+    deny: Deny,
+    report: Report,
+}
+
+impl Exchange<'_> {
+    async fn sync_logs(&mut self, wire: &mut Wire<'_>) -> Result<(), SyncError> {
+        let Peer { key: remote, alpn } = self.peer;
+        for file in synced(alpn) {
+            if file == PLAYBOOKS {
+                self.node.skip(wire.dialler, wire.tx, wire.rx, (remote.to_string(), file.to_string(), 0)).await?;
+            } else {
+                let path = self.node.home.join(file);
+                self.node.reconcile(wire.dialler, wire.tx, wire.rx, &path, (&self.mine, &self.deny), alpn == V13_ALPN, &mut self.report).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The removed hive's step: follow the peer's goals without storing any of their logs.
+    async fn follow_goals(&self, wire: &mut Wire<'_>) -> Result<(), SyncError> {
+        let Msg::Goals { ids } = wire.swap(Msg::Goals { ids: Vec::new() }).await? else { return Err(SyncError::Expected("goals")) };
+        for goal in legacy_goals(ids) {
+            for log in 0..LEGACY_GOAL_LOGS {
+                self.node.skip(wire.dialler, wire.tx, wire.rx, (self.peer.key.to_string(), goal.clone(), log)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn replica_offer<'a>(&self, held: &'a Snapshot, me: &str) -> (BTreeMap<Hash, &'a str>, BTreeSet<Hash>) {
+        let origins = self.node.cache.origins(&self.node.home);
+        let mut set = origin::admitted(held, &origins, &self.mine);
+        set.retain(|h, _| !self.deny.hash(h));
+        let offer = set
+            .keys()
+            .filter(|h| origins.signer(h).is_some_and(|(k, _)| k == me) && replicas(h, &self.mine, me).any(|k| k == self.peer.key))
+            .copied()
+            .collect();
+        (set, offer)
+    }
+
+    async fn request_replicas(&self, wire: &mut Wire<'_>, held: &Snapshot, offer: &BTreeSet<Hash>) -> Result<(Vec<Hash>, BTreeSet<Hash>), SyncError> {
+        self.node.gate()?;
+        let Msg::Offer { hashes } = wire.swap(Msg::Offer { hashes: offer.iter().map(|h| to_hex(h)).collect() }).await? else {
+            return Err(SyncError::Expected("offer"));
+        };
+        let offered: BTreeSet<Hash> = hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<_, _>>()?;
+        // Do not request an erased line even if its author has not applied the erase yet.
+        let want: BTreeSet<Hash> = offered.into_iter().filter(|h| !held.contains(h) && !self.deny.hash(h)).collect();
+        let Msg::Want { hashes } = wire.swap(Msg::Want { hashes: want.iter().map(|h| to_hex(h)).collect() }).await? else {
+            return Err(SyncError::Expected("want"));
+        };
+        let wanted = hashes.iter().map(|h| from_hex::<32>(h)).collect::<Result<Vec<_>, _>>()?;
+        Ok((wanted, want))
+    }
+
+    /// Each author gives its excerpts to their replicas.
+    async fn sync_replicas(&mut self, wire: &mut Wire<'_>, path: &Path, me: &str) -> Result<(), SyncError> {
+        let (got, want) = {
+            let held = self.node.cache.log(path);
+            let (set, offer) = self.replica_offer(&held, me);
+            let (mut wanted, want) = self.request_replicas(wire, &held, &offer).await?;
+            // Check the excerpt's episodes only for lines we offered and the peer requested. This
+            // also refuses excerpts predating the erase guards in notes.rs and `store_lines`.
+            wanted.retain(|h| offer.contains(h) && set.get(h).is_some_and(|l| !self.deny.line(REASONING, l, h)));
+            let give: Vec<SignedRef> = signed(|h| set.get(h).copied(), &self.node.cache.origins(&self.node.home), wanted.iter()).collect();
+            self.report.replicated += give.len();
+            (self.swap_reasoning(wire, &give).await?, want)
+        }; // let go of the snapshot before writing, so the cache can extend it in place
+        self.node.store_lines(path, got, &want, &self.mine, Some(self.peer.key), &mut self.report)
+    }
+
+    /// Any holder can answer requests by commit, regardless of who wrote the excerpt.
+    async fn sync_excerpts(&mut self, wire: &mut Wire<'_>, path: &Path, ask: &[String]) -> Result<(), SyncError> {
+        let ask: Vec<String> = ask.iter().take(MAX_ASK).cloned().collect();
+        let Msg::Ask { commits: theirs } = wire.swap(Msg::Ask { commits: ask.clone() }).await? else { return Err(SyncError::Expected("ask")) };
+        let (got, want) = {
+            let held = self.node.cache.log(path);
+            let give: Vec<SignedRef> = {
+                let origins = self.node.cache.origins(&self.node.home);
+                let mut set = origin::admitted(&held, &origins, &self.mine);
+                set.retain(|h, _| !self.deny.hash(h));
+                let answer = set.iter().filter(|(h, l)| about(&theirs, l) && !self.deny.line(REASONING, l, h)).map(|(h, _)| h).take(MAX_ASK);
+                signed(|h| set.get(h).copied(), &origins, answer).collect()
+            };
+            self.report.answered += give.len();
+            let got = self.swap_reasoning(wire, &give).await?;
+            let want = got.iter().filter(|s| about(&ask, &s.line)).map(|s| lines::hash(&s.line)).filter(|h| !held.contains(h) && !self.deny.hash(h)).collect();
+            (got, want)
+        };
+        self.node.store_lines(path, got, &want, &self.mine, None, &mut self.report)
+    }
+
+    async fn swap_reasoning(&self, wire: &mut Wire<'_>, give: &[SignedRef<'_>]) -> Result<Vec<Signed>, SyncError> {
+        self.node.gate()?; // again just before lines leave
+        let Msg::Lines { lines } = wire.swap(MsgRef::Lines { lines: give }).await? else { return Err(SyncError::Expected("lines")) };
+        Ok(lines)
+    }
+
+    async fn sync_presence(&mut self, wire: &mut Wire<'_>, me: &str) -> Result<(), SyncError> {
+        let node = self.node;
+        node.discover_clones();
+        let now = borg::learn::now_ms();
+        let live = Msg::Live { presence: live::outgoing(&node.home, &node.me, now), directives: Directives };
+        node.gate()?; // again just before anything leaves
+        let Msg::Live { presence, .. } = wire.swap(live).await? else { return Err(SyncError::Expected("live")) };
+        let _w = node.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.report.presence += live::receive(&node.home, &self.mine, me, presence, now)?;
+        Ok(())
+    }
+}
+
+struct PeerHello {
+    listen: Option<String>,
+    relay: Option<String>,
+    borg: Option<String>,
+}
+
+async fn receive_hello(wire: &mut Wire<'_>, name: &str) -> Result<PeerHello, SyncError> {
+    let Msg::Hello { collective, listen, relay, borg } = recv(wire.rx).await? else { return Err(SyncError::Expected("hello")) };
+    if collective != name {
+        let refusal = SyncError::Serves { name: name.into(), theirs: collective.into() };
+        send(wire.tx, &Msg::Refused { reason: refusal.to_string() }).await?;
+        return Err(refusal);
+    }
+    Ok(PeerHello { listen, relay, borg })
 }
 
 /// One node's store as a session reads and writes it: where it is, the lock its writes take, the key
@@ -4751,7 +4834,7 @@ mod tests {
 
         let to = format!("alice-s1@{alice_key}");
         let pre = json!({"session_id": "alice-s1", "cwd": pa.dir, "tool_name": "Bash"});
-        let refused = |at: i64| borg::steer::around(&a, "pre_tool", &pre, Some(now), at, || None);
+        let refused = |at: i64| borg::steer::around(&a, "pre_tool", &pre, (Some(now), at), || None);
         let round = || async {
             let (served, synced) = tokio::join!(alice.accept(), bob.sync(&ticket));
             synced.unwrap();

@@ -21,14 +21,14 @@ pub(super) struct Own {
     /// The adapter's parts where they go (`super::parts`).
     parts: Vec<(PathBuf, &'static AdapterPart)>,
     /// The skill's directory; None where the harness loads no skill.
-    skill: Option<PathBuf>,
+    skill: Option<skill::Location>,
 }
 
 impl Targets {
     /// borg's own files for `h` here.
     pub(super) fn own(&self, h: &dyn Harness) -> Own {
         let source = h.wiring().adapter();
-        Own { adapter: (!source.is_empty()).then(|| (self.path(h), source)), parts: parts::placed(self, h), skill: self.skill_dir(h) }
+        Own { adapter: (!source.is_empty()).then(|| (self.path(h), source)), parts: parts::placed(self, h), skill: self.skill_location(h) }
     }
 }
 
@@ -38,19 +38,19 @@ impl Own {
     /// (a new copy, or this borg's copy taken out). One that replaces other text (an older borg's, or the
     /// engineer's edit) is not: the plan shows its diff.
     pub(super) fn covers(&self, c: &Change) -> bool {
-        if self.skill.as_deref().is_some_and(|d| c.path.starts_with(d)) {
+        if self.skill.as_ref().is_some_and(|d| c.path.starts_with(&d.path)) {
             return true;
         }
-        let whole = self.adapter.iter().map(|(p, s)| (p, *s)).chain(self.parts.iter().map(|(p, part)| (p, part.source)));
-        let ours = |s: &str| [&c.before, &c.after].iter().all(|t| t.as_deref().is_none_or(|t| t == s));
-        whole.filter(|(p, _)| **p == c.path).any(|(_, s)| ours(s))
+        let mut whole = self.adapter.iter().map(|(p, s)| (p, *s)).chain(self.parts.iter().map(|(p, part)| (p, part.source)));
+        let ours = |s: &str| [&c.before, &c.after].into_iter().flatten().all(|t| t == s);
+        whole.any(|(path, text)| path == &c.path && ours(text))
     }
 
     /// After the writes: the skill's directories, and each part's own directory below the adapter's, once
     /// empty (an emptied `borg-tui/` goes; the adapter's directory, which holds the engineer's files too,
     /// stays).
     pub(super) fn tidy(&self) {
-        self.skill.as_deref().inspect(|d| skill::tidy(d));
+        self.skill.as_ref().inspect(|d| skill::tidy(d));
         let beside = self.adapter.as_ref().and_then(|(a, _)| a.parent());
         for (part, _) in &self.parts {
             if let Some(d) = part.parent().filter(|d| Some(*d) != beside) {

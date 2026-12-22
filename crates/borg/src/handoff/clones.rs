@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::worktree::git_dirs;
+
 /// One clone as the file records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Clone {
@@ -67,28 +69,6 @@ pub(crate) fn keys_of<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<String
     v.sort();
     v.dedup();
     v
-}
-
-/// The work tree `cwd` is in, its git directory and its common one (where the config is), found by
-/// walking up to `.git` (a directory, or a linked work tree's `gitdir:` file).
-fn git_dirs(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
-    let root = cwd.ancestors().find(|d| d.join(".git").exists())?;
-    let dot = root.join(".git");
-    let dir = if dot.is_dir() {
-        dot
-    } else {
-        let text = std::fs::read_to_string(&dot).ok()?;
-        let g = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-        if g.is_absolute() { g } else { root.join(g) }
-    };
-    let common = match std::fs::read_to_string(dir.join("commondir")) {
-        Ok(c) => {
-            let c = PathBuf::from(c.trim());
-            if c.is_absolute() { c } else { dir.join(c) }
-        }
-        Err(_) => dir.clone(),
-    };
-    Some((root.to_path_buf(), std::fs::canonicalize(&common).unwrap_or(common)))
 }
 
 /// The fetch and push URLs a git config `text` gives its remotes, as written: `url` and `pushurl` of

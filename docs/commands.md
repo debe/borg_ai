@@ -9,8 +9,23 @@ The commands of borg, grouped as `borg help` shows them, and evaluation and debu
 
 ### Setup
 
+`borg evolution` shows this user's automation and limits. Without `~/.config/borg/evolution.json`,
+messaging (including steering and hand-offs) and learning are on; scheduling is opt-in. `--features`
+replaces the set: combine `messaging`, `learning` and `scheduling` with commas, or use `none` alone.
+For example, preview `borg evolution --features messaging`,
+then add `--apply`. This refreshes managed guidance, not hook wiring or services. Reload running
+harnesses: an older adapter or an unstamped stream cannot reject a queued wake on a policy change.
+
+Turning a feature off stops new automatic work. It does not remove manual commands, team replication,
+erases, recorded ownership fences or data. In-flight work may finish. Turning learning on again allows
+normal transcript catch-up. A broken selection disables automation until repaired. Uninstall keeps the
+selection. To roll back, apply the previous list and caps; an older binary cannot enforce these settings,
+so unwire before downgrading if that matters. `install` and `setup` accept the same selection and cap
+flags. Omitted settings stay as they are; `auto` restores automatic sizing.
+
 | Command | Shows or does |
 |---|---|
+| `borg evolution [--features LIST] [--max-cpu N\|auto] [--max-memory-mib N\|auto] [--home DIR] [--apply]` | Preview or apply a selection. `--apply` alone repairs managed guidance after an interrupted refresh. Foreign edits and linked directories stay yours. |
 | `borg setup [--yes] [--no-vectors] [--harness LIST] [--private DIR...] [--team NAME --paths DIR... [--relay URL\|disabled] \| --join TICKET [--paths DIR...]] [--home DIR]` | Guided setup: collectives (personal, team or company, off paths), the team's mesh, the vector model, wiring, an optional import, borg's services (`borg service install`, not under `--home`), then `borg doctor`. Shows one plan, the services step in it when it would write, take over or start a unit, and writes nothing until you confirm; `--yes` takes every default. An existing `collectives.json` is only added to; a second run changes nothing ([Quick start](../README.md#quick-start)) |
 | `borg install\|uninstall <claude\|omp\|opencode\|codex\|antigravity\|all> [--apply]` | Wire or unwire the hooks or adapter and the `borg` skill; a dry run without `--apply` ([details](configuration.md#what-borg-install-writes)) |
 | `borg status` | Each collective's store (lessons, absorbed lessons and how many recurred, episodes, the captured corrections and answers per source: each harness's transcript, `borg no`, and `hook or older import` (the hooks, and imports from before 0.7.2, name no harness), outcomes, checks), how lessons are selected (the policy and the default, what the checks measure for the learned policy, spend per session, stop latency per harness, the learned decisions a guard gave the fixed rule, per reason, and under the learned policy its gate (`gate spent`, with the ledger's 5% quantile and the allowance, once its deviations used the allowance up) and the monitor's reading; [Which lessons are asked](delivery.md#which-lessons-are-asked)), a `version` block (this borg, the latest release and when it was checked, and the members of each team collective by version, an older one with what it misses, then each erase the members on `borg/mesh/15` or older have not carried, with those members: [Across the mesh](learning.md#across-the-mesh)), an erase by text stopped midway (`erase`: the `--text - --apply --dir` command that finishes it), what is wired (a switched-off Antigravity group as `switched off`) and whether the `borg` skill is current |
@@ -22,6 +37,77 @@ The commands of borg, grouped as `borg help` shows them, and evaluation and debu
 | `borg version` | borg's version, one line (also `borg --version` and `borg -V`; `borg mesh --version` and `borg web --version` print theirs) |
 | `borg update` | Installs the latest release when it is newer than this borg, then refreshes what is wired (`borg install <h> --apply` for each harness wired now, never a new one) and borg's services (`borg service install`, unless `borg service remove` turned them off) and runs `borg doctor`; exits with doctor's code. How it installs follows where `borg` lives: under `$CARGO_HOME/bin` (default `~/.cargo/bin`) `cargo install borg-mesh`, `borg-web` and then `borg-ai` `--locked --force --version X`; elsewhere on Linux x86_64/arm64 (glibc) or macOS on Apple silicon the release tarball and its `.sha256`, as `install.sh` downloads them, checked and renamed over `borg-mesh`, `borg-web` and then `borg` beside it (a `BORG_BIN` symlink counts where it points; a temporary directory an interrupted install left there is removed). `borg` comes last, so a stopped install is started again by the next `borg update`; on the current release it reinstalls a `borg-mesh` or `borg-web` beside `borg` that reports another version. A build under `target/` or another platform prints the commands and changes nothing (exit 1); so does a failed check or download. The services restart on the new version, the `borg listen` waiters and a mesh daemon started by hand on their own; it names a `borg web` started by hand: to stop where the `borg web` service is installed (it holds the service's port), else to restart ([Upgrade](../README.md#upgrade-and-uninstall)) |
 | `borg update --check [--quiet] [--json]` | Asks the release feed now and prints this borg, the latest release and when it was checked, and the members of each team collective by version, an older one with what it misses ([Versions on the mesh](team-sync.md#how-a-sync-works)). Exits 0 when this borg is current, 10 when a newer release exists, 1 when the check failed. `--quiet` prints nothing (the prompt hook runs it in the background once a day); `--json`: `version`, `latest`, `checked_ms`, `error`, `update` and `members` (per collective, each member key's `borg`, `protocol`, `ms`, `engineer`). `BORG_UPDATE_CHECK=off` turns the check off ([variables](configuration.md#environment-variables)) |
+
+### Local jobs
+
+`borg setup --features scheduling` installs guidance for heavy commands without requiring a
+collective, model or service. Selecting scheduling does not intercept shell commands. The harness
+chooses when dependencies are ready and submits each command once. Explicit `borg schedule` works
+with any selection and always uses local numerical feedback, separate from lesson learning.
+
+| Command | Shows or does |
+|---|---|
+| `borg schedule run [--label NAME] [--cpu N] [--memory-mib N] [--wait-seconds N] -- PROGRAM [ARG...]` | Queue and run one noninteractive command. The wait limit (default 900 s, zero tries once) applies to admission, not runtime. Zero waits up to two seconds for a busy queue, but not for capacity or for another job's resize to finish. `--cpu` fixes width. A memory hint replaces the starting estimate, not a higher measured floor. |
+| `borg schedule estimate [--cpu N] [--memory-mib N] [--json] -- PROGRAM [ARG...]` | Forecast demand, feasibility, comparable duration and I/O history. Optional, not a reservation. |
+| `borg schedule status [--json]` | Capacity, waiting and running tickets, confirmed and pending grants and I/O over one half-second interval. Unfiltered text `borg top` shows the first three local tickets without sampling. |
+| `borg schedule resize TICKET (--cpu N \| --memory-mib N) [--json]` | Request an absolute grant for one running ticket. Only `applied` or `unchanged` confirms the target. `unconfirmed` may have applied: inspect status instead of retrying. |
+
+For example, use `borg schedule run -- cargo build`, then `borg schedule run --label integration -- ./gradlew --no-daemon test`
+and `borg schedule run -- npm run e2e` for independent suites. The program keeps its working directory,
+arguments and output; piped/file input passes through, terminal input is disconnected. The child's
+`BORG_SCHEDULE_CPU`, `BORG_SCHEDULE_MEMORY_MIB` and `BORG_SCHEDULE_TICKET` describe its initial grant.
+Borg does not set a program's worker count. Give a tool that counts every core its share through its own
+flag or variable, for example `borg schedule run -- sh -c 'exec make -j"$BORG_SCHEDULE_CPU"'`.
+Nested runs are refused. Progress goes to stderr. Exit codes: 2 for usage, 125 for manager refusal,
+126/127 for exec failure/not found, otherwise the child's status or 128 plus its signal.
+
+Once admitted, a job outwaits a busy scheduler queue for up to 60 seconds at each step before its command
+starts, and again after it ends. Borg says so after two seconds, and Ctrl-C ends the wait. The start is
+refused with 125 if a limit was lowered since the admission and is now below what is reserved, or if a neighbour was just seen
+outside its reservation. A process that stays in the job's group after the command ends, such as a build
+daemon, keeps the job open and its resources reserved. Borg says so after two seconds.
+
+Borg learns RAM needs from the job's own group. Work that a command starts elsewhere, for example with
+`systemd-run`, is not measured there. Borg discards the measurement if it sees such work after the command
+ends, but not if the work ends first. Give such commands an explicit `--memory-mib`.
+
+By default Borg leaves one CPU and 20% of RAM free where possible. `borg evolution --max-cpu 4 --max-memory-mib 8192 --apply`
+replaces that headroom with explicit ceilings within machine limits. A blocked job can be passed by at
+most two later grants; progress still needs free capacity. Jobs can borrow spare CPU and RAM. Queued work
+recalls extra CPUs; returning RAM requires ten seconds of low use and a safety margin. The memory limit
+is soft. Linux needs a delegated cgroup v2 with `cgroup.kill` for whole-job cancellation and live
+controls (`cpuset` for CPU, `memory` and nonblocking `memory.high` on Linux 6.16+ for RAM). Borg
+keeps jobs under the inherited group unless a dedicated `borg-origin` subgroup has default settings
+and Linux confirms that no cgroup BPF policy applies. When policy queries are denied, a child group
+can still support cancellation and counters, but live resizing may be unavailable. In a user service made
+for one job, no privileges are needed for live RAM control:
+
+```sh
+systemd-run --user --wait --pipe --collect -p Delegate=memory -p DelegateSubgroup=borg-origin \
+  borg schedule run -- cargo test
+```
+
+There Borg puts itself and the job into two groups below `borg-origin` and removes them afterwards. It does so
+only if systemd confirms that it started Borg itself in that service and delegated `memory` to it, and the
+service has no other process or group. The unit must not be `Type=oneshot` or restart itself (`Restart=`, `RestartForceExitStatus=`). Otherwise the job keeps static placement. If Borg cannot
+watch creation of a private group, it keeps static placement. A cgroup mount that hides ancestor
+limits cannot authorize a grant. CPU comparisons require a verified, fixed-width cpuset and a completion
+time precise enough to distinguish a 5% gain. Static affinity places the initial process,
+not necessarily every worker. Without a private cgroup, cancellation covers the original process
+group. macOS is advisory. Partial CPU/RSS measurements are not a tree peak. Borg cannot resize a JVM heap, create more
+workers or measure an already-running Gradle daemon or external services.
+
+Host TPS counts completed reads and writes per visible non-rotational whole device, not necessarily a
+physical SSD. Job TPS counts requests accounted to the job's cgroup on that same device. Cache hits,
+writeback and shared files prevent exact attribution. Missing counters are unavailable, not idle.
+High throughput alone does not trigger backoff. Sustained job stalls with matched activity suppress CPU
+growth and may delay a historically I/O-heavy start once for at most two seconds. There is no disk cap.
+
+The queue and bounded history in `~/.local/state/borg/schedule/` are shared by one local OS user,
+never synced. The display label (up to 48 ASCII letters, digits, `.`, `_` or `-`, starting with a letter
+or digit) is not the ticket or the history key. Linked worktrees share measurements for the same
+relative directory and exact command. Separate clones and changed arguments start fresh. History keeps
+measurements and an opaque digest, not paths, labels, command lines, environment or output.
 
 ### Learning
 
@@ -71,7 +157,7 @@ The commands of borg, grouped as `borg help` shows them, and evaluation and debu
 | `borg inbox [--all] [--json] [--show ID] [--from SESSION] [--dir DIR]` | In a session: its messages, new or shown, then marks them shown and acknowledges them. In a terminal, or with `--all`: every message of the last 7 days and who it was shown to; those to the engineer are acknowledged. `--show ID`: one message whole, with the line that replies |
 | `borg pause <drone\|session\|local\|collective> ["<note>"] [--from SESSION] [--dir DIR] [--json]` | Refuses a session's tool calls, with the note, until it is resumed ([Pause and resume](#pause-and-resume)) |
 | `borg resume <drone\|session\|local\|collective> ["<note>"] [--from SESSION] [--dir DIR] [--json]` | Lets a paused session's tool calls run again |
-| `borg handoff ["<note>"] --brief FILE\|- [--to ENGINEER\|NODE] [--from SESSION] [--dir DIR]` | Offers this session's work: the working tree of the repo it runs in (first), and of each repo it started or wrote in (never one it only read) that holds changes or unpushed commits, to that repo's remote as `refs/borg/handoff/<id>/state`, and the brief (from FILE, or `-`: stdin; never an argument) with borg's metadata as `.../brief` in the first one's atomic push; the note (one line, else the brief's first) goes in the hand-off log and to the team over the mesh. All or nothing: a refused check leaves nothing on the remote. `--to`: asks an engineer (email or alias name) or a node, after checking the team's signed presence (one of their machines seen in the last day, on a borg that takes hand-offs, with a clone of the repo); a failed check names the gap and offers nothing. Each stop of the session refreshes an open offer. Run in a session: a terminal's offer is refused ([Hand-off](handoff.md)) |
+| `borg handoff ["<note>"] --brief FILE\|- [--to ENGINEER\|NODE] [--from SESSION] [--dir DIR]` | Offers this session's work: the working tree of the repo it runs in (first), and of each repo it started or wrote in (never one it only read) that holds changes or unpushed commits, to that repo's remote as `refs/borg/handoff/<id>/state`, and the brief (from FILE, or `-`: stdin; never an argument) with borg's metadata as `.../brief` in the first one's atomic push; the note (one line, else the brief's first) goes in the hand-off log and to the team over the mesh. All or nothing: a refused check leaves nothing on the remote. `--to`: asks an engineer (email or alias name) or a node. At least one of their machines must have been seen in the last day on a borg that takes hand-offs; no advertised clone only warns. Each stop of the session refreshes an open offer. Run in a session: a terminal's offer is refused ([Hand-off](handoff.md)) |
 | `borg handoff [--dir DIR]` | The hand-offs this machine knows, offered on any machine of the team: open, asked, declined, taken, taken back or aborted, with who offered, whom it asks, who took or aborted them and why. Finishes or rolls back an interrupted operation first, asks the remote about this machine's hand-offs and the claims lines cite, refreshes the running session's own open offers (or aborts them while hand-offs are off), and announces an open offer again when due. In a repo, also lists the hand-off refs its remote holds of aborted, done or unknown hand-offs |
 | `borg handoff decline <id> [--from SESSION] [--dir DIR]` | Says no to a hand-off that asks you (`--to` named your email or node), once for the hand-off: the decline goes to the team and the offering session is told; the offer stays its owner's. Run again after a decline the team never heard, it sends it again |
 | `borg handoff take <id> [--resume] [--from SESSION] [--dir DIR]` | Takes a hand-off over: the remote's `taken` ref decides, exactly one claim wins; each repo's state is checked out as `borg/handoff/<id>` in its clone here (a new work tree when the clone is dirty; a repo with no clone is listed with its clone URL, and the same take run again once it is cloned checks it out), and the brief is printed whole and kept in `<git dir>/borg-handoff/<id>/`. By the offering engineer it is the take-back. `--resume`: continue a take another session of the same engineer made. The offering session's edits in those repos are refused from then on |

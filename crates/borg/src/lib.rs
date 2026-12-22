@@ -1,9 +1,5 @@
-//! borg as a library: the conscience, its learning loop and the expert index, shared by the
-//! `borg` CLI (main.rs) and the eval harness.
-//!
-//! **Internal API, no semver.** It exists for borg's own crates (borg-mesh, borg-web, the evals),
-//! which pin it `=` to the same version. Any release may change or remove any item; depend on the
-//! `borg` binary and its documented files instead.
+//! Messaging, learning and scheduling for Borg's CLI, mesh, web and evals. **Internal API, no semver.**
+//! Borg's crates pin this version. Depend on the `borg` binary and its documented files instead.
 
 #[cfg(not(unix))]
 compile_error!("borg supports Unix only (Linux, macOS): it relies on process groups, signals and Unix file modes");
@@ -11,7 +7,7 @@ compile_error!("borg supports Unix only (Linux, macOS): it relies on process gro
 pub mod absorb;
 pub mod assimilate;
 pub mod assimilate_dir;
-pub(crate) mod attention;
+mod attention;
 pub mod check_async;
 pub mod clock;
 pub mod collective;
@@ -19,15 +15,16 @@ pub mod completions;
 pub mod conscience;
 pub mod cues;
 pub mod escalation;
+pub mod evolution;
 pub mod expert;
-pub(crate) mod expert_route;
+mod expert_route;
 pub mod facets;
 pub mod facts;
 pub mod fence;
-pub(crate) mod fold;
+mod fold;
 pub mod follow;
 pub mod forget;
-pub(crate) mod glmm;
+mod glmm;
 pub mod handoff;
 pub mod harness;
 pub mod hook;
@@ -44,7 +41,7 @@ pub mod moves;
 pub mod msg;
 pub mod names;
 pub mod notes;
-pub(crate) mod notify;
+mod notify;
 pub mod ope;
 pub mod outcome;
 pub mod pools;
@@ -52,17 +49,18 @@ pub mod pools;
 pub mod predict;
 pub mod prefilter;
 pub mod presence;
-pub(crate) mod procs;
+mod procs;
 pub mod protocol;
 pub mod queen;
 pub mod rank;
-pub(crate) mod rank_ope;
+mod rank_ope;
 pub mod rank_view;
 pub mod reach;
 pub mod reexec;
 pub mod review_fix;
 #[doc(hidden)]
 pub mod runner;
+pub mod schedule;
 pub mod select;
 pub mod service;
 pub mod stats;
@@ -71,7 +69,7 @@ pub mod sweep;
 #[doc(hidden)]
 pub mod systems;
 pub mod top;
-pub(crate) mod top_live;
+mod top_live;
 pub mod trust;
 pub mod update;
 pub mod variants;
@@ -81,3 +79,4 @@ pub mod veto;
 pub mod whole;
 pub mod why;
 pub mod wording_replay;
+mod worktree;

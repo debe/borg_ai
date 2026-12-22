@@ -15,44 +15,30 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use borg::presence::{self, PRUNE_MS, Presence, Remote};
+use borg::presence::{self, PRUNE_MS, Remote};
 
 use crate::identity::{self, Identity};
 use crate::membership::Membership;
+
+mod wire;
 
 /// The most records one round takes from a peer. Guard: a peer sending an endless list cannot make
 /// this node verify and hold more than this many records per round.
 const MAX_RECEIVED: usize = 10_000;
 
-fn body(p: &Presence) -> Vec<u8> {
-    let mut b = b"borg-presence-v1\n".to_vec();
-    b.extend(serde_json::to_vec(p).unwrap_or_default());
-    b
-}
-
-/// What the machine signature covers: the record's presence, then its machine record's JSON text as
-/// sent (never as this version re-serializes it), so it holds for that session's record at that moment
-/// only, whatever fields a newer version adds.
-fn machine_body(p: &Presence, machine: &str) -> Vec<u8> {
-    let mut b = b"borg-machine-v1\n".to_vec();
-    b.extend(body(p));
-    b.push(b'\n');
-    b.extend(machine.as_bytes());
-    b
-}
-
 /// This node's sessions, as they may leave the machine: the prompt line redacted, the pid dropped, the
-/// machine record beside each (borg handoff `machine`).
+/// machine record beside each (borg handoff `machine`). No local records with messaging off.
 pub fn own(home: &Path, me: &Identity, now: i64) -> Vec<Remote> {
+    if !borg::evolution::automatic().messaging {
+        return Vec::new();
+    }
     let machine = serde_json::to_string(&borg::handoff::machine(home)).unwrap_or_default();
     presence::local(home, now)
         .into_iter()
         .map(|mut p| {
             p.prompt = borg::notes::redact(&p.prompt);
             p.pid = None;
-            let sig = me.sign(&body(&p));
-            let msig = me.sign(&machine_body(&p, &machine));
-            Remote { p, key: me.public(), sig, machine: Some(machine.clone()), msig }
+            wire::signed(p, &machine, me)
         })
         .collect()
 }
@@ -72,15 +58,7 @@ pub fn outgoing(home: &Path, me: &Identity, now: i64) -> Vec<Remote> {
 pub fn receive(home: &Path, m: &Membership, me: &str, got: Vec<Remote>, now: i64) -> Result<usize, LiveError> {
     let mut held: BTreeMap<(String, String), Remote> = presence::remote(home, now).into_iter().map(|r| ((r.key.clone(), r.p.session.clone()), r)).collect();
     let mut new = 0;
-    for mut r in got.into_iter().take(MAX_RECEIVED) {
-        let fresh = now - r.p.ms <= PRUNE_MS && r.p.ms <= now + borg::msg::SKEW_MS;
-        let ok = fresh && r.key != me && m.role_of(&r.key).is_some() && identity::verify(&r.key, &body(&r.p), &r.sig).is_ok();
-        if !ok {
-            continue;
-        }
-        if r.machine.as_deref().is_some_and(|x| identity::verify(&r.key, &machine_body(&r.p, x), &r.msig).is_err()) {
-            (r.machine, r.msig) = (None, String::new());
-        }
+    for r in got.into_iter().take(MAX_RECEIVED).filter_map(|r| admitted(r, m, me, now)) {
         let k = (r.key.clone(), r.p.session.clone());
         if held.get(&k).is_none_or(|h| h.p.ms < r.p.ms) {
             held.insert(k, r);
@@ -91,15 +69,24 @@ pub fn receive(home: &Path, m: &Membership, me: &str, got: Vec<Remote>, now: i64
     let before = held.len();
     held.retain(|(key, _), _| m.role_of(key).is_some());
     if new > 0 || held.len() != before {
-        let p = presence::remote_path(home);
-        let dir = identity::dir(home);
-        std::fs::create_dir_all(&dir).map_err(|source| LiveError::Dir { path: dir, source })?;
-        let tmp = p.with_extension("jsonl.tmp");
-        let text: String = held.values().map(|r| format!("{}\n", serde_json::to_string(r).unwrap_or_default())).collect();
-        std::fs::write(&tmp, text).map_err(|source| LiveError::File { path: tmp.clone(), source })?;
-        std::fs::rename(&tmp, &p).map_err(|source| LiveError::File { path: p, source })?;
+        write_remote(home, held.values())?;
     }
     Ok(new)
+}
+
+fn admitted(mut r: Remote, m: &Membership, me: &str, now: i64) -> Option<Remote> {
+    let fresh = now - r.p.ms <= PRUNE_MS && r.p.ms <= now + borg::msg::SKEW_MS;
+    (fresh && r.key != me && m.role_of(&r.key).is_some() && wire::verify(&mut r)).then_some(r)
+}
+
+fn write_remote<'a>(home: &Path, held: impl Iterator<Item = &'a Remote>) -> Result<(), LiveError> {
+    let p = presence::remote_path(home);
+    let dir = identity::dir(home);
+    std::fs::create_dir_all(&dir).map_err(|source| LiveError::Dir { path: dir, source })?;
+    let tmp = p.with_extension("jsonl.tmp");
+    let text: String = held.map(|r| format!("{}\n", serde_json::to_string(r).unwrap_or_default())).collect();
+    std::fs::write(&tmp, text).map_err(|source| LiveError::File { path: tmp.clone(), source })?;
+    std::fs::rename(&tmp, &p).map_err(|source| LiveError::File { path: p, source })
 }
 
 /// Why the presence received could not be kept (`receive`).
@@ -123,6 +110,7 @@ pub enum LiveError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use borg::presence::Presence;
 
     fn tmp(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("borg-mesh-live-{tag}-{}", std::process::id()));
@@ -206,7 +194,7 @@ mod tests {
         // A newer node's record, with a field this version does not know: it verifies over the text sent.
         let mut newer = sent[0].clone();
         let text = newer.machine.as_deref().unwrap().replacen('{', "{\"lanes\":[1,2],", 1);
-        newer.msig = alice.sign(&machine_body(&newer.p, &text));
+        newer.msig = wire::sign_machine(&alice, &newer.p, &text);
         newer.machine = Some(text);
         let n = d.join("n");
         assert_eq!(receive(&n, &m, &bob.public(), vec![newer.clone()], now).ok(), Some(1));

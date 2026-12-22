@@ -569,6 +569,53 @@ fn job_file(root: &Path, s: &str, check: &str, stop_ms: i64) -> std::path::PathB
     path
 }
 
+#[test]
+fn disabling_learning_discards_late_answers_and_waiting_jobs_without_consuming_asks() {
+    let root = Root(setup("async-policy-switch"));
+    let policy = root.join("home/.config/borg");
+    std::fs::create_dir_all(&policy).unwrap();
+    let select = |names: &[&str]| {
+        std::fs::write(policy.join("next.json"), json!({"features":names}).to_string()).unwrap();
+        std::fs::rename(policy.join("next.json"), policy.join("evolution.json")).unwrap();
+    };
+    select(&["learning"]);
+    blocking_fake(&root);
+    let env = [ASYNC[0], ASYNC[1], ASYNC[2], ("BORG_LEARN", "on")];
+    hook(&root, "switch", "prompt", json!({"prompt": "Tidy the Orion budget handling"}), &env);
+    edit(&root, "switch", &env);
+    stop(&root, "switch", &env);
+    until("the first model call", || root.join("started").exists());
+    stop(&root, "switch", &env);
+    until("a newer stop's job to be waiting", || dir(&root).join("switch.job.next").exists());
+
+    select(&["messaging"]);
+    let unclaimed = job_file(&root, "switch", "000000000003", borg::learn::now_ms());
+    check_job(&root, &unclaimed, &env);
+    assert!(!unclaimed.exists(), "a stopped feature discards an unclaimed job");
+    release(&root);
+    quiet(&root, "switch");
+    assert_eq!(prompts(&root).len(), 1, "the waiting job never called the model");
+    assert!(checked(&root, "switch").is_null());
+    assert!(state(&root, "switch", "queued").is_empty(), "the answer from before the switch did not publish");
+
+    select(&["learning"]);
+    stop(&root, "switch", &env);
+    quiet(&root, "switch");
+    let queue = state(&root, "switch", "queued");
+    assert!(queue.starts_with("live Mdrain @"), "{queue}");
+    for (event, extra) in [
+        ("prompt", json!({"prompt":"context unavailable","context":false})),
+        ("post_tool", json!({"tool_name":"Read","tool_input":{"file_path":"/x/net.rs"},"context":false})),
+        ("post_tool", json!({"tool_name":"Read","tool_input":{"file_path":"/x/net.rs"},"agent_id":"sidecar"})),
+    ] {
+        assert!(!hook(&root, "switch", event, extra, &env).contains("[Mdrain]"));
+        assert_eq!(state(&root, "switch", "queued"), queue, "{event} must not consume the ask");
+    }
+    let out = context(&hook(&root, "switch", "prompt", json!({"prompt":"now the retries"}), &env));
+    assert!(out.contains("[Mdrain]"), "{out}");
+    assert!(state(&root, "switch", "queued").is_empty());
+}
+
 /// A waiting job no check can take (a format this binary does not read) is removed and counted, never
 /// looked at again: the running check ends after its own job.
 #[test]

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{hook, learn, live};
+use crate::{evolution, hook, learn, live};
 
 /// The stats mode of a detached check's events (stats.rs `Event::mode`).
 pub const MODE: &str = "async";
@@ -208,6 +208,9 @@ enum Next {
 /// the session would find it waiting and never take it.
 fn claim_next(session: &str) -> Next {
     let next = next_file(session);
+    if !next.exists() {
+        return Next::Empty;
+    }
     // The store's write fence (fence.rs) for the claim or the removal, before the lock (fence.rs "Lock
     // order"): an erase that holds it past the wait stops the look, as a job that can be neither claimed
     // nor removed does.
@@ -216,19 +219,29 @@ fn claim_next(session: &str) -> Next {
         if !next.exists() {
             return Next::Empty;
         }
+        if !evolution::automatic().learning {
+            return discard_waiting(&next, None);
+        }
         if let Some(c) = claim(&next) {
             return Next::Job(Box::new(c));
         }
         let job = read_job(&next).unwrap_or_else(|| Job { session: session.to_string(), ..Job::default() });
-        match std::fs::remove_file(&next) {
-            Ok(()) => {
-                not_run(&job, WHY_UNPLACED);
-                Next::Empty
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Next::Empty,
-            Err(_) => Next::Stuck,
-        }
+        discard_waiting(&next, Some(&job))
     })
+}
+
+/// Count an unplaceable job only when this process removed it. A disabled job is not read or counted.
+fn discard_waiting(path: &Path, unplaced: Option<&Job>) -> Next {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            if let Some(job) = unplaced {
+                not_run(job, WHY_UNPLACED);
+            }
+            Next::Empty
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Next::Empty,
+        Err(_) => Next::Stuck,
+    }
 }
 
 /// `c` waits for the running check (`<s>.job.next`): of it and a job waiting already, the newer stop's
@@ -242,6 +255,9 @@ fn wait_next(c: Claimed) {
     // the fence's `.write.skipped`.
     let Ok(_fence) = crate::fence::around(&next) else { return not_run(&c.job, WHY_UNPLACED) };
     live::locked(&file(&session, "checking.next"), || {
+        if !evolution::automatic().learning {
+            return;
+        }
         match read_job(&next) {
             Some(waiting) if waiting.stop_ms > c.job.stop_ms => not_run(&c.job, WHY_SUPERSEDED),
             waiting => match std::fs::rename(&c.path, &next) {
@@ -278,6 +294,34 @@ fn hold(session: &str) -> Hold {
     }
 }
 
+/// Remove only a submitted job, not an arbitrary path passed to the hidden command.
+fn discard_initial(path: &Path) {
+    let Some(job) = read_job(path) else { return };
+    let name = format!("{}.job.{}", crate::presence::safe(&job.session), job.check);
+    if job.v == JOB_VERSION && path.file_name().and_then(|n| n.to_str()) == Some(name.as_str()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn claim_initial(path: &Path) -> Option<Claimed> {
+    if !evolution::automatic().learning {
+        discard_initial(path);
+        return None;
+    }
+    // If an erase holds the fence, leave the job for a later stop's sweep.
+    let Ok(_fence) = crate::fence::around(path) else {
+        if let Some(job) = read_job(path).filter(|_| evolution::automatic().learning) {
+            not_run(&job, WHY_UNPLACED);
+        }
+        return None;
+    };
+    if !evolution::automatic().learning {
+        discard_initial(path);
+        return None;
+    }
+    claim(path)
+}
+
 /// The job at `path`, and every job that waits after it, one at a time per session. A job that finds
 /// another check running waits for it (`wait_next`); the running check takes it when done. A check
 /// looks for a waiting job once more after it let the lock go, and one that placed its job looks for
@@ -285,19 +329,7 @@ fn hold(session: &str) -> Hold {
 /// than one this process checked already (one left waiting by a check that died) is superseded, never
 /// run: a check never judges older work after newer.
 fn run(path: &Path) {
-    // An erase held the store's write fence past the wait: the job is not claimed; its file waits for a
-    // stop's `sweep`. Its count (`not_run`, `unplaced`) is a write under the same fence, which then tries
-    // once: while the erase holds it, the count is skipped too, counted only in the fence's
-    // `.write.skipped`.
-    let Ok(fence) = crate::fence::around(path) else {
-        if let Some(job) = read_job(path) {
-            not_run(&job, WHY_UNPLACED);
-        }
-        return;
-    };
-    let mine = claim(path);
-    drop(fence);
-    let Some(mine) = mine else { return };
+    let Some(mine) = claim_initial(path) else { return };
     let session = mine.job.session.clone();
     let mut mine = Some(mine);
     let mut last = i64::MIN;

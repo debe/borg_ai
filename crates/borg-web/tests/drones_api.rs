@@ -36,13 +36,27 @@ async fn every_harness_drone_shows_with_its_harness_and_state() {
             v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             v
         };
-        presence::touch(&home, "corp", name, "prompt", &ev(json!({"prompt": format!("Tidy the Orion net {i}")})), now).unwrap();
-        presence::touch(&home, "corp", name, "post_tool", &ev(json!({"tool_name": "Edit", "tool_input": {"file_path": "/work/harbor_orion/src/net.rs"}})), now)
-            .unwrap();
+        let features = borg::evolution::Features::default();
+        presence::touch((&home, "corp"), (name, "prompt"), &ev(json!({"prompt": format!("Tidy the Orion net {i}")})), now, features).unwrap();
+        presence::touch(
+            (&home, "corp"),
+            (name, "post_tool"),
+            &ev(json!({"tool_name": "Edit", "tool_input": {"file_path": "/work/harbor_orion/src/net.rs"}})),
+            now,
+            features,
+        )
+        .unwrap();
     }
     // The last one's turn ended, and the drone with it.
     let last = names.last().unwrap();
-    presence::touch(&home, "corp", last, "end", &json!({"session_id": format!("s-{last}"), "cwd": "/work/harbor_orion"}), now).unwrap();
+    presence::touch(
+        (&home, "corp"),
+        (last, "end"),
+        &json!({"session_id": format!("s-{last}"), "cwd": "/work/harbor_orion"}),
+        now,
+        borg::evolution::Features::default(),
+    )
+    .unwrap();
 
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let mind = Mind { name: "corp".into(), home: home.clone(), share: Share::Local };

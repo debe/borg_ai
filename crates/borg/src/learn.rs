@@ -26,9 +26,11 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -742,8 +744,14 @@ pub fn record_episode_in(store: &Path, e: &Episode) -> std::io::Result<()> {
 /// # Errors
 /// The fence's (an erase held it past this process's wait: nothing written) or the append's.
 pub fn record_unerased_in(store: &Path, e: &Episode, then: impl FnOnce()) -> std::io::Result<bool> {
+    if !crate::evolution::learning_allowed() {
+        return Ok(false);
+    }
     std::fs::create_dir_all(store)?;
     crate::live::fenced(&store.join("episodes.jsonl"), || {
+        if !crate::evolution::learning_allowed() {
+            return Ok(false);
+        }
         let said = crate::forget::Said { session: &e.session, ms: e.ms, words: words_key(&e.correction), prompt: prompt_episode(e) };
         if crate::forget::Erased::current(store).holds_key(&e.id, &said, e.via == ANSWER) {
             return Ok(false);
@@ -1165,8 +1173,14 @@ pub fn ask_model_for(purpose: &str, prompt: &str, schema: &Value) -> Option<(Val
 /// `ask_model_for`, its `MODEL_CALL` event counted in the statistics of the store `store` (`borg memory
 /// reword --store` on a copy: the copy's) instead of the live home's.
 pub fn ask_model_in(store: &Path, purpose: &str, prompt: &str, schema: &Value) -> Option<(Value, Option<f64>)> {
+    if !crate::evolution::learning_allowed() {
+        return None;
+    }
     let started = std::time::Instant::now();
     let answer = call_model(prompt, schema);
+    if !crate::evolution::learning_allowed() {
+        return None;
+    }
     crate::stats::count(store, crate::stats::MODEL_CALL, "", |ev| {
         ev.why = purpose.into();
         ev.usd = answer.as_ref().and_then(|(_, c)| *c).unwrap_or(0.0);
@@ -1214,11 +1228,11 @@ pub fn learn_pending(session: Option<&str>, ask: &dyn Fn(&str) -> Option<Value>)
 /// call kept out, and after `MAX_FAILURES` failures in a row the run stops asking. Returns (new
 /// lessons, merges, episodes still waiting).
 pub fn learn_in(home: &Path, session: Option<&str>, ask: &dyn Fn(&str) -> Option<Value>, track: bool, now: i64) -> (usize, usize, usize) {
-    learn_in_reporting(home, session, ask, track, now, &mut |_| {})
+    LearnRun { home, session, track, now }.reporting(ask, &mut |_| {})
 }
 
 /// A progress line on stderr: `[12/104 · 18 s · ~28 min left] new lesson L…: <question>`.
-pub fn print_step(st: Step) {
+fn print_step(st: Step) {
     let left = (st.total - st.done) as f64 * st.secs / 60.0;
     let mut v: String = st.verdict.chars().take(110).collect();
     if v.len() < st.verdict.len() {
@@ -1430,322 +1444,503 @@ pub fn held(home: &Path, cfg: Option<&crate::collective::Config>) -> Vec<HeldRep
     out
 }
 
-/// `learn_in`, calling `report` after every model call (the CLI prints it; the hooks pass a no-op).
+/// Learn the store with the current outcome policy, printing progress after each model call.
+pub fn learn_in_reporting(home: &Path, session: Option<&str>, ask: &dyn Fn(&str) -> Option<Value>) -> (usize, usize, usize) {
+    LearnRun { home, session, track: learning(), now: now_ms() }.reporting(ask, &mut print_step)
+}
+
+struct LearnRun<'a> {
+    home: &'a Path,
+    session: Option<&'a str>,
+    track: bool,
+    now: i64,
+}
+
+impl LearnRun<'_> {
+    fn reporting(self, ask: &dyn Fn(&str) -> Option<Value>, report: &mut dyn FnMut(Step)) -> (usize, usize, usize) {
+        let cfg = crate::collective::load().ok().flatten();
+        learn_in_config(self, cfg.as_ref(), ask, report)
+    }
+}
+
+/// Episodes whose repos route to another store under `cfg` are held, never learned here ([`held`]).
 ///
 /// One run per store at a time (an exclusive lock on `lessons.jsonl.lock`): session-end runs of several
 /// drones share the veto episodes and the regret credits, and two runs reading the store before either
 /// writes would learn a veto twice and count its credits twice. A waiting run then reads what the first
 /// one wrote and has nothing left to do for them.
-pub fn learn_in_reporting(
-    home: &Path,
-    session: Option<&str>,
-    ask: &dyn Fn(&str) -> Option<Value>,
-    track: bool,
-    now: i64,
-    report: &mut dyn FnMut(Step),
-) -> (usize, usize, usize) {
-    let cfg = crate::collective::load().ok().flatten();
-    learn_in_config(home, cfg.as_ref(), session, ask, track, now, report)
-}
-
-/// `learn_in_reporting` under an explicit collectives config: an episode whose repo routes to another
-/// store under `cfg` is held, never learned here ([`held`]).
-pub fn learn_in_config(
-    home: &Path,
+fn learn_in_config(
+    run: LearnRun<'_>,
     cfg: Option<&crate::collective::Config>,
-    session: Option<&str>,
     ask: &dyn Fn(&str) -> Option<Value>,
-    track: bool,
-    now: i64,
     report: &mut dyn FnMut(Step),
 ) -> (usize, usize, usize) {
+    if !crate::evolution::learning_allowed() {
+        return (0, 0, 0);
+    }
     // Candidates first (candidates.rs): the corrections among them become episodes this run learns.
     // No hook takes this lock: its writes wait for an erase as any command's do (live.rs `serialized`).
-    crate::live::serialized(&home.join("lessons.jsonl"), || {
-        let left = candidates::judge(home, session, ask, now, report);
-        let (new, merged, waiting) = learn_unlocked(home, cfg, session, ask, track, now, report);
+    crate::live::serialized(&run.home.join("lessons.jsonl"), || {
+        if !crate::evolution::learning_allowed() {
+            return (0, 0, 0);
+        }
+        let left = candidates::judge(run.home, run.session, ask, run.now, report);
+        if !crate::evolution::learning_allowed() {
+            return (0, 0, left);
+        }
+        let (new, merged, waiting) = learn_unlocked(run, cfg, ask, report);
         (new, merged, waiting + left)
     })
 }
 
 fn learn_unlocked(
-    home: &Path,
+    run: LearnRun<'_>,
     cfg: Option<&crate::collective::Config>,
-    session: Option<&str>,
     ask: &dyn Fn(&str) -> Option<Value>,
-    track: bool,
-    now: i64,
     report: &mut dyn FnMut(Step),
 ) -> (usize, usize, usize) {
-    let (ep_path, lessons_path) = (home.join("episodes.jsonl"), home.join("lessons.jsonl"));
-    let outcomes_path = outcome::path_beside(&lessons_path);
-    // The log as read (before any record of this run's): what the settle's mark covers (`SettleMark`).
-    let read_log = LogMark::of(&outcomes_path);
-    let mut outcomes = if track { outcome::read(&outcomes_path) } else { Vec::new() };
-    // The merge targets: this engineer's personal lessons (reach.rs) and the team's, no tombstone. Done:
-    // every episode either file holds, tombstones included, and every erased one (forget.rs).
-    let team = lessons(&lessons_path);
-    let personal_lines = crate::reach::personal_all(home);
-    let done = done_of(home, team.iter().chain(&personal_lines).flat_map(|l| l.episodes.iter().cloned()));
-    // A lesson `borg move` took elsewhere is no merge target here (reach.rs `MOVED`).
-    let personal: Vec<Lesson> = personal_lines.into_iter().filter(|l| l.question != crate::reach::MOVED).collect();
-    let mut personal_ids: HashSet<String> = personal.iter().map(|l| l.id.clone()).collect();
-    let mut library: Vec<Lesson> = team.into_iter().filter(|l| l.reach != crate::reach::PERSONAL && !personal_ids.contains(&l.id)).chain(personal).collect();
-    let skipped_path = home.join("episodes-not-lessons.txt");
-    let mut skipped: HashSet<String> = std::fs::read_to_string(&skipped_path).unwrap_or_default().lines().map(str::to_string).collect();
-    let (mut new, mut merged, mut failed, mut failures_in_row) = (0, 0, 0, 0);
-    // Newest episode per session, and sessions with episodes this run left pending (--session).
-    let mut last_episode: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // `RETIRED` kinds an older store holds are never learned.
-    let episodes: Vec<Episode> = read_jsonl::<Episode>(&ep_path).into_iter().filter(|e| !RETIRED.contains(&e.kind.as_str())).collect();
-    // Held (`held`): an episode of a repo that routes elsewhere now waits, unlearned and unmarked, and
-    // keeps no session pending. Treated as settled for this run only, never written as skipped.
-    let mut routes = Routes::new(cfg, home);
-    let held_here: HashSet<String> =
-        episodes.iter().filter(|e| !done.contains(&e.id) && !skipped.contains(&e.id) && routes.elsewhere(e).is_some()).map(|e| e.id.clone()).collect();
-    skipped.extend(held_here);
-    let regrets: Vec<Episode> = episodes.iter().filter(|e| e.kind == regret::KIND && e.regret.is_some()).cloned().collect();
-    let state = state_of(home);
-    let ctx = |s: &str| ctx_path(home, s);
-    // A veto is learned at the end of any session (veto.rs): a terminal veto may name one already ended.
-    // So is a quiet session's episode (`quiet`): one that never sends its end would keep it waiting.
-    let quiet = quiet(&episodes, session, &done, &skipped, now, |s| open(&ctx(s), now));
-    let mine = |e: &Episode| session.is_none_or(|s| s == e.session) || e.kind == crate::veto::KIND || quiet.contains(&e.session);
-    let vetoes: HashSet<String> = episodes.iter().filter(|e| e.kind == crate::veto::KIND).map(|e| e.id.clone()).collect();
-    let total = episodes.iter().filter(|e| !done.contains(&e.id) && !skipped.contains(&e.id) && mine(e)).count();
-    let mut asked = 0;
-    // The erases as this run last applied them to `library`.
-    let mut seen: Option<std::sync::Arc<crate::forget::Erased>> = None;
+    let lessons_path = run.home.join("lessons.jsonl");
+    let outcomes = OutcomeLog::read(&lessons_path, run.track);
+    let (library, done) = Library::read(run.home, &lessons_path);
+    let skipped_path = run.home.join("episodes-not-lessons.txt");
+    let EpisodeBatch { episodes, selection, regrets, state, vetoes, total } = EpisodeBatch::read(&run, cfg, done, &skipped_path);
+    let mut store = LearningStore { run, lessons_path, skipped_path, library, outcomes, vetoes };
+    let mut progress = Progress { total, ..Progress::default() };
     for e in episodes {
-        let last = last_episode.entry(e.session.clone()).or_insert(e.ms);
-        *last = (*last).max(e.ms);
-        if done.contains(&e.id) || skipped.contains(&e.id) {
+        if !store.consider(&e, &selection, &mut progress) {
             continue;
         }
-        // A look at the erases before each episode it considers, so before each model call (forget.rs;
-        // two stats when they are unchanged): an erase since this run read the episodes and lessons took
-        // this episode, or lessons the prompt would list, and their text must not go to the model.
-        // Erased, the episode is settled, not pending.
-        // By id: the erase planned after this run read the episodes, so its record names each it took.
+        if let ControlFlow::Break(unpublished) = store.learn_episode(&e, ask, report, &mut progress) {
+            let waiting = total.saturating_sub(progress.asked) + progress.failed + unpublished;
+            return (progress.new, progress.merged, waiting);
+        }
+    }
+    store.settle(&state, &regrets, &progress);
+    (progress.new, progress.merged, progress.failed)
+}
+
+/// The episode snapshot, with route and session selection fixed for this run.
+struct EpisodeBatch {
+    episodes: Vec<Episode>,
+    selection: EpisodeSelection,
+    regrets: Vec<Episode>,
+    state: PathBuf,
+    vetoes: HashSet<String>,
+    total: usize,
+}
+
+struct EpisodeSelection {
+    done: HashSet<String>,
+    skipped: HashSet<String>,
+    quiet: HashSet<String>,
+}
+
+impl EpisodeSelection {
+    fn finished(&self, e: &Episode) -> bool {
+        self.done.contains(&e.id) || self.skipped.contains(&e.id)
+    }
+
+    fn includes(&self, e: &Episode, session: Option<&str>) -> bool {
+        // A terminal veto may name an ended session; a quiet session may never send its end.
+        session.is_none_or(|s| s == e.session) || e.kind == crate::veto::KIND || self.quiet.contains(&e.session)
+    }
+}
+
+impl EpisodeBatch {
+    fn read(run: &LearnRun<'_>, cfg: Option<&crate::collective::Config>, done: HashSet<String>, skipped_path: &Path) -> Self {
+        let mut skipped: HashSet<String> = std::fs::read_to_string(skipped_path).unwrap_or_default().lines().map(str::to_string).collect();
+        let episodes: Vec<Episode> =
+            read_jsonl::<Episode>(&run.home.join("episodes.jsonl")).into_iter().filter(|e| !RETIRED.contains(&e.kind.as_str())).collect();
+        // A repo that routes elsewhere waits, unlearned and unmarked, and keeps no session pending.
+        // Treat it as skipped for this run only, never on disk.
+        let mut routes = Routes::new(cfg, run.home);
+        let held: HashSet<String> =
+            episodes.iter().filter(|e| !done.contains(&e.id) && !skipped.contains(&e.id) && routes.elsewhere(e).is_some()).map(|e| e.id.clone()).collect();
+        skipped.extend(held);
+        let regrets = episodes.iter().filter(|e| e.kind == regret::KIND && e.regret.is_some()).cloned().collect();
+        let state = state_of(run.home);
+        let quiet = quiet(&episodes, run.session, &done, &skipped, run.now, |s| open(&ctx_path(run.home, s), run.now));
+        let selection = EpisodeSelection { done, skipped, quiet };
+        let vetoes = episodes.iter().filter(|e| e.kind == crate::veto::KIND).map(|e| e.id.clone()).collect();
+        let total = episodes.iter().filter(|e| !selection.finished(e) && selection.includes(e, run.session)).count();
+        Self { episodes, selection, regrets, state, vetoes, total }
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    total: usize,
+    asked: usize,
+    new: usize,
+    merged: usize,
+    failed: usize,
+    failures_in_row: usize,
+    last_episode: HashMap<String, i64>,
+    pending: HashSet<String>,
+}
+
+impl Progress {
+    fn defer(&mut self, e: &Episode) {
+        self.failed += 1;
+        self.pending.insert(e.session.clone());
+    }
+
+    fn publication(&mut self, e: &Episode, result: Publication) -> ControlFlow<usize> {
+        match result {
+            Publication::New => self.new += 1,
+            Publication::Merged => self.merged += 1,
+            Publication::Erased => (),
+            Publication::Deferred => self.defer(e),
+            Publication::Disabled => return ControlFlow::Break(1),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Merge targets for this engineer: team and personal lessons, excluding moved or erased lessons.
+struct Library {
+    lessons: Vec<Lesson>,
+    personal_ids: HashSet<String>,
+    seen_erases: Option<Arc<crate::forget::Erased>>,
+}
+
+impl Library {
+    fn read(home: &Path, lessons_path: &Path) -> (Self, HashSet<String>) {
+        let team = lessons(lessons_path);
+        let personal_lines = crate::reach::personal_all(home);
+        // Episodes in tombstones and erased episodes are done too, though they have no merge target.
+        let done = done_of(home, team.iter().chain(&personal_lines).flat_map(|l| l.episodes.iter().cloned()));
+        let personal: Vec<Lesson> = personal_lines.into_iter().filter(|l| l.question != crate::reach::MOVED).collect();
+        let personal_ids: HashSet<String> = personal.iter().map(|l| l.id.clone()).collect();
+        let lessons = team.into_iter().filter(|l| l.reach != crate::reach::PERSONAL && !personal_ids.contains(&l.id)).chain(personal).collect();
+        (Self { lessons, personal_ids, seen_erases: None }, done)
+    }
+
+    fn apply_erases(&mut self, home: &Path, e: &Episode) -> bool {
+        // An erase after the run loaded its inputs must not let their text reach the model.
+        // Its record names each episode it took, even if the run already read that episode.
         let erased = crate::forget::Erased::current(home);
-        if !seen.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(s, &erased)) {
-            library.retain(|l| !erased.lessons.contains(&l.id));
-            seen = Some(std::sync::Arc::clone(&erased));
+        if !self.seen_erases.as_ref().is_some_and(|s| Arc::ptr_eq(s, &erased)) {
+            self.lessons.retain(|l| !erased.lessons.contains(&l.id));
+            self.seen_erases = Some(Arc::clone(&erased));
         }
-        if erased.episodes.contains(&e.id) {
-            continue;
+        erased.episodes.contains(&e.id)
+    }
+
+    fn ask(&self, e: &Episode, ask: &dyn Fn(&str) -> Option<Value>) -> Option<EpisodeVerdict> {
+        let listed = similar(e, &self.lessons);
+        if !crate::evolution::learning_allowed() {
+            return None;
         }
-        if !mine(&e) {
-            pending.insert(e.session.clone());
-            continue;
+        let answer = generalise_among(e, &listed, ask);
+        if !crate::evolution::learning_allowed() {
+            return None;
         }
-        if failures_in_row >= MAX_FAILURES {
-            failed += 1;
-            pending.insert(e.session.clone());
-            continue;
+        // Keep the listed ids for the erase check under the write fence, not just the merge target.
+        let listed = listed.into_iter().map(|l| l.id.clone()).collect();
+        Some(EpisodeVerdict { answer, listed })
+    }
+
+    fn place(&self, l: &Lesson, e: &Episode) -> crate::reach::Placed {
+        let team = self.lessons.iter().find(|x| x.id == l.id && !self.personal_ids.contains(&x.id));
+        crate::reach::place(l, e, self.personal_ids.contains(&l.id), team)
+    }
+
+    fn note_placement(&mut self, placed: &crate::reach::Placed) {
+        let written = placed.lesson().clone();
+        if matches!(placed, crate::reach::Placed::Personal { .. }) {
+            self.personal_ids.insert(written.id.clone());
         }
-        let started = std::time::Instant::now();
-        // The lessons the prompt lists, by id: one an erase takes during the call keeps the answer out.
-        let listed = similar(&e, &library);
-        let verdict = generalise_among(&e, &listed, ask);
-        let listed: Vec<String> = listed.into_iter().map(|l| l.id.clone()).collect();
-        asked += 1;
-        let what = match &verdict {
+        self.lessons.retain(|x| x.id != written.id);
+        self.lessons.push(written);
+    }
+}
+
+struct EpisodeVerdict {
+    answer: Result<Option<(Lesson, String)>, AskFailed>,
+    listed: Vec<String>,
+}
+
+impl EpisodeVerdict {
+    fn report(&self, progress: &Progress, started: Instant, report: &mut dyn FnMut(Step)) {
+        let what = match &self.answer {
             Err(AskFailed) => "no answer from the model, left pending".to_string(),
             Ok(Some((l, _))) if l.version > 1 => format!("merged into {}: {}", l.id, l.question),
             Ok(Some((l, _))) => format!("new lesson {}: {}", l.id, l.question),
             Ok(None) => "not a lesson".to_string(),
         };
-        report(Step { done: asked, total, verdict: &what, secs: started.elapsed().as_secs_f64() });
-        failures_in_row = if verdict.is_err() { failures_in_row + 1 } else { 0 };
-        match verdict {
-            Err(AskFailed) => {
-                failed += 1;
-                pending.insert(e.session.clone());
-            }
-            Ok(Some((l, invariant))) => {
-                // Written under the store's write fence, after a look at the erases (forget.rs): one that
-                // ran during the model call took the episode, the lesson it merges into, or a lesson the
-                // prompt listed (the answer may supersede it or restate its text), which must not come
-                // back. An erased episode is settled; any other is left for a later run, whose prompt no
-                // longer lists that lesson, and its session stays pending (unsettled) and counted as
-                // waiting, as is one whose fence an erase holds past the wait.
-                let Ok(_fence) = crate::fence::around(&lessons_path) else {
-                    failed += 1;
-                    pending.insert(e.session.clone());
-                    continue;
-                };
-                let erased = crate::forget::Erased::current(home);
-                if erased.episodes.contains(&e.id) {
-                    continue;
-                }
-                if erased.lessons.contains(&l.id) || listed.iter().any(|id| erased.lessons.contains(id)) {
-                    failed += 1;
-                    pending.insert(e.session.clone());
-                    continue;
-                }
-                // A personal lesson stays in this store, for this engineer only (reach.rs `place`).
-                let team = library.iter().find(|x| x.id == l.id && !personal_ids.contains(&x.id));
-                let placed = crate::reach::place(&l, &e, personal_ids.contains(&l.id), team);
-                if placed.lesson().version > 1 {
-                    merged += 1
-                } else {
-                    new += 1
-                }
-                // Where it came from, for the feed: a review finding, a later fix, or a correction.
-                let source = match &e.regret {
-                    Some(r) if regret::is_review(r) => "review",
-                    Some(_) => "regret",
-                    None if e.kind == crate::veto::KIND => "veto",
-                    None => "session",
-                };
-                let _ = crate::reach::write(home, &placed);
-                let written = placed.lesson();
-                let kind = if written.version > 1 { crate::stats::LESSON_MERGED } else { crate::stats::LESSON_NEW };
-                let why = if matches!(placed, crate::reach::Placed::Personal { .. }) { "personal" } else { source };
-                crate::stats::count(home, kind, &e.session, |ev| {
-                    ev.engineer = e.engineer.clone();
-                    ev.repo = e.repo.clone();
-                    ev.lessons = vec![written.id.clone()];
-                    ev.why = why.into();
-                });
-                if e.kind == crate::veto::KIND {
-                    // The same "no" said twice: merged into a lesson an earlier veto made.
-                    let earlier = library.iter().find(|x| x.id == l.id);
-                    if l.version > 1 && earlier.is_some_and(|o| o.episodes.iter().any(|id| id != &e.id && vetoes.contains(id))) {
-                        // Dated when the engineer said it, the week of its own `veto`, not when it was
-                        // learned: a weekly share of repeated vetoes pairs counts of the same no's.
-                        crate::stats::count(home, crate::stats::VETO_REPEAT, &e.session, |ev| {
-                            ev.ms = if e.ms > 0 { e.ms } else { ev.ms };
-                            ev.engineer = e.engineer.clone();
-                            ev.repo = e.repo.clone();
-                            ev.lessons = vec![l.id.clone()];
-                            ev.text = crate::stats::excerpt(&e.correction, crate::stats::FEED_CHARS);
-                        });
-                    }
-                    if proposes(&placed, &invariant) {
-                        let _ = crate::veto::propose(home, &l, &invariant, &e, now);
-                    }
-                }
-                let target = (l.version > 1).then_some(l.id.as_str());
-                // A veto credited the lessons shown before it already (veto.rs): it never doubles as a
-                // correction, nor as a missed question (`applied_then_corrected`).
-                let track_results = track && e.kind != crate::veto::KIND;
-                let contradicted = match track_results {
-                    true => outcome::contradicted(&outcomes, &e.session, e.ms, target, &l.supersedes),
-                    false => Vec::new(),
-                };
-                for id in contradicted {
-                    let o = outcome::Outcome {
-                        kind: outcome::CORRECTED.into(),
-                        session: e.session.clone(),
-                        lessons: vec![id],
-                        ms: e.ms,
-                        repo: e.repo.clone(),
-                        ..Default::default()
-                    };
-                    let _ = outcome::append(&outcomes_path, &o);
-                    outcomes.push(o);
-                }
-                let missed = match track_results {
-                    true => outcome::missed(&outcomes, &e.session, e.ms, target, &l.supersedes),
-                    false => Vec::new(),
-                };
-                for id in missed {
-                    let o = outcome::Outcome {
-                        kind: outcome::MISSED.into(),
-                        session: e.session.clone(),
-                        lessons: vec![id],
-                        ms: e.ms,
-                        repo: e.repo.clone(),
-                        ..Default::default()
-                    };
-                    let _ = outcome::append(&outcomes_path, &o);
-                    outcomes.push(o);
-                }
-                let written = placed.lesson().clone();
-                if matches!(placed, crate::reach::Placed::Personal { .. }) {
-                    personal_ids.insert(written.id.clone());
-                }
-                library.retain(|x| x.id != written.id);
-                library.push(written);
-            }
+        report(Step { done: progress.asked, total: progress.total, verdict: &what, secs: started.elapsed().as_secs_f64() });
+    }
+}
+
+/// A model verdict and its side effects are separate: an intervening erase may invalidate the answer.
+struct LearningStore<'a> {
+    run: LearnRun<'a>,
+    lessons_path: PathBuf,
+    skipped_path: PathBuf,
+    library: Library,
+    outcomes: OutcomeLog,
+    vetoes: HashSet<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    New,
+    Merged,
+    Erased,
+    Deferred,
+    Disabled,
+}
+
+impl LearningStore<'_> {
+    fn consider(&mut self, e: &Episode, selection: &EpisodeSelection, progress: &mut Progress) -> bool {
+        let last = progress.last_episode.entry(e.session.clone()).or_insert(e.ms);
+        *last = (*last).max(e.ms);
+        if selection.finished(e) || self.library.apply_erases(self.run.home, e) {
+            return false;
+        }
+        if !selection.includes(e, self.run.session) {
+            progress.pending.insert(e.session.clone());
+            return false;
+        }
+        if progress.failures_in_row >= MAX_FAILURES {
+            progress.defer(e);
+            return false;
+        }
+        true
+    }
+
+    /// A break reports how many already-counted model calls still need to be counted as waiting.
+    fn learn_episode(&mut self, e: &Episode, ask: &dyn Fn(&str) -> Option<Value>, report: &mut dyn FnMut(Step), progress: &mut Progress) -> ControlFlow<usize> {
+        let started = Instant::now();
+        let Some(verdict) = self.library.ask(e, ask) else { return ControlFlow::Break(0) };
+        progress.asked += 1;
+        verdict.report(progress, started, report);
+        progress.failures_in_row = if verdict.answer.is_err() { progress.failures_in_row + 1 } else { 0 };
+        match verdict.answer {
+            Err(AskFailed) => progress.defer(e),
+            Ok(Some((l, invariant))) => return progress.publication(e, self.publish(e, &l, &invariant, &verdict.listed)),
             Ok(None) => {
-                let _ = append_line_unfenced(&skipped_path, &e.id);
-                crate::stats::count(home, crate::stats::NOT_A_LESSON, &e.session, |ev| ev.engineer = e.engineer.clone());
+                let _ = append_line_unfenced(&self.skipped_path, &e.id);
+                crate::stats::count(self.run.home, crate::stats::NOT_A_LESSON, &e.session, |ev| ev.engineer.clone_from(&e.engineer));
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn publish(&mut self, e: &Episode, l: &Lesson, invariant: &str, listed: &[String]) -> Publication {
+        // Keep placement and its credits behind the same erase fence. An erase that took an input
+        // lesson during the call leaves the episode pending: its next prompt no longer lists it.
+        let Ok(_fence) = crate::fence::around(&self.lessons_path) else { return Publication::Deferred };
+        if !crate::evolution::learning_allowed() {
+            return Publication::Disabled;
+        }
+        let erased = crate::forget::Erased::current(self.run.home);
+        if erased.episodes.contains(&e.id) {
+            return Publication::Erased;
+        }
+        if erased.lessons.contains(&l.id) || listed.iter().any(|id| erased.lessons.contains(id)) {
+            return Publication::Deferred;
+        }
+        let placed = self.library.place(l, e);
+        let result = if placed.lesson().version > 1 { Publication::Merged } else { Publication::New };
+        let source = episode_source(e);
+        let _ = crate::reach::write(self.run.home, &placed);
+        count_lesson(self.run.home, e, &placed, source);
+        self.credit_veto(e, l, invariant, &placed);
+        // A veto credited its own deliveries already; it never doubles as a correction or a miss.
+        if self.run.track && e.kind != crate::veto::KIND {
+            self.outcomes.record_correction(e, l);
+        }
+        self.library.note_placement(&placed);
+        result
+    }
+
+    fn credit_veto(&self, e: &Episode, l: &Lesson, invariant: &str, placed: &crate::reach::Placed) {
+        if e.kind != crate::veto::KIND {
+            return;
+        }
+        // The same "no" said twice: merged into a lesson an earlier veto made.
+        let earlier = self.library.lessons.iter().find(|x| x.id == l.id);
+        if l.version > 1 && earlier.is_some_and(|o| o.episodes.iter().any(|id| id != &e.id && self.vetoes.contains(id))) {
+            // Pair counts in the week the engineer said no, not when it was learned.
+            crate::stats::count(self.run.home, crate::stats::VETO_REPEAT, &e.session, |ev| {
+                ev.ms = if e.ms > 0 { e.ms } else { ev.ms };
+                ev.engineer.clone_from(&e.engineer);
+                ev.repo.clone_from(&e.repo);
+                ev.lessons = vec![l.id.clone()];
+                ev.text = crate::stats::excerpt(&e.correction, crate::stats::FEED_CHARS);
+            });
+        }
+        if proposes(placed, invariant) {
+            let _ = crate::veto::propose(self.run.home, l, invariant, e, self.run.now);
         }
     }
-    if track {
-        credit_regrets(&regrets, &store_lessons(home), &mut outcomes, &outcomes_path, regret_credit());
-        // Settled only once ended: its `end` hook ran (`session`), or it is idle by the log and its state
-        // file is as quiet (`open`): a session working without asks or episodes for a day is still open.
-        let mut ended: Vec<String> = outcome::idle_sessions(&outcomes, &last_episode, now)
-            .into_iter()
-            .filter(|s| !pending.contains(*s) && !open(&ctx(s), now))
-            .map(str::to_string)
-            .collect();
-        if let Some(s) = session.filter(|s| !ended.iter().any(|x| x == s) && !pending.contains(*s)) {
-            ended.push(s.to_string());
+}
+
+fn episode_source(e: &Episode) -> &'static str {
+    match &e.regret {
+        Some(r) if regret::is_review(r) => "review",
+        Some(_) => "regret",
+        None if e.kind == crate::veto::KIND => "veto",
+        None => "session",
+    }
+}
+
+fn count_lesson(home: &Path, e: &Episode, placed: &crate::reach::Placed, source: &str) {
+    let written = placed.lesson();
+    let kind = if written.version > 1 { crate::stats::LESSON_MERGED } else { crate::stats::LESSON_NEW };
+    let why = if matches!(placed, crate::reach::Placed::Personal { .. }) { "personal" } else { source };
+    crate::stats::count(home, kind, &e.session, |ev| {
+        ev.engineer.clone_from(&e.engineer);
+        ev.repo.clone_from(&e.repo);
+        ev.lessons = vec![written.id.clone()];
+        ev.why = why.into();
+    });
+}
+
+struct OutcomeLog {
+    path: PathBuf,
+    read_log: Option<LogMark>,
+    rows: Vec<outcome::Outcome>,
+}
+
+impl OutcomeLog {
+    fn read(lessons_path: &Path, track: bool) -> Self {
+        let path = outcome::path_beside(lessons_path);
+        // Before any records from this run: what the settle's mark covers.
+        let read_log = LogMark::of(&path);
+        let rows = if track { outcome::read(&path) } else { Vec::new() };
+        Self { path, read_log, rows }
+    }
+
+    fn append(&mut self, row: outcome::Outcome) {
+        let _ = outcome::append(&self.path, &row);
+        self.rows.push(row);
+    }
+
+    fn credit_tests(&mut self, state: &Path, session: &str) {
+        if !test_credit() {
+            return;
         }
+        let tests = std::fs::read_to_string(state.join(format!("{}.tests", crate::notes::safe(session)))).unwrap_or_default();
+        for row in outcome::tested(&self.rows, session, &tests) {
+            self.append(row);
+        }
+    }
+
+    fn record_correction(&mut self, e: &Episode, l: &Lesson) {
+        let target = (l.version > 1).then_some(l.id.as_str());
+        let contradicted = outcome::contradicted(&self.rows, &e.session, e.ms, target, &l.supersedes);
+        self.append_corrections(outcome::CORRECTED, contradicted, e);
+        let missed = outcome::missed(&self.rows, &e.session, e.ms, target, &l.supersedes);
+        self.append_corrections(outcome::MISSED, missed, e);
+    }
+
+    fn append_corrections(&mut self, kind: &str, ids: Vec<String>, e: &Episode) {
+        for id in ids {
+            self.append(outcome::Outcome {
+                kind: kind.into(),
+                session: e.session.clone(),
+                lessons: vec![id],
+                ms: e.ms,
+                repo: e.repo.clone(),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+enum Settlement {
+    Settled,
+    Held,
+    Disabled,
+}
+
+impl LearningStore<'_> {
+    fn settle(&mut self, state: &Path, regrets: &[Episode], progress: &Progress) {
+        if !self.run.track || !crate::evolution::learning_allowed() {
+            return;
+        }
+        let home = self.run.home;
+        credit_regrets(regrets, &store_lessons(home), &mut self.outcomes.rows, &self.outcomes.path, regret_credit());
+        let ended = self.ended_sessions(progress);
         let mut held = HashSet::new();
         for s in &ended {
-            // The job files a detached check of the session left (its process gone, or older than a check
-            // may take): no later stop comes to remove them (check_async.rs `sweep`).
-            in_store(home, || crate::check_async::sweep(s));
-            // A session whose lock another process holds is still being judged (a session-end pass of a
-            // resumed session, hook.rs `judge_session`, or a stop): settled once it lets go,
-            // never under it, where a verdict would come after its settle.
-            if crate::live::lock_state(&ctx(s), now_ms(), crate::live::stale_ms(), crate::live::alive) == crate::live::Lock::Held {
-                held.insert(s.as_str());
-                continue;
-            }
-            // Its settle's time: after a verdict the session-end judge gives here.
-            let mut at = now;
-            // An idle session's end hook never ran: the session-end judge gives its open deliveries their
-            // last verdict here, in this store (`judge_in`: its lessons, its state files, its outcome log),
-            // before its tests are credited and the rest is settled, as `borg learn --session` does for the
-            // session that ended (main.rs `learn_cmd`). So whichever command settles it (`borg learn`,
-            // `borg assimilate --apply`, `borg setup`'s import, review→fix), it is judged first; what it
-            // judged it marks (`END_JUDGED`), so never twice.
-            if Some(s.as_str()) != session && judge_in(home, s) > 0 {
-                outcomes = outcome::read(&outcomes_path);
-                at = at.max(now_ms());
-            }
-            // The session's own tests that went green after an ask (hook.rs `capture_test`) credit the
-            // lessons asked, once each, as it settles.
-            if test_credit() {
-                let tests = std::fs::read_to_string(state.join(format!("{}.tests", crate::notes::safe(s)))).unwrap_or_default();
-                for o in outcome::tested(&outcomes, s, &tests) {
-                    let _ = outcome::append(&outcomes_path, &o);
-                    outcomes.push(o);
+            match self.settle_session(state, s) {
+                Settlement::Held => {
+                    held.insert(s.as_str());
                 }
-            }
-            // Each lesson left without a verdict says why (hook.rs `unjudged`, from the state file):
-            // censored, never an ignore (memory.rs).
-            let why = crate::hook::unjudged(&std::fs::read_to_string(ctx(s)).unwrap_or_default());
-            for o in outcome::settle_with(&outcomes, s, at, &|l| why.get(l).copied().unwrap_or(outcome::UNJUDGED_NO_CALL)) {
-                let _ = outcome::append(&outcomes_path, &o);
-                outcomes.push(o);
+                Settlement::Disabled => break,
+                Settlement::Settled => (),
             }
         }
-        // When this settle may next have a session to settle (`idle_stores` reads it): the soonest an open
-        // session is idle by the log and its state file quiet (a pending one's episodes are learned by
-        // then, `quiet`, or failed and are retried then); a held one at the next learn.
-        if let Some(log) = read_log {
-            let due = outcome::open_sessions(&outcomes, &last_episode)
+        if !crate::evolution::learning_allowed() {
+            return;
+        }
+        self.mark_next_settle(progress, &held);
+        // Folding the belief snapshot afresh catches edits inside the log that checkpoints miss.
+        crate::facts::rebuild(&self.lessons_path);
+    }
+
+    fn ended_sessions(&self, progress: &Progress) -> Vec<String> {
+        // The end hook ran, or the log is idle and the state file is quiet. A session working
+        // without asks or episodes for a day can still be open.
+        let run = &self.run;
+        let mut ended: Vec<String> = outcome::idle_sessions(&self.outcomes.rows, &progress.last_episode, run.now)
+            .into_iter()
+            .filter(|s| !progress.pending.contains(*s) && !open(&ctx_path(run.home, s), run.now))
+            .map(str::to_string)
+            .collect();
+        if let Some(s) = run.session.filter(|s| !ended.iter().any(|x| x == s) && !progress.pending.contains(*s)) {
+            ended.push(s.to_string());
+        }
+        ended
+    }
+
+    fn settle_session(&mut self, state: &Path, s: &str) -> Settlement {
+        if !crate::evolution::learning_allowed() {
+            return Settlement::Disabled;
+        }
+        let run = &self.run;
+        // No later stop will sweep job files that a detached check left behind.
+        in_store(run.home, || crate::check_async::sweep(s));
+        // A resumed session may be judging under its lock: never settle before its verdict.
+        let ctx = || ctx_path(run.home, s);
+        if crate::live::lock_state(&ctx(), now_ms(), crate::live::stale_ms(), crate::live::alive) == crate::live::Lock::Held {
+            return Settlement::Held;
+        }
+        // An idle session whose end hook never ran gets its final verdict here, before crediting tests
+        // and settling. The judge marks those verdicts so another end pass won't give them twice.
+        let mut at = run.now;
+        if Some(s) != run.session && judge_in(run.home, s) > 0 {
+            self.outcomes.rows = outcome::read(&self.outcomes.path);
+            at = at.max(now_ms());
+        }
+        if !crate::evolution::learning_allowed() {
+            return Settlement::Disabled;
+        }
+        self.outcomes.credit_tests(state, s);
+        // An ask left without a verdict is censored, never an ignore.
+        let why = crate::hook::unjudged(&std::fs::read_to_string(ctx()).unwrap_or_default());
+        for row in outcome::settle_with(&self.outcomes.rows, s, at, &|l| why.get(l).copied().unwrap_or(outcome::UNJUDGED_NO_CALL)) {
+            self.outcomes.append(row);
+        }
+        Settlement::Settled
+    }
+
+    fn mark_next_settle(&self, progress: &Progress, held: &HashSet<&str>) {
+        if let Some(log) = self.outcomes.read_log {
+            // Idle by the log and quiet by its state file; retry held sessions at the next learn.
+            let run = &self.run;
+            let due = outcome::open_sessions(&self.outcomes.rows, &progress.last_episode)
                 .into_iter()
-                .map(|(s, idle_at)| if held.contains(s) { now } else { idle_at.max(quiet_at(&ctx(s))) })
+                .map(|(s, idle_at)| if held.contains(s) { run.now } else { idle_at.max(quiet_at(&ctx_path(run.home, s))) })
                 .min()
                 .unwrap_or(i64::MAX);
-            SettleMark { log, due }.write(home);
+            SettleMark { log, due }.write(run.home);
         }
-        // The hooks' belief snapshot folded afresh, once per learn: it read the log whole anyway, and
-        // this catches an edit inside a log that no checkpoint sees (facts.rs).
-        crate::facts::rebuild(&lessons_path);
     }
-    (new, merged, failed)
 }
 
 #[cfg(test)]
@@ -2101,11 +2296,12 @@ mod tests {
             append_jsonl(&home.join("episodes.jsonl"), &e).unwrap();
         }
         let mut steps = Vec::new();
-        learn_in_reporting(&home, None, &fake_ask, false, 3, &mut |st| steps.push((st.done, st.total, st.verdict.split(':').next().unwrap().to_string())));
+        let run = |now| LearnRun { home: &home, session: None, track: false, now };
+        run(3).reporting(&fake_ask, &mut |st| steps.push((st.done, st.total, st.verdict.split(':').next().unwrap().to_string())));
         assert_eq!(steps, [(1, 2, "new lesson Le0".to_string()), (2, 2, "merged into Le0".to_string())]);
         // A second run has nothing left to ask, so it reports nothing.
         steps.clear();
-        learn_in_reporting(&home, None, &fake_ask, false, 4, &mut |st| steps.push((st.done, st.total, String::new())));
+        run(4).reporting(&fake_ask, &mut |st| steps.push((st.done, st.total, String::new())));
         assert!(steps.is_empty());
         let _ = std::fs::remove_dir_all(home);
     }
@@ -2127,7 +2323,7 @@ mod tests {
             }
             fake_ask(p)
         };
-        let (new, _, _) = learn_in_reporting(&home, None, &ask, false, 3, &mut |_| {});
+        let (new, _, _) = learn_in(&home, None, &ask, false, 3);
         assert_eq!(new, 1, "only the other episode becomes a lesson");
         let lessons = std::fs::read_to_string(home.join("lessons.jsonl")).unwrap();
         assert!(!lessons.contains("4471") && lessons.contains("use the lock"), "{lessons}");
@@ -2155,7 +2351,7 @@ mod tests {
             prompts.borrow_mut().push(p.to_owned());
             fake_ask(p)
         };
-        learn_in_reporting(&home, Some("s1"), &ask, false, 13, &mut |_| {});
+        learn_in(&home, Some("s1"), &ask, false, 13);
         let prompts = prompts.into_inner();
         assert_eq!(prompts.len(), 2, "both episodes asked");
         assert!(prompts[0].contains(question), "listed before the erase: {}", prompts[0]);
@@ -2546,7 +2742,8 @@ mod tests {
             fake_ask(p)
         };
         // Learned here: its repo routes here, it was recorded here by name, or its route is unknown.
-        assert_eq!(learn_in_config(&work, Some(&cfg), None, &ask, false, 3, &mut |_| {}), (3, 0, 0));
+        let run = |now| LearnRun { home: &work, session: None, track: false, now };
+        assert_eq!(learn_in_config(run(3), Some(&cfg), &ask, &mut |_| {}), (3, 0, 0));
         let mut learned: Vec<String> = lessons(&work.join("lessons.jsonl")).into_iter().map(|l| l.id).collect();
         learned.sort();
         assert_eq!(learned, ["Le0", "Le2", "Le3"]);
@@ -2554,14 +2751,14 @@ mod tests {
         assert_eq!(held(&work, Some(&cfg)), [HeldRepo { repo: "lib".into(), route, episodes: vec!["e1".into(), "e4".into()] }]);
         // Held, not skipped: nothing marks them, and a second run asks nothing.
         assert!(!work.join("episodes-not-lessons.txt").exists());
-        assert_eq!(learn_in_config(&work, Some(&cfg), None, &ask, false, 4, &mut |_| {}), (0, 0, 0));
+        assert_eq!(learn_in_config(run(4), Some(&cfg), &ask, &mut |_| {}), (0, 0, 0));
         assert_eq!(calls.get(), 3);
         // No config, or a store that is no collective's: nothing is held.
         assert!(held(&work, None).is_empty() && held(&base, Some(&cfg)).is_empty());
         // Routed here again: learned here.
         let back = config("oss/none");
         assert!(held(&work, Some(&back)).is_empty());
-        assert_eq!(learn_in_config(&work, Some(&back), None, &ask, false, 5, &mut |_| {}), (2, 0, 0));
+        assert_eq!(learn_in_config(run(5), Some(&back), &ask, &mut |_| {}), (2, 0, 0));
         let _ = std::fs::remove_dir_all(base);
     }
 

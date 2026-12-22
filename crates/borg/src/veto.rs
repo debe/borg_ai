@@ -241,9 +241,11 @@ pub fn apply(home: &Path, m: &Message, here: &str) -> std::io::Result<Option<Vet
 
 /// Records every admitted veto message for a session of this node not recorded yet (`apply`); the mesh
 /// calls it after it admits a round's messages (steer.rs `admit`) and at every `enforce`, which
-/// retries what failed. Nothing with learning off or while nobody steers. Returns how many it recorded.
+/// retries what failed. Receipt and replay share this check before reading or claiming any veto.
+/// Returns how many it recorded. A manual `borg no` goes directly to `record`.
 pub fn apply_messages(home: &Path, now: i64) -> usize {
-    if !learn::learning() {
+    let features = crate::evolution::automatic();
+    if !features.messaging || !features.learning || !learn::learning() {
         return 0;
     }
     let roles = steer::roles(home);

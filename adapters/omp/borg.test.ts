@@ -5,9 +5,10 @@
 
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 
 import borg, { aborted, budgetsOf, foldReply, footer, listenCommand, present, refusalLabel, runBorg, screen, shownIds, streamLine, text, toolEvent, toolInput, wakeLabel, wakeRow } from "./borg.ts";
@@ -30,6 +31,7 @@ function env() {
 	process.env.BORG_BIN = BORG;
 	process.env.BORG_STATE = join(dir, "state");
 	process.env.BORG_HOME = join(dir, "home");
+	process.env.HOME = join(dir, "user");
 	// Never the engineer's real collectives config, and no model call at Stop.
 	process.env.BORG_CONFIG = join(dir, "no-collectives.json");
 	process.env.BORG_MATCH = "bm25";
@@ -428,6 +430,60 @@ exit 0
 
 const records = (rec: string) => (existsSync(rec) ? readFileSync(rec, "utf8").trim().split("\n").filter(Boolean) : []);
 
+test("omp rechecks held wake stamps against the exact policy at send", { timeout: 20_000 }, async () => {
+	const [bin, rec, wake, answers] = listenFake();
+	const old = { ...process.env };
+	process.env.BORG_BIN = bin;
+	process.env.HOME = join(dirname(bin), "home");
+	process.env.STOP_ANSWER = '{"listen":true}';
+	const path = join(process.env.HOME, ".config/borg/evolution.json");
+	mkdirSync(dirname(path), { recursive: true });
+	const body = '{"features":["messaging","learning"]}';
+	const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+	const sent: string[] = [];
+	const h = load((m) => sent.push(m.content));
+	let status: string | undefined;
+	const ctx = { cwd: "/r", sessionManager: { getSessionId: () => "s" }, hasUI: true, ui: { setStatus: (_: string, value: string) => (status = value) } };
+	const stop = () => h.session_stop({ type: "session_stop", last_assistant_message: "done" }, ctx);
+	const ids = ["m000000000001", "L@0a1b2c3d4e5f:Mdrain"];
+	const emit = (stamp: string) => writeFileSync(wake, `${JSON.stringify({ wake: "A mixed wake", ids, policy_sha256: stamp })}\n`);
+	try {
+		await stop();
+		await until(() => records(rec).some((r) => r.startsWith("stream\t")));
+		for (const [i, stamp, next] of [[0, "missing", body], [1, hash(body), body + "\n"]] as const) {
+			await h.input({ type: "input", source: "interactive", text: "working" }, ctx);
+			emit(stamp);
+			await until(() => status?.includes("1 message waiting") === true);
+			writeFileSync(path, next);
+			await stop();
+			await until(() => records(answers).length === i + 1);
+			assert.deepEqual(JSON.parse(records(answers)[i]), { failed: ids }, "release both reservations");
+			assert.deepEqual(sent, [], "no stale text reaches omp");
+		}
+		await h.input({ type: "input", source: "interactive", text: "still working" }, ctx);
+		const stamp = hash(body + "\n");
+		emit(stamp);
+		await until(() => status?.includes("1 message waiting") === true);
+		writeFileSync(wake, `${JSON.stringify({ cancel_policy: stamp })}\n`);
+		await until(() => records(answers).length === 3);
+		assert.deepEqual(JSON.parse(records(answers)[2]), { failed: ids }, "released while the turn still runs");
+		await stop();
+		assert.deepEqual(sent, [], "not sent even if the old policy has returned");
+		emit(stamp);
+		await until(() => records(answers).length === 4);
+		assert.deepEqual(JSON.parse(records(answers)[3]), { sent: ids });
+		assert.deepEqual(sent, ["A mixed wake"]);
+	} finally {
+		await h.session_shutdown({ type: "session_shutdown" }, ctx);
+		if (records(rec).some((r) => r.startsWith("stream\t"))) await until(() => records(rec).includes("stopped"));
+		for (const key of ["BORG_BIN", "HOME", "STOP_ANSWER"]) {
+			if (old[key] === undefined) delete process.env[key];
+			else process.env[key] = old[key];
+		}
+		rmSync(dirname(bin), { recursive: true, force: true });
+	}
+});
+
 test("a listening omp session: its waiter starts at its `borg listen`, wakes it by pi.sendMessage(nextTurn, triggerTurn), an Esc reaches borg as halted, --off stops it, a stop's listen restarts it, its end stops it", { timeout: 20_000 }, async () => {
 	const [bin, rec, wake] = listenFake();
 	process.env.BORG_BIN = bin;
@@ -580,7 +636,7 @@ test("a steer's context shows its messages only once handed over: its wake goes 
 });
 
 test("a held wake that names several messages is dropped once the turn's hooks together showed them all: over two tool results, a steer's kept context with the tool answer, or before it arrived; an earlier turn's hooks drop none", { timeout: 20_000 }, async () => {
-	const [bin, rec, wake] = listenFake();
+	const [bin, rec, wake, answers] = listenFake();
 	process.env.BORG_BIN = bin;
 	delete process.env.STOP_ANSWER;
 	delete process.env.POST_ANSWER;
@@ -645,6 +701,8 @@ test("a held wake that names several messages is dropped once the turn's hooks t
 		await call("c5");
 		await stop();
 		assert.equal(sent.length, 0, "shown before it arrived: no wake");
+		await until(() => records(answers).length === 3);
+		assert.deepEqual(records(answers).map((line) => JSON.parse(line)), [[1, 2], [3, 4], [5]].map((ns) => ({ sent: ns.map(id) })));
 		// What a turn showed is its own: a later turn's wake whose messages its own hooks did not all show
 		// goes in at its end.
 		await call("c6");

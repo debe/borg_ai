@@ -156,15 +156,56 @@ fn doing(prompt: &str) -> String {
     }
 }
 
+type Size = (usize, usize);
+type Shown<'a> = Vec<(usize, &'a Message)>;
+
+struct Frame<'a> {
+    lines: Vec<Ln>,
+    shown: Shown<'a>,
+}
+
+fn job_rows(jobs: &[String]) -> impl Iterator<Item = Ln> + '_ {
+    jobs.iter().enumerate().map(|(i, job)| Ln::default().add(if i == 0 { St::Bold } else { St::Plain }, job.as_str()))
+}
+
 /// The screen: at most `h` lines of at most `w` columns, and per collective (its index in `cs`) the
 /// messages its lines show: those within the height whose line, cut to the width, still shows some of
 /// its text: a line cut before the text names only who wrote to whom, and `run` acknowledges what the
-/// engineer read, as msg.rs `deliver` shows a drone at least the start of a message's text. `version`
-/// is the line on borg itself (top.rs `version_line`), right under the header when there is one.
-pub fn frame<'a>(cs: &'a [Coll], version: Option<&str>, now: i64, w: usize, h: usize, color: bool) -> (Vec<String>, Vec<(usize, &'a Message)>) {
-    let mut lines: Vec<Ln> = Vec::new();
-    // The line each message is on.
-    let mut shown: Vec<(usize, usize, &Message)> = Vec::new();
+/// engineer read, as msg.rs `deliver` shows a drone at least the start of a message's text. Both
+/// the version notice and local jobs occupy space before any message line is numbered.
+pub fn frame<'a>(cs: &'a [Coll], header: (Option<&str>, &[String]), now: i64, size: Size, color: bool) -> (Vec<String>, Shown<'a>) {
+    let (w, h) = size;
+    let (version, jobs) = header;
+    let mut lines = vec![headline(cs, now, w)];
+    if let Some(v) = version {
+        lines.push(Ln::default().add(St::Yellow, v));
+    }
+    lines.extend(job_rows(jobs));
+    if cs.is_empty() {
+        lines.push(Ln::default());
+        lines.push(Ln::default().add(St::Dim, "no drones yet: sessions show here once their hooks run (borg setup wires them)"));
+    }
+    let mut frame = Frame { lines, shown: Vec::new() };
+    for (i, c) in cs.iter().enumerate() {
+        if frame.lines.len() >= h {
+            break;
+        }
+        board(&mut frame.lines, c, now);
+        frame.messages(i, c, now, size);
+    }
+    (frame.lines.iter().take(h).map(|l| l.render(w, color)).collect(), frame.shown)
+}
+
+fn error_frame(error: &top::TopError, jobs: &[String], size: Size, color: bool) -> Vec<String> {
+    let error = format!("borg top: {error}");
+    if jobs.is_empty() {
+        return vec![error];
+    }
+    let (w, h) = size;
+    std::iter::once(Ln::default().add(St::Plain, error)).chain(job_rows(jobs)).take(h).map(|l| l.render(w, color)).collect()
+}
+
+fn headline(cs: &[Coll], now: i64, w: usize) -> Ln {
     let all: Vec<&Drone> = cs.iter().flat_map(|c| &c.drones).collect();
     let count = |s: State| all.iter().filter(|d| d.state == s && !d.paused).count();
     let head = Ln::default()
@@ -176,80 +217,80 @@ pub fn frame<'a>(cs: &'a [Coll], version: Option<&str>, now: i64, w: usize, h: u
         .add(St::Dim, format!("{} ended", count(State::Ended)));
     let hint = "q quit";
     let gap = w.saturating_sub(head.len() + hint.len());
-    lines.push(if gap >= 2 { head.add(St::Plain, " ".repeat(gap)).add(St::Dim, hint) } else { head });
-    if let Some(v) = version {
-        lines.push(Ln::default().add(St::Yellow, v));
+    if gap >= 2 { head.add(St::Plain, " ".repeat(gap)).add(St::Dim, hint) } else { head }
+}
+
+fn board(lines: &mut Vec<Ln>, c: &Coll, now: i64) {
+    lines.push(Ln::default());
+    let share = if c.share == Share::Team { "team" } else { "local" };
+    lines.push(Ln::default().add(St::Head, format!(" {} ", c.name)).add(St::Head, format!("· {share} · {} drone(s)", c.drones.len())));
+    lines.push(Ln::default().add(
+        St::Bold,
+        format!(
+            "  {}{}{}{}{}{}{}",
+            pad("#", 4),
+            pad("DRONE", LABEL + 1),
+            pad("ON", top::HOST_CHARS + 1),
+            pad("STATE", 13),
+            pad("WAKE", 7),
+            pad("IDLE", 6),
+            pad("MSG", 5)
+        ) + "DOING",
+    ));
+    let mut rows: Vec<&Drone> = c.drones.iter().collect();
+    rows.sort_by_key(|d| (d.state == State::Ended, d.number));
+    for d in rows {
+        lines.push(drone_row(c, d, now));
     }
-    if cs.is_empty() {
-        lines.push(Ln::default());
-        lines.push(Ln::default().add(St::Dim, "no drones yet: sessions show here once their hooks run (borg setup wires them)"));
+    if let Some(l) = &c.select {
+        lines.push(Ln::default().add(St::Bold, "  SELECTION ").add(St::Dim, l.as_str()));
     }
-    for (i, c) in cs.iter().enumerate() {
-        lines.push(Ln::default());
-        let share = if c.share == Share::Team { "team" } else { "local" };
-        lines.push(Ln::default().add(St::Head, format!(" {} ", c.name)).add(St::Head, format!("· {share} · {} drone(s)", c.drones.len())));
-        lines.push(Ln::default().add(
-            St::Bold,
-            format!(
-                "  {}{}{}{}{}{}{}",
-                pad("#", 4),
-                pad("DRONE", LABEL + 1),
-                pad("ON", top::HOST_CHARS + 1),
-                pad("STATE", 13),
-                pad("WAKE", 7),
-                pad("IDLE", 6),
-                pad("MSG", 5)
-            ) + "DOING",
-        ));
-        let mut rows: Vec<&Drone> = c.drones.iter().collect();
-        rows.sort_by_key(|d| (d.state == State::Ended, d.number));
-        for d in rows {
-            let word = if d.paused { "paused" } else { d.state.name() };
-            let host = c.inbox.names.host_cell(&d.node, top::HOST_CHARS);
-            let ended = d.state == State::Ended;
-            lines.push(
-                Ln::default()
-                    .add(St::Plain, "  ")
-                    .add(St::Dim, pad(&d.number.to_string(), 4))
-                    .add(if ended { St::Dim } else { St::Bold }, pad(&d.designation, LABEL))
-                    .add(St::Plain, " ")
-                    .add(St::Dim, pad(&host, top::HOST_CHARS))
-                    .add(St::Plain, " ")
-                    .add(state_style(word), pad(&format!("● {word}"), 13))
-                    .add(if c.inbox.listen.contains_key(&d.p.session) { St::Cyan } else { St::Dim }, pad(top::wake_cell(&c.inbox, d), 7))
-                    .add(St::Dim, pad(&ago(now - d.p.ms), 6))
-                    .add(if c.inbox.unread.get(&d.p.session).is_some_and(|n| *n > 0) { St::Cyan } else { St::Dim }, pad(&top::unread_cell(&c.inbox, d), 5))
-                    .add(if ended { St::Dim } else { St::Plain }, doing(&d.p.prompt)),
-            );
+    if !c.handoffs.is_empty() {
+        lines.push(Ln::default().add(St::Bold, "  HAND-OFFS").add(St::Dim, format!("  {} not taken (borg handoff)", c.handoffs.len())));
+        for l in &c.handoffs {
+            lines.push(Ln::default().add(St::Plain, "  ").add(St::Cyan, l.as_str()));
         }
-        if let Some(l) = &c.select {
-            lines.push(Ln::default().add(St::Bold, "  SELECTION ").add(St::Dim, l.as_str()));
+    }
+}
+
+fn drone_row(c: &Coll, d: &Drone, now: i64) -> Ln {
+    let word = if d.paused { "paused" } else { d.state.name() };
+    let host = c.inbox.names.host_cell(&d.node, top::HOST_CHARS);
+    let ended = d.state == State::Ended;
+    Ln::default()
+        .add(St::Plain, "  ")
+        .add(St::Dim, pad(&d.number.to_string(), 4))
+        .add(if ended { St::Dim } else { St::Bold }, pad(&d.designation, LABEL))
+        .add(St::Plain, " ")
+        .add(St::Dim, pad(&host, top::HOST_CHARS))
+        .add(St::Plain, " ")
+        .add(state_style(word), pad(&format!("● {word}"), 13))
+        .add(if c.inbox.listen.contains_key(&d.p.session) { St::Cyan } else { St::Dim }, pad(top::wake_cell(&c.inbox, d), 7))
+        .add(St::Dim, pad(&ago(now - d.p.ms), 6))
+        .add(if c.inbox.unread.get(&d.p.session).is_some_and(|n| *n > 0) { St::Cyan } else { St::Dim }, pad(&top::unread_cell(&c.inbox, d), 5))
+        .add(if ended { St::Dim } else { St::Plain }, doing(&d.p.prompt))
+}
+
+impl<'a> Frame<'a> {
+    fn messages(&mut self, i: usize, c: &'a Coll, now: i64, size: Size) {
+        let (w, h) = size;
+        if c.inbox.recent.is_empty() || self.lines.len() >= h {
+            return;
         }
-        if !c.handoffs.is_empty() {
-            lines.push(Ln::default().add(St::Bold, "  HAND-OFFS").add(St::Dim, format!("  {} not taken (borg handoff)", c.handoffs.len())));
-            for l in &c.handoffs {
-                lines.push(Ln::default().add(St::Plain, "  ").add(St::Cyan, l.as_str()));
+        self.lines.push(Ln::default().add(St::Bold, "  MESSAGES").add(St::Dim, format!("  {} in the last day", c.inbox.day)));
+        for m in c.inbox.recent.iter().take(h - self.lines.len()) {
+            let st = if m.asks() { St::Cyan } else { St::Plain };
+            let whole = top::message_line(&c.drones, &c.inbox.names, &c.inbox.here, m);
+            // The columns of its text, which `message_line` ends with (none when it does not, so
+            // that only a line shown whole counts).
+            let text = if whole.ends_with(m.text.as_str()) { m.text.chars().count() } else { 0 };
+            let line = Ln::default().add(St::Plain, "  ").add(St::Dim, pad(&ago(now - m.ms), 6)).add(st, whole);
+            if line.shows_last(text, w) {
+                self.shown.push((i, m));
             }
-        }
-        if !c.inbox.recent.is_empty() {
-            lines.push(Ln::default().add(St::Bold, "  MESSAGES").add(St::Dim, format!("  {} in the last day", c.inbox.day)));
-            for m in &c.inbox.recent {
-                let st = if m.asks() { St::Cyan } else { St::Plain };
-                let whole = top::message_line(&c.drones, &c.inbox.names, &c.inbox.here, m);
-                // The columns of its text, which `message_line` ends with (none when it does not, so
-                // that only a line shown whole counts).
-                let text = if whole.ends_with(m.text.as_str()) { m.text.chars().count() } else { 0 };
-                let line = Ln::default().add(St::Plain, "  ").add(St::Dim, pad(&ago(now - m.ms), 6)).add(st, whole);
-                if line.shows_last(text, w) {
-                    shown.push((lines.len(), i, m));
-                }
-                lines.push(line);
-            }
+            self.lines.push(line);
         }
     }
-    lines.truncate(h);
-    let shown = shown.into_iter().filter(|(at, ..)| *at < lines.len()).map(|(_, i, m)| (i, m)).collect();
-    (lines.iter().map(|l| l.render(w, color)).collect(), shown)
 }
 
 /// Acknowledges the messages to the engineer a frame of `cs` showed (`shown`, `frame`'s) as the
@@ -336,7 +377,7 @@ impl Drop for Term {
     }
 }
 
-fn size() -> (usize, usize) {
+fn size() -> Size {
     // SAFETY: `libc::winsize` is four `c_ushort` fields, so all-zero bytes are a valid value.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: TIOCGWINSZ takes a `*mut winsize`, and `ws` is a live, correctly typed local that outlives
@@ -364,7 +405,21 @@ fn key(d: Duration, keys: bool) -> bool {
     // `read` cannot write past it.
     let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
     let got = &buf[..n.max(0) as usize];
-    got == [27] || got.iter().any(|&b| b == b'q' || b == b'Q' || b == 3)
+    got == [27] || got.iter().any(|b| b"qQ\x03".contains(b))
+}
+
+fn draw(lines: &[String]) {
+    let mut out = String::from("\x1b[H");
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str(l);
+        out.push_str("\x1b[K");
+    }
+    out.push_str("\x1b[J");
+    print!("{out}");
+    let _ = std::io::stdout().flush();
 }
 
 /// The live screen until the engineer quits.
@@ -376,26 +431,17 @@ pub fn run(dir: Option<&str>) -> i32 {
     let (mut acked, cwd) = (HashSet::new(), top::engineer_dir(dir));
     while !STOP.load(Ordering::SeqCst) {
         let now = crate::learn::now_ms();
-        let (w, h) = size();
-        let lines = match crate::top::gather(dir, now) {
+        let size = size();
+        let jobs = if dir.is_none() { crate::schedule::top_lines() } else { Vec::new() };
+        let lines = match top::gather(dir, now) {
             Ok((cs, version)) => {
-                let (lines, shown) = frame(&cs, version.as_deref(), now, w, h, color);
+                let (lines, shown) = frame(&cs, (version.as_deref(), &jobs), now, size, color);
                 acknowledge_shown(&cs, &shown, &cwd, crate::msg::caller, &mut acked, now);
                 lines
             }
-            Err(e) => vec![format!("borg top: {e}")],
+            Err(e) => error_frame(&e, &jobs, size, color),
         };
-        let mut out = String::from("\x1b[H");
-        for (i, l) in lines.iter().enumerate() {
-            if i > 0 {
-                out.push_str("\r\n");
-            }
-            out.push_str(l);
-            out.push_str("\x1b[K");
-        }
-        out.push_str("\x1b[J");
-        print!("{out}");
-        let _ = std::io::stdout().flush();
+        draw(&lines);
         if key(Duration::from_secs(1), keys) {
             break;
         }
@@ -433,16 +479,16 @@ mod tests {
             select: None,
             handoffs: Vec::new(),
         }];
-        let f = frame(&cs, None, 10_000_000, 100, 6, false).0;
+        let f = frame(&cs, (None, &[]), 10_000_000, (100, 6), false).0;
         assert_eq!(f.len(), 6, "{f:#?}");
         assert!(f.iter().all(|l| l.chars().count() <= 100), "{f:#?}");
-        assert!(frame(&cs, None, 10_000_000, 40, 6, false).0.iter().all(|l| l.chars().count() <= 40));
+        assert!(frame(&cs, (None, &[]), 10_000_000, (40, 6), false).0.iter().all(|l| l.chars().count() <= 40));
         assert!(f[0].contains("3 drone(s): 0 working 1 waiting 1 idle 0 ended") && f[0].ends_with("q quit"), "{}", f[0]);
         assert!(f[2].starts_with(" corp · team · 3 drone(s)"), "{}", f[2]);
         assert!(f[4].contains("Alice · borg-ai · claude") && f[4].contains("● paused"), "{}", f[4]);
         assert!(f[5].contains("Bob · borg-ai · claude") && !f[5].contains('@') && f[5].contains("bob-laptop"), "{}", f[5]);
         assert!(f[4].contains(" 2    fix"), "the unread count: {}", f[4]);
-        let full = frame(&cs, None, 10_000_000, 100, 40, false).0;
+        let full = frame(&cs, (None, &[]), 10_000_000, (100, 40), false).0;
         let at = full.iter().position(|l| l.starts_with("  MESSAGES  3 in the last day")).expect("the messages section");
         assert!(
             full[at + 1].contains("1m") && full[at + 1].ends_with("Alice · borg-ai · claude #2 asks -> Alice · borg-ai · claude: which test flakes?"),
@@ -450,7 +496,7 @@ mod tests {
             full[at + 1]
         );
         assert_eq!(full.len(), at + 4, "{full:#?}");
-        let empty = frame(&[], None, 0, 60, 10, false).0;
+        let empty = frame(&[], (None, &[]), 0, (60, 10), false).0;
         assert!(empty[2].starts_with("no drones yet"), "{empty:#?}");
     }
 
@@ -468,17 +514,24 @@ mod tests {
             select: None,
             handoffs: Vec::new(),
         }];
-        let ids = |h: usize, w: usize| frame(&cs, None, 10_000_000, w, h, false).1.into_iter().map(|(i, m)| (i, m.id.clone())).collect::<Vec<_>>();
+        let ids = |h: usize, w: usize| frame(&cs, (None, &[]), 10_000_000, (w, h), false).1.into_iter().map(|(i, m)| (i, m.id.clone())).collect::<Vec<_>>();
         let all: Vec<(usize, String)> = cs[0].inbox.recent.iter().map(|m| (0, m.id.clone())).collect();
-        let (lines, _) = frame(&cs, None, 10_000_000, 200, 40, false);
+        let (lines, _) = frame(&cs, (None, &[]), 10_000_000, (200, 40), false);
         assert_eq!(ids(40, 200), all, "{lines:#?}");
         let at = lines.iter().position(|l| l.starts_with("  MESSAGES")).expect("the messages section");
         assert_eq!(ids(at + 2, 200), all[..1], "the first message line only");
+        let jobs = ["LOCAL JOBS  1 running  0 waiting".into(), "J17 running 2 CPU 1280 MiB integration".into()];
+        let (pushed, shown) = frame(&cs, (None, &jobs), 10_000_000, (200, at + 2), false);
+        assert_eq!(pushed[1..3], jobs);
+        assert!(shown.is_empty(), "job rows hid the only previously visible message");
+        let (_, shown) = frame(&cs, (None, &jobs), 10_000_000, (200, at + 4), false);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].1.id, all[0].1);
         assert!(ids(at + 1, 200).is_empty(), "the section's head, no message");
         // The lines: "  1m    Alice · borg-ai · claude #2 asks -> Alice · borg-ai · claude: " (70 columns)
         // then 18 of text, "  2m    Alice -> collective: " (29) then 15, "  3m    Six of Six on feedfeedfeed
         // -> zzzz9999: " (48) then 4.
-        let line = |w: usize, k: usize| frame(&cs, None, 10_000_000, w, 40, false).0[at + 1 + k].clone();
+        let line = |w: usize, k: usize| frame(&cs, (None, &[]), 10_000_000, (w, 40), false).0[at + 1 + k].clone();
         assert!(ids(40, 30).is_empty(), "each cut before its text: {:?}", line(30, 0));
         assert_eq!(ids(40, 40), all[1..2], "only the second shows any text: {:?}", line(40, 1));
         assert!(line(49, 2).ends_with("zzzz9999: …") && line(49, 1).ends_with("release at five"), "{:?}", line(49, 2));
@@ -506,11 +559,11 @@ mod tests {
             select: None,
             handoffs: Vec::new(),
         }];
-        let (lines, shown) = frame(&cs, None, 10_000_000, 47, 40, false);
+        let (lines, shown) = frame(&cs, (None, &[]), 10_000_000, (47, 40), false);
         let at = lines.iter().position(|l| l.starts_with("  MESSAGES")).expect("the messages section");
         assert_eq!(lines[at + 1], "  1m    Alice · borg-ai · claude -> engineer: …", "the sender as its drone is named now");
         assert!(shown.is_empty(), "{shown:?}", shown = shown.iter().map(|(_, m)| &m.id).collect::<Vec<_>>());
-        let (lines, shown) = frame(&cs, None, 10_000_000, 48, 40, false);
+        let (lines, shown) = frame(&cs, (None, &[]), 10_000_000, (48, 40), false);
         assert_eq!(lines[at + 1], "  1m    Alice · borg-ai · claude -> engineer: p…");
         assert_eq!(shown.iter().map(|(i, m)| (*i, m.id.clone())).collect::<Vec<_>>(), [(0, m.id.clone())]);
     }
@@ -566,7 +619,7 @@ mod tests {
                 handoffs: Vec::new(),
             },
         ];
-        let (_, shown) = frame(&cs, None, 10_000_000, 100, 40, false);
+        let (_, shown) = frame(&cs, (None, &[]), 10_000_000, (100, 40), false);
         assert_eq!(shown.iter().map(|(i, m)| (*i, m.id.as_str())).collect::<Vec<_>>(), [(0, m.id.as_str())], "the frame shows it");
         let seen = || crate::msg::lines(&home).into_iter().filter(|l| matches!(l, crate::msg::Line::Seen(_))).count();
         let cwd = work.display().to_string();
@@ -596,11 +649,11 @@ mod tests {
             select: Some(line.into()),
             handoffs: Vec::new(),
         }];
-        let full = frame(&cs, None, 10_000_000, 200, 40, false).0;
+        let full = frame(&cs, (None, &[]), 10_000_000, (200, 40), false).0;
         let at = full.iter().position(|l| l.starts_with("  SELECTION ")).expect("the selection line");
         assert_eq!(full[at], format!("  SELECTION {line}"));
         assert!(full[at - 1].contains("Alice · borg-ai · claude #2") && full[at + 1].starts_with("  MESSAGES"), "{full:#?}");
-        assert!(frame(&cs, None, 10_000_000, 40, 40, false).0.iter().all(|l| l.chars().count() <= 40));
+        assert!(frame(&cs, (None, &[]), 10_000_000, (40, 40), false).0.iter().all(|l| l.chars().count() <= 40));
     }
 
     /// The line on borg itself sits right under the header, cut to the width; without one the screen is
@@ -617,11 +670,11 @@ mod tests {
             handoffs: Vec::new(),
         }];
         let v = "borg 9.0.0 is released, this is 0.7.0: borg update";
-        let with = frame(&cs, Some(v), 10_000_000, 200, 40, false).0;
-        let without = frame(&cs, None, 10_000_000, 200, 40, false).0;
+        let with = frame(&cs, (Some(v), &[]), 10_000_000, (200, 40), false).0;
+        let without = frame(&cs, (None, &[]), 10_000_000, (200, 40), false).0;
         assert_eq!(with[1], v);
         assert_eq!(with[0], without[0]);
         assert_eq!(&with[2..], &without[1..], "the rest moves down one line");
-        assert!(frame(&cs, Some(v), 10_000_000, 30, 40, false).0[1].chars().count() <= 30);
+        assert!(frame(&cs, (Some(v), &[]), 10_000_000, (30, 40), false).0[1].chars().count() <= 30);
     }
 }

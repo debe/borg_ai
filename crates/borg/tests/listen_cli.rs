@@ -38,6 +38,15 @@ fn setup(name: &str) -> (PathBuf, PathBuf) {
     (root, work)
 }
 
+fn policy(root: &Path, features: &[&str]) {
+    let path = root.join("home/.config/borg");
+    std::fs::create_dir_all(&path).unwrap();
+    // Same atomic replacement as `borg evolution --apply`.
+    let next = path.join("evolution.next");
+    std::fs::write(&next, json!({"features":features}).to_string()).unwrap();
+    std::fs::rename(next, path.join("evolution.json")).unwrap();
+}
+
 /// The collective's listen files (listen.rs `DIR`).
 fn listen_dir(root: &Path) -> PathBuf {
     root.join("base/collectives/corp/listen")
@@ -298,11 +307,16 @@ fn an_idle_claude_session_listens_from_its_first_prompt_and_its_stop_hook_wakes_
     let stop = claude(&root, &work, "stop", "stop", "s-claude");
     assert!(!stop.to_string().contains("borg listen"), "the model is asked for nothing: {stop}");
 
-    // The async Stop hook waits; a tell ends it with Claude Code's wake code and the summary on stderr.
-    let hook = rewake_hook(&root, &work, "s-claude");
-    let pid = i32::try_from(hook.id()).unwrap();
-    until("the hook's waiter holds the lock", || lock_pid(&root, "s-claude") == Some(pid));
+    // Learning alone cannot wake an automatic listener, even with an unread tell.
+    policy(&root, &["learning"]);
     let id = send(&root, &work, "tell", "s-claude", "the schema froze");
+    let off = rewake_hook(&root, &work, "s-claude").wait_with_output().unwrap();
+    assert_eq!(off.status.code(), Some(0), "{}", String::from_utf8_lossy(&off.stderr));
+    assert!(lock_pid(&root, "s-claude").is_none(), "no wait process took the lock");
+
+    // Messaging alone now delivers that same tell with Claude Code's wake code and summary.
+    policy(&root, &["messaging"]);
+    let hook = rewake_hook(&root, &work, "s-claude");
     let out = hook.wait_with_output().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(2), "{stderr}");
@@ -393,6 +407,7 @@ fn the_stream_says_each_message_once_on_one_json_line() {
         send_as(&root, &work, from, "tell", "s-oc", text);
         // A note (a rebuilt borg followed in place) is no wake.
         let line = std::iter::repeat_with(|| serde_json::from_str::<Value>(&w.line()).unwrap()).find(|l| l.get("note").is_none()).unwrap();
+        assert_eq!(line["policy_sha256"], "missing", "the absent policy authorizes the legacy default");
         let t = line["wake"].as_str().unwrap_or_else(|| panic!("{line}")).to_string();
         assert!(t.starts_with("[borg listen] 1 message from other sessions waits for you (") && !t.contains("note"), "1 each, never the text: {t}");
         wakes.push(t);
@@ -474,9 +489,21 @@ fn codexs_stop_starts_a_queue_waiter_that_wakes_through_codex_queue() {
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let env = [("PATH", path.as_str())];
 
-    hook(&root, "codex", "prompt", &fixture("codex", "prompt", "s-codex", &work), &env);
-    opt_in(&root, &work, "s-codex");
-    assert!(!hook(&root, "codex", "stop", &fixture("codex", "stop", "s-codex", &work), &env).to_string().contains("listen"));
+    let codex = |event, step| hook(&root, "codex", event, &fixture("codex", step, "s-codex", &work), &env);
+    let stop = || codex("stop", "stop");
+    policy(&root, &[]);
+    codex("prompt", "prompt");
+    stop();
+    assert!(!listen_dir(&root).exists(), "off must not register the session or create turn state");
+    policy(&root, &["messaging"]);
+    codex("prompt", "prompt");
+    let busy = listen_dir(&root).join("s-codex.busy");
+    policy(&root, &[]);
+    stop();
+    assert!(!busy.exists(), "a stop with wakes disabled ends the turn");
+    assert!(!listen_dir(&root).join("s-codex.log").exists(), "starting the waiter creates its log before spawning");
+    policy(&root, &["messaging"]);
+    assert!(!stop().to_string().contains("listen"));
     until("codex's stop starts its waiter", || lock_pid(&root, "s-codex").is_some());
     let pid = lock_pid(&root, "s-codex").unwrap();
     struct Stop(i32);
@@ -488,8 +515,29 @@ fn codexs_stop_starts_a_queue_waiter_that_wakes_through_codex_queue() {
     }
     let _stop = Stop(pid);
 
-    send(&root, &work, "tell", "s-codex", "rebase on main");
+    // This automatic listener's real waiter survives disabled periods. Check the hold after each
+    // hook before re-enabling, so the regression does not depend on winning a polling race.
+    policy(&root, &[]);
+    let waiting = send(&root, &work, "tell", "s-codex", "read this during the turn");
+    assert!(!context(&codex("prompt", "prompt")).contains(&waiting));
+    let turn_mark = || std::fs::read_to_string(&busy).unwrap_or_else(|e| panic!("the running turn must hold the waiter: {e}"));
+    assert!(turn_mark().starts_with("0 "));
+    codex("pre_tool", "pre_tool");
+    assert!(turn_mark().starts_with("1 "));
+    policy(&root, &["learning"]);
+    assert!(!context(&codex("post_tool", "bash")).contains(&waiting));
+    assert!(turn_mark().starts_with("0 "), "learning-only still tracks the automatic listener's turn");
+
+    policy(&root, &["messaging"]);
+    let shown = context(&codex("post_tool", "bash"));
+    assert!(shown.contains(&format!("[{waiting}]: read this during the turn")), "not acknowledged while disabled: {shown}");
+    let next = send(&root, &work, "tell", "s-codex", "rebase on main");
+    assert!(!calls.exists(), "neither tell queued a wake in the running turn");
+    stop();
+    assert_eq!(lock_pid(&root, "s-codex"), Some(pid), "the original waiter resumes");
     until("the waiter runs codex queue", || std::fs::read_to_string(&calls).is_ok_and(|t| t.contains("--end")));
+    let woke = listen_dir(&root).join("s-codex.woke");
+    until("the waiter recorded the wake", || woke.exists());
     let args: Vec<String> = std::fs::read_to_string(&calls).unwrap().lines().map(String::from).collect();
     assert_eq!(&args[..4], ["queue", "--thread", "s-codex", "--message"], "{args:?}");
     assert!(args[4].starts_with("[borg listen] 1 message from other sessions waits for you (alice@x tells)") && !args[4].contains("rebase"), "{args:?}");
@@ -500,6 +548,7 @@ fn codexs_stop_starts_a_queue_waiter_that_wakes_through_codex_queue() {
     until("the waiter ends on SIGHUP", || std::fs::read_to_string(&log).is_ok_and(|t| t.contains("[borg listen] ends: stopped")));
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(log.contains(" queued: [borg listen] 1 message"), "{log}");
+    assert_eq!(std::fs::read_to_string(woke).unwrap().trim(), next, "only the tell not shown during the turn woke it");
     assert_eq!(std::fs::read_to_string(&calls).unwrap().matches("--end").count(), 1, "one message, one codex queue");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -605,6 +654,16 @@ fn listen_in_a_session_nothing_can_wake_says_so_and_only_so() {
     assert_eq!(r.code, Some(0), "{}", r.err);
     assert!(r.out.contains("Nothing can wake this session while it is idle") && !r.out.contains("wakes it"), "{}", r.out);
     assert!(r.out.contains("wait for its next prompt.") && !r.out.contains("next hook"), "{}", r.out);
+    for selection in [&["learning"][..], &[], &["scheduling"]] {
+        policy(&root, selection);
+        let session = "0b1e7a52-0000-4000-8000-000000000002";
+        let disabled = borg(&root, &work, &["listen"], &[("ANTIGRAVITY_CONVERSATION_ID", session)], "");
+        assert_eq!(disabled.code, Some(0), "{}", disabled.err);
+        assert!(disabled.out.contains("Nothing can wake") && disabled.out.contains("Message delivery is disabled"), "{}", disabled.out);
+        assert!(!disabled.out.contains("next prompt"));
+        let record = std::fs::read(listen_dir(&root).join(format!("{session}.json"))).unwrap();
+        assert_ne!(serde_json::from_slice::<Value>(&record).unwrap()["auto"], true);
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -647,6 +706,10 @@ fn asked_at_stop(root: &Path, work: &Path, env: &[(&str, &str)], session: &str) 
     opt_in(root, work, session);
     let out = oc("stop", json!({"last_assistant_message": "I drop the budget token with a reset arc."}));
     assert_eq!(out, json!({"listen": true}), "no block, the adapter starts its stream");
+    queued_check(root, session)
+}
+
+fn queued_check(root: &Path, session: &str) -> String {
     let check = state_of(root, session, "ctx").lines().find_map(|l| l.strip_prefix("#borg-checking @").map(String::from)).expect("a detached check");
     until("the check's result", || state_of(root, session, "checked").contains(&check));
     assert_eq!(state_of(root, session, "queued"), format!("live Mdrain @{check}\n"));
@@ -717,6 +780,111 @@ fn a_failed_lesson_wake_returns_its_asks_to_the_queue_and_keeps_busy() {
     let (code, rest) = w.stop(libc::SIGINT);
     assert_eq!(code, Some(128 + libc::SIGINT));
     assert!(rest.iter().all(|l| !l.contains("wake\"")), "the shown ask wakes nothing: {rest:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_policy_change_and_failed_mixed_wake_leave_both_entries_unread() {
+    let (root, work) = setup("policy-mixed");
+    let env = async_store(&root);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let check = asked_at_stop(&root, &work, &env, "s-oc");
+    let lesson = format!("L@{check}:Mdrain");
+    let message = send(&root, &work, "tell", "s-oc", "keep the budget token");
+    let mut w = Waiter::answering(&root, &work, "s-oc");
+    let wake = w.wake(&mut Vec::new());
+    assert_eq!(wake["ids"], json!([message, lesson]));
+    assert_eq!(wake["policy_sha256"], "missing");
+    let woke = listen_dir(&root).join("s-oc.woke");
+    until("the wake's message was noted", || std::fs::read_to_string(&woke).is_ok_and(|s| s.contains(&message)));
+
+    policy(&root, &[]);
+    assert_eq!(w.wake(&mut Vec::new()), json!({"cancel_policy":"missing"}));
+    let input = plain("s-oc", &work, &json!({"prompt":"Continue the checks"}));
+    let off = hook(&root, "opencode", "prompt", &input, &env);
+    assert!(off.get("shown_ids").is_none(), "neither channel delivers: {off}");
+    let busy = listen_dir(&root).join("s-oc.busy");
+    let engineer = std::fs::read_to_string(&busy).unwrap();
+    assert!(engineer.starts_with("0 "), "the disabled prompt replaced the wake's hold: {engineer}");
+    w.answer(&json!({"failed": wake["ids"]}));
+    assert!(w.line().contains("could not send the wake in"));
+    assert!(std::fs::read_to_string(&woke).unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&busy).unwrap(), engineer, "the failure does not release the engineer's turn");
+    assert_eq!(state_of(&root, "s-oc", "queued"), format!("live Mdrain @{check}\n"));
+    assert!(state_of(&root, "s-oc", "queued.wake").is_empty());
+    assert!(!state_of(&root, "s-oc", "ctx").contains("#borg-asked"));
+    let (code, _) = w.stop(libc::SIGINT);
+    assert_eq!(code, Some(128 + libc::SIGINT));
+
+    policy(&root, &["messaging", "learning"]);
+    let next = hook(&root, "opencode", "prompt", &input, &env);
+    assert!(context(&next).contains("keep the budget token") && context(&next).contains("[Mdrain]"), "both still unread: {next}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_send_already_started_can_commit_after_learning_is_disabled() {
+    let (root, work) = setup("policy-sending");
+    let env = async_store(&root);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let check = asked_at_stop(&root, &work, &env, "s-oc");
+    let mut w = Waiter::answering(&root, &work, "s-oc");
+    let wake = w.wake(&mut Vec::new());
+    assert_eq!(wake["ids"], json!([format!("L@{check}:Mdrain")]));
+    policy(&root, &["messaging"]);
+    assert_eq!(w.wake(&mut Vec::new()), json!({"cancel_policy":"missing"}));
+    assert!(state_of(&root, "s-oc", "queued").is_empty(), "not free for a second delivery");
+    w.answer(&json!({"sent": wake["ids"]}));
+    until("the late receipt commits", || state_of(&root, "s-oc", "ctx").contains("via=wake"));
+    let _ = w.stop(libc::SIGINT);
+    policy(&root, &["learning"]);
+    let next = hook(&root, "opencode", "prompt", &plain("s-oc", &work, &json!({"prompt":"Next task"})), &env);
+    assert!(!context(&next).contains("[Mdrain]"), "{next}");
+    assert!(state_of(&root, "s-oc", "queued.wake").is_empty());
+    assert_eq!(state_of(&root, "s-oc", "ctx").matches("via=wake").count(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn learning_only_wakes_an_explicit_listener_for_its_question_not_a_tell() {
+    use sha2::{Digest as _, Sha256};
+
+    let (root, work) = setup("policy-explicit");
+    let env = async_store(&root);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let oc = |event: &str, extra: Value| hook(&root, "opencode", event, &plain("s-oc", &work, &extra), &env);
+    oc("prompt", json!({"prompt": "drain the budget place of the net"}));
+    let record = listen_dir(&root).join("s-oc.json");
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap()["auto"], true);
+
+    policy(&root, &["learning"]);
+    let out = oc("stop", json!({"last_assistant_message": "I drop the budget token with a reset arc."}));
+    assert!(out.get("listen").is_none(), "learning does not arm an automatic listener: {out}");
+    let check = queued_check(&root, "s-oc");
+    let dir = work.display().to_string();
+    let stream = borg(&root, &work, &["listen", "--stream", "--session", "s-oc", "--dir", &dir], &[], "");
+    assert_eq!(stream.code, Some(0), "{}", stream.err);
+    assert!(!stream.out.contains("\"wake\""));
+    assert!(lock_pid(&root, "s-oc").is_none(), "no waiter for the automatic opt-in");
+
+    let id = send(&root, &work, "tell", "s-oc", "remember my message");
+    opt_in(&root, &work, "s-oc");
+    let mut w = Waiter::answering(&root, &work, "s-oc");
+    let wake = w.wake(&mut Vec::new());
+    let lesson = format!("L@{check}:Mdrain");
+    assert_eq!(wake["ids"], json!([lesson]), "learning-only: {wake}");
+    let raw = std::fs::read(root.join("home/.config/borg/evolution.json")).unwrap();
+    let digest: String = Sha256::digest(raw).iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(wake["policy_sha256"], digest);
+    w.answer(&json!({"sent": [lesson]}));
+    until("the lesson was marked asked", || state_of(&root, "s-oc", "ctx").contains("via=wake"));
+    let off = oc("prompt", json!({"prompt":"Next task"}));
+    assert!(!off["shown_ids"].as_array().is_some_and(|ids| ids.contains(&json!(id))), "no message ACK: {off}");
+    let _ = w.stop(libc::SIGINT);
+
+    policy(&root, &["messaging"]);
+    let on = oc("prompt", json!({"prompt":"Read the message"}));
+    assert_eq!(on["shown_ids"], json!([id]), "still unread: {on}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -807,6 +975,51 @@ fn a_waiting_ask_wakes_nothing_while_a_check_of_the_session_runs() {
 #[cfg(target_os = "linux")]
 fn runs_deleted(pid: i32) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+}
+
+/// The old image must cancel even a message-only wake. A receipt for another wake, or sending
+/// the cancellation itself, cannot retire the outstanding one. A late send can still succeed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reinstall_keeps_message_cancellation_and_waits_for_all_receipts() {
+    let (root, work) = setup("message-reexec");
+    let oc = |event: &str, extra: Value| hook(&root, "opencode", event, &plain("s-oc", &work, &extra), &[]);
+    oc("prompt", json!({"prompt":"working"}));
+    claude(&root, &work, "prompt", "prompt", "s-peer");
+    opt_in(&root, &work, "s-oc");
+    oc("stop", json!({}));
+    let exe = root.join("borg");
+    std::fs::copy(env!("CARGO_BIN_EXE_borg"), &exe).unwrap();
+    let mut w = Waiter::spawn_from(&exe, &root, &work, "--stream", "s-oc", Stdio::piped());
+    let mut notes = Vec::new();
+    let first = send(&root, &work, "tell", "s-oc", "first");
+    assert_eq!(w.wake(&mut notes)["ids"], json!([first]));
+    let busy = listen_dir(&root).join("s-oc.busy");
+    let held = || std::fs::read_to_string(&busy).is_ok_and(|mark| mark.starts_with("w "));
+    until("first wake set the turn hold", held);
+    oc("stop", json!({}));
+    assert!(!busy.exists());
+    // Both tells must still be unread. The initial window is one per sender.
+    let second = send_as(&root, &work, &[("CLAUDE_CODE_SESSION_ID", "s-peer")], "tell", "s-oc", "second");
+    assert_eq!(w.wake(&mut notes)["ids"], json!([second]));
+    until("second wake acquired the turn", held);
+    let second_hold = std::fs::read(&busy).unwrap();
+    w.answer(&json!({"sent":[second]}));
+    let new = root.join("new");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_borg"), &new).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_borg"), &new).unwrap();
+    }
+    std::fs::rename(new, &exe).unwrap();
+    policy(&root, &[]);
+    assert_eq!(serde_json::from_str::<Value>(&w.line()).unwrap(), json!({"cancel_policy":"missing"}));
+    assert!(runs_deleted(w.pid));
+    w.answer(&json!({"failed":[first]}));
+    assert!(w.line().contains("could not send the wake in"));
+    assert_eq!(std::fs::read_to_string(listen_dir(&root).join("s-oc.woke")).unwrap().trim(), second);
+    assert_eq!(std::fs::read(&busy).unwrap(), second_hold, "the late refusal belongs to the previous turn");
+    until("restarted after settlement", || !runs_deleted(w.pid));
+    let _ = w.stop(libc::SIGINT);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// A reinstalled borg restarts a waiter (reexec.rs) only once no wake's asks wait reserved for the

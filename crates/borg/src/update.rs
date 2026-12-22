@@ -16,8 +16,8 @@
 //! it runs `cargo install` for the three crates; elsewhere, on a target scripts/install.sh serves, it
 //! downloads the release tarball beside the binaries, checks its sha256 and renames each binary into
 //! place; anything else (a `target/` build, another OS) gets the commands printed and nothing changed.
-//! Then the new borg refreshes the harnesses already wired (`borg install <h> --apply`) and borg's
-//! services (`borg service install`, unless they are off), and runs `borg doctor`.
+//! Then the new borg refreshes the wired harnesses and services, and runs `borg doctor`. Without
+//! messaging or learning, it only restarts existing managed services; opted-out services stay off.
 
 use std::path::{Path, PathBuf};
 
@@ -648,11 +648,30 @@ fn behind(bin: &Path) -> Vec<&'static str> {
         .collect()
 }
 
-/// After an install, as the new borg at `bin`: `borg install <h> --apply` for every harness wired now
-/// (never one that is not), `borg service install` unless `borg service remove` turned the services off
-/// (service.rs: so a machine with no harness wired gets them too), then `borg doctor`; its exit code.
+/// Refreshes harnesses and services using the newly installed binary, then runs doctor even if a
+/// refresh failed. A successful doctor cannot turn a failed refresh into a successful update.
 fn refresh(bin: &Path) -> i32 {
-    let t = crate::install::Targets::from_env();
+    let policy = match crate::evolution::load() {
+        Ok(policy) => policy,
+        Err(e) => {
+            eprintln!("borg update: {e}");
+            return 1;
+        }
+    };
+    let harnesses = refresh_harnesses(bin, policy.features);
+    let services = refresh_services(bin);
+    println!("\nborg doctor");
+    let code = std::process::Command::new(bin).arg("doctor").status().ok().and_then(|s| s.code()).unwrap_or(1);
+    println!("\nThe mesh daemon and listen waiters restart on their own.");
+    if services {
+        advise_web();
+    }
+    if code == 0 { i32::from(!harnesses || !services) } else { code }
+}
+
+fn refresh_harnesses(bin: &Path, features: crate::evolution::Features) -> bool {
+    let t = crate::install::Targets::from_env(features);
+    let mut refreshed = true;
     for &h in crate::harness::ALL {
         let line = crate::install::wiring(h, &t);
         if line.starts_with("not wired") || line.starts_with("UNREADABLE") {
@@ -662,24 +681,33 @@ fn refresh(bin: &Path) -> i32 {
         let ok = std::process::Command::new(bin).args(["install", h.name(), "--apply"]).status().is_ok_and(|s| s.success());
         if !ok {
             eprintln!("borg update: refreshing {} failed; run borg install {} --apply", h.name(), h.name());
+            refreshed = false;
         }
     }
+    refreshed
+}
+
+fn refresh_services(bin: &Path) -> bool {
     if crate::service::off() {
         println!("\nservices: off (borg service remove), left alone");
-    } else {
-        println!("\nborg service install");
-        let ok = std::process::Command::new(bin).args(["service", "install"]).status().is_ok_and(|s| s.success());
-        if !ok {
-            eprintln!("borg update: refreshing the services failed; run borg service install");
+        return true;
+    }
+    // Harness refresh can wait on child processes. Read the current policy before authorizing a
+    // separate automatic service install; the service command itself is also for manual use.
+    let verb = match crate::evolution::load() {
+        Ok(policy) if policy.features.uses_store() => "install",
+        Ok(_) => "restart",
+        Err(e) => {
+            eprintln!("borg update: {e}");
+            return false;
         }
+    };
+    println!("\nborg service {verb}");
+    let ok = std::process::Command::new(bin).args(["service", verb]).status().is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("borg update: refreshing the services failed; run borg service {verb}");
     }
-    println!("\nborg doctor");
-    let code = std::process::Command::new(bin).arg("doctor").status().ok().and_then(|s| s.code()).unwrap_or(1);
-    println!("\nThe mesh daemon and listen waiters restart on their own.");
-    if let Some(line) = web_advice(web_outside().as_deref(), web_unit()) {
-        println!("{line}");
-    }
-    code
+    ok
 }
 
 /// Where `install::bin` really lives: a `BORG_BIN` symlink resolved to the build it names (what an
@@ -703,32 +731,27 @@ fn web_advice(outside: Option<&[u32]>, unit: bool) -> Option<String> {
     match (outside, unit) {
         (Some([]), _) => None,
         (Some(p), true) => {
-            Some(format!("borg web runs outside its service (pid {}): stop it, so the borg-web service serves the new version on its port.", pids(p)))
+            Some(format!("borg web also appears outside its service (pid {}). If you started it by hand, stop it so the service can use its port.", pids(p)))
         }
-        (Some(p), false) => Some(format!("borg web runs outside a service (pid {}): restart it (borg web) to serve the new version.", pids(p))),
-        (None, true) => Some("If you started borg web by hand, stop it: the borg-web service serves the new version.".into()),
-        (None, false) => Some("If borg web runs outside a service, restart it (borg web) to serve the new version.".into()),
+        (Some(p), false) => Some(format!("borg web is running (pid {}). If you started it by hand, restart it (borg web) to serve the new version.", pids(p))),
+        (None, true) => Some("If you started borg web by hand, stop it so the service can use its port.".into()),
+        (None, false) => Some("If you started borg web by hand, restart it (borg web) to serve the new version.".into()),
     }
 }
 
-/// Whether borg's `borg web` service is installed: its file (service.rs: `borg-web.service`, launchd
-/// `borg.web.plist`) is in the manager's directory. `borg service install` ran just before, so a file
-/// of that name is borg's unless it could not install here.
-fn web_unit() -> bool {
-    use crate::service::{Backend, Host, system};
-    Host::from_env(&system).is_ok_and(|h| {
-        h.dir
-            .join(match h.backend {
-                Backend::Systemd => "borg-web.service",
-                Backend::Launchd => "borg.web.plist",
-            })
-            .is_file()
-    })
+fn advise_web() {
+    use crate::service::{Host, system};
+    let unit = Host::from_env(&system).is_ok_and(|h| h.owns_web());
+    if unit && crate::service::off() {
+        return;
+    }
+    if let Some(line) = web_advice(web_outside(unit).as_deref(), unit) {
+        println!("{line}");
+    }
 }
 
-/// The `borg-web` processes other than the `borg web` service's that run here (pgrep; the service
-/// install restarted that one); none when that cannot be told.
-fn web_outside() -> Option<Vec<u32>> {
+/// The `borg-web` processes other than the `borg web` service's; none when that cannot be told.
+fn web_outside(unit: bool) -> Option<Vec<u32>> {
     let out =
         std::process::Command::new("pgrep").args(["-x", "borg-web"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
     match out.status.code() {
@@ -736,7 +759,7 @@ fn web_outside() -> Option<Vec<u32>> {
         Some(1) => return Some(Vec::new()),
         _ => return None,
     }
-    let managed = crate::service::web_pid();
+    let managed = if unit { crate::service::web_pid() } else { None };
     Some(String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(|p| p.parse::<u32>().ok()).filter(|p| Some(*p) != managed).collect())
 }
 
@@ -779,45 +802,70 @@ fn report(c: &Checked, now: i64, json: bool) {
 
 const USAGE: &str = "usage: borg update [--check] [--quiet] [--json]";
 
+#[derive(Default)]
+struct Options {
+    only_check: bool,
+    quiet: bool,
+    json: bool,
+}
+
+impl Options {
+    fn parse(args: &[&str]) -> Option<Self> {
+        let mut opts = Self::default();
+        for &arg in args {
+            match arg {
+                "--check" => opts.only_check = true,
+                "--quiet" => opts.quiet = true,
+                "--json" => opts.json = true,
+                _ => {
+                    eprintln!("{USAGE}");
+                    return None;
+                }
+            }
+        }
+        if opts.json && !opts.only_check {
+            eprintln!("borg update: --json goes with --check\n{USAGE}");
+            return None;
+        }
+        Some(opts)
+    }
+
+    fn report_check(&self, c: &Checked, now: i64) -> i32 {
+        if !self.quiet {
+            report(c, now, self.json);
+        }
+        match (&c.error, c.latest.as_deref()) {
+            (Some(_), _) | (_, None) => 1,
+            (None, Some(l)) if newer(l, VERSION) => EXIT_NEWER,
+            _ => 0,
+        }
+    }
+}
+
 /// `borg update [--check] [--quiet] [--json]`; returns the exit code: 0 current (or installed),
 /// `EXIT_NEWER` when `--check` finds a newer release, 1 when the check or the install failed, 2 usage.
 pub fn main(args: &[&str]) -> i32 {
-    let (mut only_check, mut quiet, mut json) = (false, false, false);
-    for a in args {
-        match *a {
-            "--check" => only_check = true,
-            "--quiet" => quiet = true,
-            "--json" => json = true,
-            _ => {
-                eprintln!("{USAGE}");
-                return 2;
-            }
-        }
-    }
-    if json && !only_check {
-        eprintln!("borg update: --json goes with --check\n{USAGE}");
-        return 2;
+    let Some(opts) = Options::parse(args) else { return 2 };
+    if !opts.only_check
+        && let Err(e) = crate::evolution::load()
+    {
+        eprintln!("borg update: {e}");
+        return 1;
     }
     let now = learn::now_ms();
     let c = match check() {
         Ok(c) => c,
         Err(e) => {
-            if !quiet {
+            if !opts.quiet {
                 eprintln!("borg update: {e}");
             }
             return 1;
         }
     };
-    if only_check {
-        if !quiet {
-            report(&c, now, json);
-        }
-        return match (&c.error, c.latest.as_deref()) {
-            (Some(_), _) | (_, None) => 1,
-            (None, Some(l)) if newer(l, VERSION) => EXIT_NEWER,
-            _ => 0,
-        };
-    }
+    if opts.only_check { opts.report_check(&c, now) } else { install_release(&c) }
+}
+
+fn install_release(c: &Checked) -> i32 {
     if let Some(e) = &c.error {
         eprintln!("borg update: the release check failed: {e}");
         return 1;

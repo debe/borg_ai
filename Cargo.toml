@@ -23,6 +23,10 @@ thiserror = "2"
 # Benches only (`cargo bench`): no plots, no rayon; criterion's own statistics and its CLI.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
+[workspace.lints.rust]
+# Opt-in test binaries only: deterministic publication / syscall barriers for delegated jobs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(borg_scheduler_test)"] }
+
 # Every `unsafe` block names the invariant it relies on (`// SAFETY:`), and every `unsafe fn` its contract.
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"

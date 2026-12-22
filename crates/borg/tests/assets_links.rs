@@ -43,9 +43,9 @@ fn the_adapters_at_their_old_paths_are_the_shipped_ones() {
 }
 
 #[test]
-fn the_skill_at_its_old_path_is_the_shipped_one() {
+fn the_linked_skill_uses_the_canonical_templates() {
     assert_link("skills/borg", "assets/skills/borg");
-    for (rel, shipped) in FILES {
-        assert_same(&format!("skills/borg/{rel}"), &format!("assets/skills/borg/{rel}"), shipped);
+    for (rel, source) in FILES {
+        assert_same(&format!("skills/borg/{rel}"), &format!("assets/skills/borg/{rel}"), source);
     }
 }
