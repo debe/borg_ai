@@ -119,7 +119,18 @@ fn assert_guidance(files: &BTreeMap<&str, &str>, features: Features) {
     for (enabled, terms) in [
         (features.messaging, &["borg tell", "borg handoff", "borg pause", "borg ask", "borg inbox", "--role steer"][..]),
         (features.learning, &["borg vectors", "borg learn", "borg correct", "borg assimilate", "BORG_REGRESS=learn", "BORG_PREDICT_MODEL", "BORG_SELECT"][..]),
-        (features.scheduling, &["borg schedule run", "borg schedule resize", "borg schedule status", "BORG_SCHEDULE_CPU", "BORG_SCHEDULE_MEMORY_MIB", "--no-daemon", "Schedule ready work"][..]),
+        (
+            features.scheduling,
+            &[
+                "borg schedule run",
+                "borg schedule resize",
+                "borg schedule status",
+                "BORG_SCHEDULE_CPU",
+                "BORG_SCHEDULE_MEMORY_MIB",
+                "--no-daemon",
+                "Schedule ready work",
+            ][..],
+        ),
     ] {
         for term in terms {
             assert_eq!(files.values().any(|text| text.contains(term)), enabled, "{features}: {term}");
