@@ -43,6 +43,23 @@ fn ok(root: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into()
 }
 
+/// Asking how a command works never runs it: `serve --help` once started a second daemon on the store.
+#[test]
+fn every_command_answers_help_with_its_usage_and_runs_nothing() {
+    let root = tmp("command-help");
+    let help = ok(&root, &["--help"]);
+    let commands: std::collections::BTreeSet<&str> = help.lines().filter_map(|l| l.strip_prefix("  ")?.split_whitespace().next()).collect();
+    assert!(commands.contains("serve") && commands.contains("revoke"), "{help}");
+    for command in commands {
+        for flag in ["--help", "-h"] {
+            let out = ok(&root, &[command, flag]);
+            assert!(out.starts_with(&format!("usage: borg mesh {command}")), "{command} {flag} prints its usage:\n{out}");
+        }
+    }
+    assert!(!root.join("base").exists() && !root.join("home").exists(), "no command wrote a store");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Liveness only: bounds a hung `serve`; every wait on it ends on what it does.
 const LIVENESS: Duration = Duration::from_secs(60);
 

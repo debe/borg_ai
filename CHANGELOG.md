@@ -30,6 +30,8 @@ upgrade reload running harnesses. Nothing else to do: messaging and learning sta
 
 - In an opencode session Borg has no record of, `borg top` and `borg inbox` acknowledged your messages and
   `borg tell` sent as you. They now acknowledge nothing, and sending needs `--from <session>`.
+- `borg mesh <command> --help` prints the command's usage. It used to run the command: `serve --help`
+  started a second sync daemon.
 - When git refuses a reasoning note, Borg reports git's reason instead of sometimes "Broken pipe".
 
 ## 0.16.1 (2026-12-18)

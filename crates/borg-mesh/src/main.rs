@@ -552,6 +552,18 @@ fn help() -> String {
     out
 }
 
+/// `borg mesh <command> … --help` (or `-h`): that command's rows of `HELP`, so asking how a command
+/// works never runs it; the whole help for a command `HELP` does not list. None when no argument asks.
+fn command_help(args: &[String]) -> Option<String> {
+    let (name, rest) = args.split_first()?;
+    if !rest.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        return None;
+    }
+    let rows = HELP.iter().flat_map(|(_, rows)| *rows).filter(|(cmd, _)| cmd.split(' ').next() == Some(name));
+    let usage: String = rows.map(|(cmd, what)| format!("usage: borg mesh {cmd}\n  {what}\n")).collect();
+    Some(if usage.is_empty() { help() } else { usage })
+}
+
 fn main() {
     // A daemon about to run this borg-mesh in its process asks first (borg reexec.rs `restart`).
     if reexec::probed() {
@@ -560,6 +572,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), None | Some("help" | "-h" | "--help")) {
         print!("{}", help());
+        return;
+    }
+    if let Some(usage) = command_help(&args) {
+        print!("{usage}");
         return;
     }
     if matches!(args.first().map(String::as_str), Some("-V" | "--version")) {
