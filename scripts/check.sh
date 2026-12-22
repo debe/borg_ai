@@ -2,8 +2,8 @@
 # Release checks: shell scripts portable to macOS (scripts/portable.sh), formatting, lints, the workspace
 # tests, the vectors build's tests and, when node 23.6+ or bun is installed, every adapter test file (the
 # omp and opencode adapters', opencode's TUI plugin's, the shared fold's and the adapter harnesses'
-# conformance suite), then a publish dry run of every crate (needs the network). Stops at the first
-# failure.
+# conformance suite), then a publish dry run of every crate (needs the network). Stops at the first step
+# that fails; a step of cargo tests runs every suite first, so one CI run names all its failures.
 #
 # usage: scripts/check.sh
 set -euo pipefail
@@ -45,7 +45,7 @@ cargo clippy -p borg-ai --all-targets --no-default-features -- -D warnings
 step "cargo test --workspace"
 cargo test --workspace --no-run
 sync
-cargo test --workspace
+cargo test --workspace --no-fail-fast
 
 step "harness architecture gates (scripts/arch.sh; rows of a missing tool are skipped)"
 scripts/arch.sh
@@ -55,7 +55,7 @@ scripts/arch.sh
 step "cargo test -p borg-ai --no-default-features (lib, cli_surface)"
 cargo test -p borg-ai --no-default-features --lib --test cli_surface --no-run
 sync
-cargo test -p borg-ai --no-default-features --lib --test cli_surface
+cargo test -p borg-ai --no-default-features --lib --test cli_surface --no-fail-fast
 
 # The adapter contract tests drive the borg just built, wherever cargo puts it (the conformance suite
 # fails without one). They are TypeScript run directly by `node --test` (Node 23.6+ strips types by

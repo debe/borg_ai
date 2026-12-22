@@ -77,18 +77,20 @@ mod tests {
         let sandbox = sandbox.canonicalize().unwrap();
         fs::create_dir(sandbox.join(".git")).unwrap();
         let root = sandbox.join("tree");
-        let git = sandbox.join(std::ffi::OsStr::from_bytes(b"repo-\xff"));
-        let common = sandbox.join(std::ffi::OsStr::from_bytes(b"common-\xfe"));
+        // macOS refuses a file name that is not UTF-8.
+        let (repo_end, common_end): (&[u8], &[u8]) = if cfg!(target_os = "linux") { (b"\xff", b"\xfe") } else { (b"r", b"c") };
+        let git = sandbox.join(std::ffi::OsStr::from_bytes(&[b"repo-", repo_end].concat()));
+        let common = sandbox.join(std::ffi::OsStr::from_bytes(&[b"common-", common_end].concat()));
         for dir in [&root, &git, &common] {
             fs::create_dir(dir).unwrap();
         }
         let gitfile = sandbox.join("gitfile");
         let commonfile = git.join("commondir");
         std::os::unix::fs::symlink(&gitfile, root.join(".git")).unwrap();
-        let valid_git = b"gitdir: ../repo-\xff\r\n";
-        let valid_common = b"../common-\xfe\n";
-        fs::write(&gitfile, valid_git).unwrap();
-        fs::write(&commonfile, valid_common).unwrap();
+        let valid_git = [b"gitdir: ../repo-", repo_end, b"\r\n"].concat();
+        let valid_common = [b"../common-", common_end, b"\n"].concat();
+        fs::write(&gitfile, &valid_git).unwrap();
+        fs::write(&commonfile, &valid_common).unwrap();
         let expected = Some((root.clone(), common));
         assert_eq!(git_dirs(&root), expected);
 
