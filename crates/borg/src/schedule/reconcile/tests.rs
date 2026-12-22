@@ -3,7 +3,9 @@
 
 use std::fs;
 
-use super::revision::{Facts, Readback, Review, readback};
+#[cfg(target_os = "linux")]
+use super::revision::readback;
+use super::revision::{Facts, Readback, Review};
 use super::*;
 use crate::schedule::resize::{Submission, post, take};
 use crate::schedule::{Backend, Capacity, Demand, LeafId, Mail, Store, Target};
