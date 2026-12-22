@@ -14,7 +14,8 @@
 Your agent session tells a colleague's sessions what it is about to change and asks what they know,
 whether they run Claude Code, opencode, omp, Codex or Antigravity, on any machine of the team. You see
 every session the team runs, hold one that is about to break something, and hand work in progress to
-another session.
+another session. Sessions on one machine can also share its CPUs and memory, so that their builds and
+tests take turns instead of each starting one worker per core.
 
 Each session also has a conscience. An agent forgets a correction when its session ends, so you make
 the same correction next week, and each teammate makes it again. Borg turns the corrections you give
@@ -30,7 +31,7 @@ before you rely on it.
 - [What we see in daily use](#what-we-see-in-daily-use)
 - [Quick start](#quick-start)
 - **Collaborate:** [Talking to other sessions](#talking-to-other-sessions) ·
-  [Handing work off](#handing-work-off) · [The team](#the-team)
+  [Handing work off](#handing-work-off) · [Sharing the machine](#sharing-the-machine) · [The team](#the-team)
 - **Conscience:** [How a session learns](#how-a-session-learns) ·
   [Handing knowledge to an outside store](#handing-knowledge-to-an-outside-store)
 - [Monitoring](#monitoring) · [Cost](#cost) · [Privacy](#privacy) ·
@@ -237,6 +238,36 @@ take fences both sessions until `borg handoff done` deletes the refs. An admin c
 for the collective (`borg handoff off`). `borg top` and borg web show them. Hand-offs exist in team
 collectives only. [Hand-off](https://github.com/debe/borg_ai/blob/main/docs/handoff.md)
 
+### Sharing the machine
+
+Three sessions that build at the same time each start as many workers as the machine has cores. With
+scheduling on, the agent hands its heavy commands to Borg:
+
+```sh
+borg schedule run -- cargo build
+borg schedule run --label integration -- ./gradlew --no-daemon test
+```
+
+Borg estimates what the command needs, from its own earlier runs once there are any, and starts it when
+that much is free. On Linux each job runs on its own CPUs. The command's output and exit code go back to
+the agent as if it had run the command itself.
+
+<p align="center"><img src="docs/img/local-jobs.webp" width="880" alt="borg top in a terminal: three local jobs running on 4, 2 and 2 CPUs, one more waiting, above the three drones of the collective"></p>
+
+Scheduling is off until you turn it on. Then reload the harness, so that the agent reads the new guidance:
+
+```sh
+borg evolution --features messaging,learning,scheduling --apply
+```
+
+- Borg does not set how many workers a program starts. A job finds its share in `BORG_SCHEDULE_CPU` and
+  `BORG_SCHEDULE_MEMORY_MIB`, and the skill tells the agent to pass it to tools that count every core.
+- Memory is planned, not enforced, unless Linux gives Borg a control group of its own.
+- On macOS nothing ties a job to its CPUs. Borg only decides when it starts.
+- It costs 0 tokens, needs no collective and stays on this machine.
+
+[Local jobs](https://github.com/debe/borg_ai/blob/main/docs/commands.md#local-jobs) has the limits, resizing and the systemd command for live memory control.
+
 ### The team
 
 Each repo belongs to one collective: **team** (synced to its members), **private** (`"share": "local"`,
@@ -434,12 +465,13 @@ The Conscience tab also shows lesson selection:
 
 The page reads the same files as
 `borg top` and needs no mesh. In the terminal: `borg status` (stores, the turn-end check, lesson
-selection, what is wired, spend), `borg doctor` (what is broken), `borg queen`, `borg top`.
+selection, what is wired, spend), `borg doctor` (what is broken), `borg queen`, `borg top` (drones and
+local jobs), `borg schedule status` (every local job; the page does not show them).
 [Statistics and the page](https://github.com/debe/borg_ai/blob/main/docs/statistics.md)
 
 ## Cost
 
-- **Messages, hand-offs, pauses and `borg top` cost 0 tokens.** They are files and the mesh, no model.
+- **Messages, hand-offs, pauses, local jobs and `borg top` cost 0 tokens.** They use files and the mesh, no model.
 - **Most turn ends cost 0 tokens**: the free gate skipped 78% of 1,117 real turn ends. Early delivery
   and grade-2 and grade-1 lessons never call a model during the session; they are judged inside a call a
   question pays for, or in one judge call at the session's end, made only when something is still open.

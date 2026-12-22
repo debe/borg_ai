@@ -3,6 +3,32 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.17.0 (unreleased)
+
+Sessions on one machine can share its CPUs and memory, and you choose what Borg automates. After the
+upgrade reload running harnesses. Nothing else to do: messaging and learning stay on, scheduling is off.
+
+### Added
+
+- `borg schedule run -- <command>` queues a heavy command, starts it when its estimated CPUs and memory
+  are free and returns its exit code. On Linux each job runs on its own CPUs. `estimate`, `status` and
+  `resize` go with it, and `borg top` shows the jobs.
+  [Local jobs](https://github.com/debe/borg_ai/blob/main/docs/commands.md#local-jobs)
+- `borg evolution --features messaging,learning,scheduling --apply` selects what Borg automates, and
+  `--max-cpu` and `--max-memory-mib` limit the local jobs. Setup and install take the same flags, and the
+  skill describes only what is on. [Setup](https://github.com/debe/borg_ai/blob/main/docs/commands.md#setup)
+
+### Changed
+
+- `borg handoff --to` only warns when no clone of the repo is known at the recipient. It still refuses
+  when none of their machines was seen in the last day on a borg that takes hand-offs.
+- Dependencies are updated. This clears 13 published advisories.
+
+### Fixed
+
+- In an opencode session Borg has no record of, `borg top` and `borg inbox` acknowledged your messages and
+  `borg tell` sent as you. They now acknowledge nothing, and sending needs `--from <session>`.
+
 ## 0.16.1 (2026-12-18)
 
 Borg restores baseline lesson ordering for both foreground and background turn-end checks.
