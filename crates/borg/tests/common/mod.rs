@@ -55,6 +55,13 @@ pub fn setup(name: &str) -> PathBuf {
     root
 }
 
+/// An archived ranking that puts `setup`'s oldest generic lesson first when it matches the work.
+pub fn g0_first() -> borg::rank::RankModel {
+    let mut m = borg::rank::RankModel { lessons: [("G0".into(), 20.0)].into(), ..borg::rank::RankModel::prior() };
+    m.hash = m.content_hash();
+    m
+}
+
 /// Replaces `setup`'s fake `claude` with one that blocks: it reads and saves its prompt as the plain
 /// fake does (from stdin), writes `started`, and answers only once `release` exists in `root` (or `root`
 /// is gone), with `answer.json` when there is one. A detached check's model call stays open until the

@@ -245,7 +245,7 @@ pub fn Overview() -> impl IntoView {
             // The list order's headline, linked to its section on the Conscience tab.
             <a class="tile-link" href="#conscience/list-order">
                 <Tile label="List order" value=Signal::derive(move || list_order().0) sub=Signal::derive(move || list_order().1)
-                    help="The order each check fills its list of lessons in: the collective's learned order, with its changes to the work per check against today's order on the same checks, or today's order (word match × weight × trust) and why. Click for the charts. (raw: /api/ranking ranking, view value)"
+                    help="When the budget cuts a list, Baseline takes the word and vector shortlist, other matches by relevance × weight × trust, then newest lessons, with random draws beyond the cut. Click for historical comparisons. (raw: /api/ranking ranking_refused, view since_ms)"
                     color="var(--r-learned)" />
             </a>
             <Tile label="Cost" value=Signal::derive(move || usd(t().usd))

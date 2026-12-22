@@ -242,10 +242,6 @@ fn learn_store(home: &std::path::Path, session: Option<&str>) -> Option<(usize, 
     if borg::outcome::path_beside(&store).exists() {
         let _ = borg::select::summary::refit(&store);
     }
-    // The store's ranking (rank.rs `refresh`), from its pool log and the verdicts beside it, likewise
-    // never in a hook, which reads the model saved here.
-    learning_phase()?;
-    borg::rank::refresh(home);
     Some(got)
 }
 

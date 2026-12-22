@@ -379,10 +379,9 @@ pub struct Outcome {
     pub rel: Vec<f64>,
     /// An early delivery's record (Slice R1): per lesson (aligned with `lessons`), its ranking features at
     /// the delivery (rank.rs `features`, by position in `rank::NAMES`' order, 4 decimals; hook.rs
-    /// `early_features`), beside its propensity `p`, so the early channel's order can be learned as the
-    /// pool's is; null for a lesson with none (a standing lesson, which no score ranks). Its `q` is 0: a
-    /// hook reads no outcome log, and the early channel's fit rebuilds q from this log at the record's ms
-    /// (pools.rs `before`, the log is append-only). Empty in other records and before R1. Protocol: a list
+    /// `early_features`), beside its propensity `p`, for offline analysis; null for a lesson with none
+    /// (a standing lesson, which no score ranks). Its `q` is 0: the hook does not read verdicts for these
+    /// features. Empty in other records and before R1. Protocol: a list
     /// of any length, never a fixed array, so a record written under another `rank::K` still reads (a
     /// reader takes the first min(len, K) by position; `NAMES` only grows at its end). Local: `share`
     /// copies it not.

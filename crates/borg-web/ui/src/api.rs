@@ -950,15 +950,10 @@ pub struct Selection {
     pub misses: Option<Misses>,
 }
 
-/// A store's ranking (borg top.rs `Ranking`): the order its pools fill in, what it was fit on, how far it
-/// moved the pools from today's order, and its value against today's once measured.
+/// Archived fit and all-time counts of historical learned orders (borg top.rs `Ranking`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ranking {
-    /// Whether the pools fill in the learned order (borg rank.rs `RankModel::in_use`); else why today's
-    /// does (borg top.rs `today_because`: no change label yet, a failed fit, or measured worse), and
-    /// whether that is a revert.
-    pub learned: bool,
-    pub because: Option<String>,
+    /// The flag saved with the fit, not a routing decision.
     pub reverted: bool,
     pub half_life: Option<f64>,
     pub moved: f64,
@@ -974,8 +969,7 @@ pub struct Ranking {
     pub at_ms: f64,
     pub checks: f64,
     pub differs: f64,
-    /// The orders that filled the pools against today's since a learned one first did: logged − today
-    /// in changes per check (`n` the checks), measured at the refit.
+    /// Logged − baseline in changes per check (`n` checks), as saved with the model.
     pub value: Option<Estimate>,
 }
 
@@ -1151,8 +1145,6 @@ pub fn parse_select(v: &Value) -> Selection {
 fn ranking(r: &Value) -> Option<Ranking> {
     r.as_object()?;
     Some(Ranking {
-        learned: r["learned"].as_bool().unwrap_or(false),
-        because: r["because"].as_str().map(str::to_string),
         reverted: r["reverted"].as_bool().unwrap_or(false),
         half_life: r["half_life"].as_f64(),
         moved: f(&r["moved"]),
@@ -1181,9 +1173,8 @@ fn band(v: &Value) -> Band {
     Band { mean: f(&v["mean"]), lo: f(&v["lo"]), hi: f(&v["hi"]) }
 }
 
-/// The learned order's live value (borg rank_ope.rs `monitor`): logged − today in changes per check over
-/// the checks a learned order filled in the newest sessions the fit reads, with its 95% interval; today's
-/// own mean changes per check on those checks, and how many checks, sessions and differing sessions.
+/// Logged − baseline for learned-order checks in the newest 256 sessions (borg `rank_ope.rs`
+/// `monitor_from`), its 95% interval, the baseline estimate on the same checks and their counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OrderValue {
     pub gain: Band,
@@ -1193,7 +1184,7 @@ pub struct OrderValue {
     pub differed: f64,
 }
 
-/// The running sum of logged − today since a learned order first filled a list: after `n` checks, `v`
+/// The running sum of logged − baseline since a learned order first filled a list: after `n` checks, `v`
 /// and its 95% session-bootstrap interval.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cumulative {
@@ -1205,7 +1196,7 @@ pub struct Cumulative {
 }
 
 /// One UTC week of the whole pool log: its checks and sessions, those a learned order filled, and the
-/// value per check of the order that filled them (`used`) and of today's (`today`, the same checks).
+/// value per check of the order that filled them (`used`) and of baseline (`today`, the same checks).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Week {
     pub start_ms: f64,
@@ -1217,7 +1208,7 @@ pub struct Week {
 }
 
 /// One ranking factor (borg rank.rs `NAMES`): the change in ln(priority per token) a typical step in it
-/// (`step`) causes in today's order and in the learned one, and the learned effect's standard deviation.
+/// (`step`) causes in baseline order and in the archived model, and the learned effect's standard deviation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Factor {
     pub name: String,
@@ -1227,7 +1218,7 @@ pub struct Factor {
     pub step: f64,
 }
 
-/// One lesson of a pool check: its 0-based place in today's order and in the order that filled, its
+/// One lesson of a pool check: its 0-based place in baseline order and in the order that filled, its
 /// tokens, how it was shown (borg pools.rs role: 0 not, 1 the list, 2 and 3 a random draw past it) and
 /// graded, whether it changed the work, and whether each order's list (the budget filled) holds it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1243,7 +1234,7 @@ pub struct PoolMember {
     pub in_learned: bool,
 }
 
-/// A pool check a learned order filled: its token budget, whether its list differs from today's, and
+/// A pool check a learned order filled: its token budget, whether its list differs from baseline, and
 /// its lessons.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PoolCheck {
@@ -1547,23 +1538,21 @@ pub fn provide() -> Data {
 mod tests {
     use super::*;
 
-    /// The ranking as borg top.rs serialises it (`Ranking`: `because` a reason or null, `value` an
-    /// estimate or null), and none for null (no model).
+    /// The archive's fit, optional saved estimate and refusal reason survive parsing.
     #[test]
     fn the_ranking_view_reads_the_ranking() {
-        let v = serde_json::json!({"collective": "team", "ranking": {"learned": true, "because": null, "reverted": false, "half_life": 8, "moved": 2, "features": 8,
+        let v = serde_json::json!({"collective": "team", "ranking": {"learned": false, "because": "learned ranking retired", "reverted": false, "half_life": 8, "moved": 2, "features": 8,
             "sessions": 54, "shown": 44842, "rows": 10575, "positives": 485, "converged": true, "at_ms": 1797238759716_i64, "checks": 40, "differs": 10,
             "value": {"name": "logged − today", "unit": "changes per check", "mean": 0.3, "lo": 0.02, "hi": 0.6, "n": 40}}, "view": null});
         let r = parse_ranking(&v).ranking.unwrap_or_default();
-        assert_eq!((r.learned, r.because.clone(), r.half_life, r.moved, r.checks, r.differs), (true, None, Some(8.0), 2.0, 40.0, 10.0));
+        assert_eq!((r.reverted, r.half_life, r.moved, r.features, r.checks, r.differs), (false, Some(8.0), 2.0, 8.0, 40.0, 10.0));
         assert_eq!((r.shown, r.rows, r.converged, r.at_ms), (44842.0, 10575.0, true, 1_797_238_759_716.0));
-        assert_eq!(r.value.map(|e| (e.mean, e.lo, e.hi)), Some((0.3, 0.02, 0.6)));
-        let why = "the learned order measured worse: -0.30 [-0.60, -0.02] changes per check over 40 checks; today's holds while that evidence stays in the newest 256 sessions";
-        let today = serde_json::json!({"ranking": {"learned": false, "because": why, "reverted": true, "half_life": null, "value": null}});
-        let r = parse_ranking(&today).ranking.unwrap_or_default();
-        assert_eq!((r.learned, r.because.as_deref(), r.reverted, r.half_life, r.value), (false, Some(why), true, None, None));
+        assert_eq!(r.value.map(|e| (e.mean, e.lo, e.hi, e.n)), Some((0.3, 0.02, 0.6, 40.0)));
+        let saved = serde_json::json!({"ranking": {"reverted": true, "half_life": null, "value": null}});
+        let r = parse_ranking(&saved).ranking.unwrap_or_default();
+        assert_eq!((r.reverted, r.half_life, r.value), (true, None, None));
         assert_eq!(parse_ranking(&serde_json::json!({"ranking": null, "view": {}})).ranking, None);
-        // A model file the hooks refuse: no ranking, and why (as /api/select's `ranking_refused`).
+        // An unreadable archive: no ranking, and why (as /api/select's `ranking_refused`).
         let why = "/s/ranking.json: version 2 (this binary reads 1)";
         let refused = parse_ranking(&serde_json::json!({"ranking": null, "ranking_refused": why, "view": {}}));
         assert_eq!((refused.ranking, refused.ranking_refused.as_deref()), (None, Some(why)));

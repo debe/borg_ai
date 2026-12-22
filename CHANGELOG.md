@@ -3,6 +3,28 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.16.1 (2026-12-18)
+
+Borg restores baseline lesson ordering for both foreground and background turn-end checks.
+
+### Changed
+
+- When the list is too long, Borg starts with the word and vector shortlist, then considers other
+  matches and the newest remaining lessons. Random sampling still explores beyond the cut.
+- `borg status` and `borg web` distinguish the current order from historical estimates. The Conscience
+  tab can compare past lists even without a saved model.
+
+### Removed
+
+- `borg learn` no longer fits a ranking at session end. Saved rankings no longer affect checks.
+  The separate policy that decides which graded lessons to deliver still learns.
+  [Details](https://github.com/debe/borg_ai/blob/main/docs/learning.md#ranking-the-pool)
+
+### Fixed
+
+- `borg debug ope --store DIR --fit-before MS` trains only on checks and verdicts recorded strictly
+  before the cutoff. Later verdicts still count when scoring held-out checks.
+
 ## 0.16.0 (2026-12-17)
 
 ### Added

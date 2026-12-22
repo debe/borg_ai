@@ -36,6 +36,7 @@ it fetches the views that changed. It reads the same files as `borg top`, so it 
 | `/api/messages?c=&limit=` | Messages between sessions from the last 7 days, newest first: sender, recipient (`to_kind`: `all`, `engineer` or `session`), text, how many sessions here were shown it, and the unread total. Each row also carries `unread` (the running sessions here it still waits for, a broadcast possibly several; the rows sum to the total), `from_key` and `to_key` (`<session>@<node>`, or `engineer` for any engineer address), `conversation` (the broadcast address, or both keys sorted, so A→B and B→A share one), `mine` (sent from this node), `status` (`broadcast`, `engineer`, `read`, `unread`, `missed` or `elsewhere`) and each end's `*_repo`, `*_engineer` and `*_state` as `borg top` lists the drone, empty when it lists none |
 | `POST /api/messages/seen?c=` | The Messages view showed the engineer these messages (a JSON body, `{"ids": [...]}`, at most 2000): those to the engineer are acknowledged as the engineer of the directory `borg web` started in, as `borg inbox` does; any other id is ignored. 415 without a JSON body, so another site's page cannot call it (a JSON body needs a CORS preflight, which the server never answers) |
 | `/api/select?c=` | Lesson selection ([Which lessons are asked](delivery.md#which-lessons-are-asked)), from the store's selection summary: the `policy` of this process, the `default` (`learned`) and the `source` (`reverted` once the monitor put the fixed rule back), the `gate` (the quality the learned policy may still risk below the fixed rule, not money; 0 under the fixed rule) and its two parts, the `allowance` the fixed rule's value accrued and the `ledger`'s 5% quantile (a gate of 0 with a positive allowance is spent, not a cold start), the `fit`, `checks` and `sessions` folded, `deviations` from the fixed rule (routes only), `fallbacks` (per `reason` a learned decision took the fixed rule instead, `lock_busy`, `lock_failed` and `unrecorded`, the graded checks it did of those folded), `spend` per source (`stop`, `live`: calls, extra rounds, dollars), the engineer's `budget` (`{tokens, spent, price}`, `null` unless one is set), `effects` with 95% intervals, the forgetting `half_life`, label health (`labels`: the judged share per route (a verdict: changed, ignored or not arisen), the shares of the judge's answers from judge version 3 (0.7.5) on, each apply's latest, that were `unclear` (also per route: `unclear, asked`, `unclear, free`, `unclear, placebo`), `not arisen` and `consequence remains`; an older `unclear` also held a remaining consequence and is in none of them, and an apply the judge never answered is in the judged share, not here; the placebo rate; the free row leaves out applies of a lesson the session already had or had waiting in its queue, which delivery drops as given before or queued twice, while a question of one is delivered and judged as any other), the `declaration`'s effect on the judge, the fitted `delivery` rates (`free_stop`, `free_live` and `ask_live` weigh a route's value: `ask_live` a live question's of a check with a 3, `free_live` a hand-over's and a live question's of a check without one; `later` and `wait` are only shown), the monitor's `evaluation` (its `mean` and upper bound `ucb` over its `sessions`, and the weights' health over the labelled applies that can move the estimate, on a route with at least 5 labels: labelled `units`, `ess`, `max_weight` against the mean, `truncated`), the `measurement` for the learned policy (`placebos` drawn; `judged`, those with a verdict that says something; `withheld`, those the learned policy withheld from a delivery; `psi`, the mean chance of being withheld (`pw`) over the applies with one; `arisen`, the withheld placebos that could also have been delivered whose point arose, and `arisen_needed`, the withholding readout's due at 93; `placebos_needed`, display only; `tail_shown` and `tail_applied`), `pool` yield by fill position, `latency` per harness (the blocking stop calls' `p50_ms` and `p95_ms` against the harness's `budget_ms`, `over`: failed calls, `last_ms`: the newest call's time, since 0.7.7 a check blocks only under `BORG_ASYNC=off`), and `judge`, the judge's effective length per model ([Session end](delivery.md)): the session-end budget `chars`, whether it is still the `start`, the `line` a step must reach, per prompt-size `steps` (`upto` characters) the lessons `sent` and `answered` with their 95% Wilson interval `lo`–`hi` and `decision` (`reference`, `below`, `holds`, `fails`, `open`), the step it `explore`s and the chance `psi`. A section not measured yet is empty or `null` |
+| `/api/ranking?c=` | [Historical comparison](learning.md#ranking-the-pool) from the pool log (`view`) and the same archive metadata as `/api/select`'s `selection.ranking`. A readable `ranking` has `learned: false`, `because: "learned ranking retired"`, the saved `reverted` flag and any estimate at fit time (`ranking.value`). Without a readable archive `ranking` is null, `ranking_refused` explains a refusal and `view.factors` is empty. The log still supplies `view.value` (learned-order checks in the newest 256 sessions), `cumulative`, `weeks`, `checks` and `lessons`. `today` means baseline |
 | `/api/learning?c=` | Whether learning works, per week: lessons written per source, the asked→changed and repeat-veto counts; each section with its `scope` (`team` or `this machine`); `weeks` run to the current one (`partial_week`), and series history cannot derive are `null` before `live_from` |
 | `/api/memory?c=&absorbed=` | The `borg memory export --json` document (`{"schema": 1, "collective", "lessons"}`, [Memory](learning.md)); `absorbed=true` keeps only absorbed lessons |
 | `/api/update?c=` | borg itself: this borg (`borg`), its mesh `protocol`, whether the release check is on (`check`), the last check's `latest`, `checked_ms` and `error` (`null` before the first), `update` (a newer release exists and the check is on), and `members`: each member the mesh last heard from with its `key`, `engineer` (when known), `name` (the engineer, else `peer <short key>`), `host` (its hostname, else its short key), `borg` (`null`: older than 0.7, it sent no version), the `protocol` its last session agreed on (or the one it speaks when nothing syncs with it), `ms`, `syncs` (`false`: nothing syncs with it) and `note` (what it misses on an older protocol, or why nothing syncs; `null` on this node's footing). No members without the store's `mesh/` ([Versions on the mesh](team-sync.md#how-a-sync-works)) |
@@ -126,43 +127,48 @@ cube with a light for each lesson:
 
 **The Conscience tab** answers a developer's questions top-down. Every card names its question, its
 unit and how to read it; hover a tile, a heading's ⓘ, a bar or a legend row for what the number means
-and its raw names. Headline tiles show the last 7 days, with the change against the 7 before;
-lifetime values are in the hover text.
+and its raw names. Activity tiles show the last 7 days, with the change against the 7 before;
+lifetime values are in the hover text. **List order** on Overview opens the historical comparison.
 
 1. *Is the conscience working?* Turn ends seen, the share that passed free and why (no edits, nothing
    matched well enough, no lessons), paid checks with their cost, failures and average time, and the
    lessons read per check. Per day, what happened at each turn end (passed free, checked with nothing
    to ask, asked with the next prompt, asked in an extra round, check dropped), and the checks that did
    not finish, by reason.
-2. *Did the agent act on what borg said?* Of judged lesson deliveries (per lesson, from `/api/lessons`
+2. *How the list is ordered.* Baseline order is independent of any archived fit. The historical
+   estimates compare logged and baseline orders on the same checks. No estimate in the newest 256
+   sessions does not erase older checks or their cumulative estimate.
+3. *Did the agent act on what borg said?* Of judged lesson deliveries (per lesson, from `/api/lessons`
    usage), the share acted on, not acted on and corrected anyway, with the verdict coverage and the
    share about a situation that never came up; the acted-on rate per delivery path (verdict events,
    which can cover several lessons each); how lessons reached agents (asked in an extra round, asked with
    the next prompt, side note, up front); the lessons said and still corrected.
-3. *What does it cost?* Checking spend and cost per lesson that landed (7 days), spend per session and
+4. *What does it cost?* Checking spend and cost per lesson that landed (7 days), spend per session and
    where it goes (blocking or detached), and live mode's history (removed in 0.7.6) in one line.
-4. *Which lessons matter?* One table per lesson: asked, passed along, outcome per session (acted on, not
+5. *Which lessons matter?* One table per lesson: asked, passed along, outcome per session (acted on, not
    acted on, corrected anyway) and the rate from 5 judged sessions on; sorted by asked, acted on, rarely
    acted on (candidates to reword or retire) or best rate. Click a lesson to open it.
-5. *How lessons are picked, and is the learned policy safe?* Who picks the questions (fixed rule or
+6. *How lessons are picked, and is the learned policy safe?* Who picks the questions (fixed rule or
    learned policy), the safety brake (the monitor: no harm while its upper bound stays above 0), the
    safety budget left (the gate: allowance plus the ledger's 5% quantile), how often the learned policy
    differed from the fixed rule; what makes a lesson land (the model's effects in percentage points for a
    grade-2 lesson); the question-count experiment (draws, vetoes, progress to its pre-registered readout,
    the placebo controls); whether deliveries arrived per path; where useful lessons sit in the ranked
    list, past the budget, and why relevant lessons ranked low.
-6. *Diagnostics for the author* (folded): raw coefficients, spreads and fit facts, verdict coverage per
+7. *Diagnostics for the author* (folded): raw coefficients, spreads and fit facts, verdict coverage per
    route, the judge's answers, the self-report effect, the session-end judge's length, the randomisation
    check, the safety brake's reliability and fallbacks, blocking check speed, the data for testing other
    selection rules (`borg debug ope`) and the pool log.
 
-Each section is "not measured yet", with what fills it, until it is.
+The per-check estimate is absent if no successful learned-order check in the newest 256 sessions
+left lessons outside its prefix. That is not a zero difference or a new trial waiting to start.
 
 **In the terminal.** `borg status` shows, per store, the turn-end check (`turn check`: detached or at
 the stop, the call limit now, the detached checks with their cost, failed ones and those at the limit,
 the jobs a newer stop superseded or that came after the session ended, the largest peak memory, the
 lessons shown per check and the lesson line format) and, in its selection line, the pool log: checks
-logged, its size, the exploration share and the miss causes.
+logged, its size, the exploration share and the miss causes. The separate `ranking` line starts with
+`baseline order` and reports any historical fit and saved estimate, or why the archive was refused.
 
 **The banner.** Over the tabs, the page says when borg itself has news, and only then: a newer
 release than this borg, with `borg update` to install it, and each member whose mesh protocol differs
@@ -212,7 +218,7 @@ reads `/api/update` and follows the release check and the mesh's version records
 | `queen_queued`, `queen_delivered`, `queen_answered`, `queen_skipped`, `queen_dismissed` | The queen's questions; an answer carries the time it took |
 | `queen_no`, `queen_stamp`, `queen_missed` | The queen's attention reward, shown on the Queen tab and never optimised: an escalation answered by changing course, one answered "yes, fine", and a veto or a later fix of merged work from a session the queen never escalated |
 | `assimilated` | One imported chunk of team documents and the lessons it gave |
-| `rank_fit` | `borg learn` refit the collective's ranking at a session end ([Ranking the pool](learning.md#ranking-the-pool)): `n` the rows fit, `dur_ms` the fit's time, `why` `learned` (the pools fill in its order), `reverted` (its measured value is worse, so today's order fills them) or `today` (no change label yet, or the fit failed), `text` its half-life, the features it moved, its positives and any shown rows left out for want of tokens |
+| `rank_fit` | Historical only: an automatic pool ranking fit at session end. `n` was the row count, `dur_ms` the fit time, `why` the former decision (`learned`, `reverted` or `today`), `text` the half-life, features moved, positives and rows missing token costs. `borg learn` no longer emits this event ([Ranking the pool](learning.md#ranking-the-pool)) |
 
 `<kind>_n` in the counts sums the events' `n`, for example `block_n` is the number of questions asked.
 

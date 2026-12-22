@@ -613,12 +613,10 @@ pub struct Selection {
     /// from `Selection::of`, and None before a check logged its pool.
     pub boundary: f64,
     pub misses: Option<crate::pools::Misses>,
-    /// The store's ranking (rank.rs, `ranking`): the order its pools fill in and how far it moved from
-    /// today's. Read by `selection`; None from `Selection::of`, and None while the store has no model.
+    /// The store's archived ranking, read by `selection`; None from `Selection::of` or without a
+    /// readable model file.
     pub ranking: Option<Ranking>,
-    /// Why the store's model file is refused (rank.rs `RankError`: another version, a torn file, a hash
-    /// not its content's), so the hooks fill pools in today's order; None when it reads or is missing.
-    /// `borg status` says it; the page does not read it yet, so it is serialised only when set.
+    /// Why the archive was refused (rank.rs `RankError`); None when it reads or is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ranking_refused: Option<String>,
 }
@@ -626,13 +624,10 @@ pub struct Selection {
 /// A store's ranking (rank.rs) as `borg status` and the web's Conscience tab show it (`ranking_line`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Ranking {
-    /// Whether the hooks fill the store's pools in its learned order (rank.rs `RankModel::in_use`); false:
-    /// today's order, and `because` says why.
+    /// Retained for clients: the archive never controls the order, and `because` says why.
     pub learned: bool,
-    /// Why today's order fills the pools (`because`): no change label yet, a failed fit, or the learned
-    /// order measured worse; None when the learned order is in use. `reverted`: that last reason (rank.rs
-    /// `RankModel::reverted`), whose text already holds the value.
     pub because: Option<String>,
+    /// The historical flag from the file, not a decision about the current order.
     pub reverted: bool,
     /// Its forgetting's half-life in sessions (None: none), and the features whose coefficients moved off
     /// their prior mean (`RankModel::moved`) of all (`rank::K`).
@@ -647,14 +642,12 @@ pub struct Ranking {
     pub positives: u32,
     pub converged: bool,
     pub at_ms: i64,
-    /// The pool checks a learned order filled in the whole pool log (all time, not the refit's window),
+    /// The pool checks a learned order filled in the whole pool log (all time, not the fit's window),
     /// and of them those whose prefix differed from today's (pools.rs `Misses::learned`, `moved`).
     pub checks: u64,
     pub differs: u64,
-    /// The learned orders that filled the store's pools against today's: logged − today in changes per
-    /// check with its 95% interval, over the checks a learned order filled in the newest sessions the
-    /// refit read (`sessions`; rank.rs `RankModel::value`, measured at the refit; `n` the checks); None
-    /// before a learned order filled one.
+    /// Saved logged − baseline estimate in changes per check with its 95% interval, if measured
+    /// (rank.rs `RankModel::value`; `n` the learned-filled checks in the window at fit time).
     pub value: Option<Estimate>,
 }
 
@@ -1119,9 +1112,8 @@ pub fn selection(lessons: &Path, policy: select::Policy) -> Selection {
     s
 }
 
-/// The ranking of the store at `home` (`Ranking`): its model (rank.rs `stored`), the checks a learned
-/// order filled from the pool log's fold `misses` (pools.rs `Misses`), and the value the refit measured
-/// (rank.rs `RankModel::value`; never computed here). None without a model file.
+/// The store's archived fit (rank.rs `stored`), its saved estimate and the counts of learned-filled
+/// checks from the pool log's fold `misses` (pools.rs `Misses`). None without a model file.
 ///
 /// # Errors
 ///
@@ -1132,9 +1124,9 @@ pub fn ranking(home: &Path, misses: Option<&crate::pools::Misses>) -> Result<Opt
         m.value
             .map(|v| Estimate { name: "logged − today".into(), unit: "changes per check".into(), mean: v.mean, lo: v.lo, hi: v.hi, n: u64::from(v.checks) });
     Ok(Some(Ranking {
-        learned: m.in_use(),
-        because: m.today_because().map(|t| today_because(t, value.as_ref())),
-        reverted: m.today_because() == Some(crate::rank::Today::Reverted),
+        learned: false,
+        because: Some("learned ranking retired".into()),
+        reverted: m.reverted,
         half_life: m.half_life,
         moved: m.moved(),
         features: crate::rank::K,
@@ -1150,62 +1142,43 @@ pub fn ranking(home: &Path, misses: Option<&crate::pools::Misses>) -> Result<Opt
     }))
 }
 
-/// Why a store's ranking is today's (`Ranking::because`, shown by `ranking_line` and the web's Conscience
-/// tab): no change label to fit on, a fit that failed, or the learned order measured worse (`value`, the
-/// refit's measure; rank.rs module doc states when a revert lifts).
-#[must_use]
-pub fn today_because(t: crate::rank::Today, value: Option<&Estimate>) -> String {
-    use crate::rank::Today;
-    match (t, value) {
-        (Today::NoLabel, _) => "no change label to learn from yet".into(),
-        (Today::FitFailed, _) => "the fit failed, so today's stays".into(),
-        (Today::Reverted, Some(v)) => format!(
-            "the learned order measured worse: {:+.2} [{:+.2}, {:+.2}] changes per check over {} checks; today's holds while that evidence stays in the newest {} sessions",
-            v.mean,
-            v.lo,
-            v.hi,
-            v.n,
-            crate::select::policy::FIT_SESSIONS
-        ),
-        (Today::Reverted, None) => {
-            format!("the learned order measured worse; today's holds while that evidence stays in the newest {} sessions", crate::select::policy::FIT_SESSIONS)
-        }
-    }
-}
-
-/// The store's ranking as one line (`borg status`): the order in use, and for a learned one its
-/// half-life, the features it moved, how often it changed a pool's prefix and its value against today's;
-/// for a model file the hooks refuse (`Selection::ranking_refused`), why.
+/// The current order first, then the historical fit and saved estimate or why the archive was refused.
 #[must_use]
 pub fn ranking_line(r: Option<&Ranking>, refused: Option<&str>) -> String {
+    use std::fmt::Write as _;
+
+    let mut line = String::from("baseline order");
     if let Some(why) = refused {
-        return format!("today's order (the model file is refused: {why}; the next `borg learn` writes a new one)");
+        let _ = write!(line, " · archived model refused: {why}");
+        return line;
     }
-    let Some(r) = r else {
-        return "today's order (no model yet: `borg learn` fits one once the store logs its pools)".into();
-    };
-    let fit = format!("fit on {} sessions, {} changes of {} shown lessons ({} rows fit)", r.sessions, r.positives, r.shown, r.rows);
-    let value = r.value.as_ref().map(|v| {
-        format!(
-            "learned orders against today's on their checks of the newest {} sessions: {:+.2} [{:+.2}, {:+.2}] changes per check over {} checks",
-            r.sessions, v.mean, v.lo, v.hi, v.n
-        )
-    });
-    if !r.learned {
-        let why = r.because.as_deref().unwrap_or("no learned order in use");
-        let mut parts = vec![format!("today's order: {why} · {fit}")];
-        // A revert's reason already holds the value.
-        parts.extend(value.filter(|_| !r.reverted));
-        return parts.join(" · ");
+    let Some(r) = r else { return line };
+    let _ = write!(line, " · historical fit: {} sessions, {} changes among {} shown lessons ({} rows)", r.sessions, r.positives, r.shown, r.rows);
+    if let Some(half) = r.half_life {
+        let _ = write!(line, ", half-life {half} sessions");
+    } else {
+        line.push_str(", no forgetting");
     }
-    let half = r.half_life.map_or("no forgetting".to_string(), |h| format!("half-life {h} sessions"));
-    let mut parts = vec![format!("learned ({half}, {} of {} features moved off today's) · {fit}", r.moved, r.features)];
-    parts.push(match r.checks {
-        0 => "no pool check filled by it yet".into(),
-        n => format!("filled {n} pool checks in all, prefix differed from today's in {} ({:.0}%)", r.differs, 100.0 * r.differs as f64 / n as f64),
-    });
-    parts.push(value.unwrap_or_else(|| "value against today's not measured yet (measured at the next refit after a learned order fills a pool)".into()));
-    parts.join(" · ")
+    let _ = write!(line, ", {} of {} features differed from baseline", r.moved, r.features);
+    if !r.converged {
+        line.push_str(", did not converge");
+    }
+    if r.reverted {
+        line.push_str(", marked reverted when saved");
+    }
+    if r.checks > 0 {
+        let checks = u128::from(r.checks);
+        let pct = (100 * u128::from(r.differs) + checks / 2) / checks;
+        let _ = write!(line, " · prefix differed from baseline in {} of {} historical learned-order checks ({pct}%)", r.differs, r.checks);
+    } else {
+        line.push_str(" · no learned-order checks recorded");
+    }
+    if let Some(v) = &r.value {
+        let _ = write!(line, " · historical estimate (logged − baseline): {:+.2} [{:+.2}, {:+.2}] changes per check over {} checks", v.mean, v.lo, v.hi, v.n);
+    } else {
+        line.push_str(" · no saved estimate");
+    }
+    line
 }
 
 /// `n` with its thousands grouped (`72,000`).
@@ -1864,58 +1837,57 @@ corp (team): 3 drone(s), 2 active, 1 remote
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// The ranking line: no model, today's with each reason (no change label, a failed fit, the learned
-    /// order measured worse), and a learned order with how far it moved the pools and the refit's
-    /// measured value.
+    /// The current order is independent of whether the archive exists and what it measured.
     #[test]
     fn the_ranking_line_says_which_order_fills_the_pool() {
-        use crate::rank::Today;
-        assert!(ranking_line(None, None).starts_with("today's order (no model yet"), "{}", ranking_line(None, None));
-        let today = Ranking {
-            because: Some(today_because(Today::NoLabel, None)),
+        assert_eq!(ranking_line(None, None), "baseline order");
+        assert_eq!(ranking_line(None, Some("bad hash")), "baseline order · archived model refused: bad hash");
+        let fit = Ranking {
             features: 8,
+            moved: 2,
             sessions: 54,
             shown: 44_842,
             rows: 10_575,
-            positives: 0,
+            positives: 485,
+            half_life: Some(8),
             converged: true,
+            checks: 40,
+            differs: 10,
             ..Ranking::default()
         };
-        assert_eq!(
-            ranking_line(Some(&today), None),
-            "today's order: no change label to learn from yet · fit on 54 sessions, 0 changes of 44842 shown lessons (10575 rows fit)"
-        );
+        let line = ranking_line(Some(&fit), None);
+        assert!(line.starts_with("baseline order · historical fit: 54 sessions, 485 changes among 44842 shown lessons (10575 rows)"), "{line}");
+        assert!(line.contains("half-life 8 sessions, 2 of 8 features differed from baseline"), "{line}");
+        assert!(line.contains("10 of 40 historical learned-order checks (25%)") && line.ends_with("no saved estimate"), "{line}");
+        let saved = Estimate { mean: 0.3, lo: 0.02, hi: 0.6, n: 40, ..Estimate::default() };
+        let positive = Ranking { value: Some(saved), ..fit };
+        let line = ranking_line(Some(&positive), None);
+        assert!(line.starts_with("baseline order") && line.contains("historical estimate (logged − baseline): +0.30 [+0.02, +0.60]"), "{line}");
+        assert!(!line.contains("reverted"));
         let worse = Estimate { mean: -0.3, lo: -0.6, hi: -0.02, n: 40, ..Estimate::default() };
-        let reverted =
-            Ranking { because: Some(today_because(Today::Reverted, Some(&worse))), reverted: true, value: Some(worse), positives: 485, ..today.clone() };
-        assert_eq!(
-            ranking_line(Some(&reverted), None),
-            "today's order: the learned order measured worse: -0.30 [-0.60, -0.02] changes per check over 40 checks; today's holds while that evidence stays in the newest 256 sessions · fit on 54 sessions, 485 changes of 44842 shown lessons (10575 rows fit)"
-        );
-        assert!(
-            ranking_line(Some(&Ranking { because: Some(today_because(Today::FitFailed, None)), ..today.clone() }), None)
-                .starts_with("today's order: the fit failed, so today's stays · ")
-        );
-        let learned = Ranking { learned: true, because: None, half_life: Some(8), moved: 2, checks: 40, differs: 10, positives: 485, ..today };
-        assert_eq!(
-            ranking_line(Some(&learned), None),
-            "learned (half-life 8 sessions, 2 of 8 features moved off today's) · fit on 54 sessions, 485 changes of 44842 shown lessons (10575 rows fit) · filled 40 pool checks in all, prefix differed from today's in 10 (25%) · value against today's not measured yet (measured at the next refit after a learned order fills a pool)"
-        );
-        let valued = Ranking { value: Some(Estimate { mean: 0.3, lo: 0.02, hi: 0.6, n: 40, ..Estimate::default() }), checks: 0, half_life: None, ..learned };
-        assert!(
-            ranking_line(Some(&valued), None).ends_with("no pool check filled by it yet · learned orders against today's on their checks of the newest 54 sessions: +0.30 [+0.02, +0.60] changes per check over 40 checks"),
-            "{}",
-            ranking_line(Some(&valued), None)
-        );
+        let reverted = Ranking { reverted: true, value: Some(worse), ..positive };
+        let line = ranking_line(Some(&reverted), None);
+        assert!(line.starts_with("baseline order") && line.contains("marked reverted when saved"), "{line}");
+        assert!(line.ends_with("historical estimate (logged − baseline): -0.30 [-0.60, -0.02] changes per check over 40 checks"), "{line}");
+        let failed = Ranking { features: 8, ..Ranking::default() };
+        let line = ranking_line(Some(&failed), None);
+        assert!(line.starts_with("baseline order · historical fit") && line.contains("did not converge") && line.contains("no learned-order checks"), "{line}");
     }
 
-    /// A store's ranking from its model file: none without one; a learned one with the pool log's counts.
+    /// The archive retains counts and saved flags, including a prior that was marked reverted.
     #[test]
     fn the_ranking_reads_the_stores_model_and_the_pool_logs_counts() {
         let home = std::env::temp_dir().join(format!("borg-top-ranking-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         assert_eq!(ranking(&home, None).unwrap(), None);
+        for (converged, reverted) in [(true, false), (false, false), (true, true)] {
+            let m = crate::rank::RankModel { converged, reverted, ..crate::rank::RankModel::prior() };
+            crate::rank::write(&home, &m).unwrap();
+            let r = ranking(&home, None).unwrap().unwrap();
+            assert_eq!((r.learned, r.because.as_deref()), (false, Some("learned ranking retired")));
+            assert_eq!((r.converged, r.reverted), (converged, reverted));
+        }
         let mut m = crate::rank::RankModel { half_life: Some(16), sessions: 9, positives: 4, rows: 30, ..crate::rank::RankModel::prior() };
         m.coef[crate::rank::VECTOR] = 1.5;
         m.sd[crate::rank::VECTOR] = 0.4;
@@ -1923,16 +1895,16 @@ corp (team): 3 drone(s), 2 active, 1 remote
         crate::rank::write(&home, &m).unwrap();
         let misses = crate::pools::Misses { learned: 7, moved: 3, ..Default::default() };
         let r = ranking(&home, Some(&misses)).unwrap().unwrap();
-        assert_eq!((r.learned, r.half_life, r.moved, r.features, r.checks, r.differs, r.value), (true, Some(16), 1, 8, 7, 3, None));
-        assert_eq!((r.because, r.reverted), (None, false));
-        assert!(r.converged, "the prior's fit converged");
-        // A model file the hooks refuse is no "no model yet": the status line says why.
+        assert_eq!((r.learned, r.half_life, r.moved, r.features, r.checks, r.differs, r.value), (false, Some(16), 1, 8, 7, 3, None));
+        assert_eq!((r.because.as_deref(), r.reverted), (Some("learned ranking retired"), false));
+        assert!(r.converged);
+        // An unreadable archive still has a reason, unlike a missing one.
         let text = std::fs::read_to_string(crate::rank::path(&home)).unwrap();
         std::fs::write(crate::rank::path(&home), text.replacen(r#""v":1"#, r#""v":2"#, 1)).unwrap();
         let s = selection(&home.join("lessons.jsonl"), select::Policy::Learned);
         assert_eq!(s.ranking, None);
         let line = ranking_line(s.ranking.as_ref(), s.ranking_refused.as_deref());
-        assert!(line.contains("refused") && line.contains("version 2 (this binary reads 1)"), "{line}");
+        assert!(line.starts_with("baseline order · archived model refused:") && line.contains("version 2 (this binary reads 1)"), "{line}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

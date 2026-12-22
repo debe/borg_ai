@@ -113,7 +113,7 @@ fn add_by(root: &Path, ids: &[String], q: impl Fn(&str) -> String, engineer: &st
 }
 
 /// `borg learn --session <session>` on the collective's store, as the session's end runs it: it settles
-/// the session (outcome.rs `settle_with`). No model call: no episode waits, and the learn model is off.
+/// the session (outcome.rs `settle_with`). Both model calls are off.
 fn learn(root: &Path, session: &str) {
     let out = Command::new(env!("CARGO_BIN_EXE_borg"))
         .args(["learn", "--session", session])
@@ -126,6 +126,7 @@ fn learn(root: &Path, session: &str) {
         .env("BORG_CONFIG", root.join("collectives.json"))
         .env("BORG_LEARN", "on")
         .env("BORG_LEARN_MODEL", "off")
+        .env("BORG_PREDICT_MODEL", "off")
         .env("BORG_REVIEW_FIX", "off")
         .env("BORG_VECTORS", "off")
         .current_dir(root)
@@ -827,19 +828,39 @@ fn the_evidence_rules_hand_overs_of_lessons_the_fixed_rule_asks_are_never_cut_by
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// The session's end refits the store's ranking (rank.rs `refresh`, beside the selection's fit): a store
-/// with a pool log gets its model, at today's order without any pool check, and a `rank_fit` event; one
-/// without a pool log gets none.
+/// Even an empty pool log used to trigger a ranking fit. Session end still settles asks and refits
+/// delivery, but neither creates nor replaces a ranking archive.
 #[test]
-fn the_session_end_refits_the_ranking() {
-    let root = setup("rank-learn");
-    learn(&root, "k0");
-    assert!(!store(&root).join("rank-model.json").exists(), "no pool log, nothing to fit");
-    std::fs::write(store(&root).join("pools.jsonl"), "").unwrap();
-    learn(&root, "k1");
-    let m = borg::rank::read(&store(&root).join("rank-model.json")).unwrap();
-    assert!(m.is_prior(), "{m:?}");
-    let events = std::fs::read_to_string(store(&root).join("stats/events.jsonl")).unwrap_or_default();
-    assert!(events.lines().any(|l| l.contains(r#""kind":"rank_fit""#) && l.contains(r#""why":"today""#)), "{events}");
-    let _ = std::fs::remove_dir_all(root);
+fn session_end_settles_and_refits_delivery_without_writing_a_ranking() {
+    for (name, archived) in [("rank-learn-none", false), ("rank-learn-saved", true)] {
+        let root = setup(name);
+        let home = store(&root);
+        std::fs::write(home.join("pools.jsonl"), "").unwrap();
+        let path = borg::rank::path(&home);
+        let original = archived.then(|| {
+            borg::rank::write(&home, &common::g0_first()).unwrap();
+            std::fs::read(&path).unwrap()
+        });
+        let outcomes = home.join("outcomes.jsonl");
+        let asked = json!({"kind":"asked", "session":"k1", "check":"0123456789ab", "lessons":["Mdrain"], "repo":"r", "ms":1});
+        std::fs::write(&outcomes, format!("{asked}\n")).unwrap();
+        learn(&root, "k1");
+        let [settled]: [Value; 1] = of(&root, "asked_not_corrected").try_into().expect("the ask was settled once");
+        for key in ["session", "check", "lessons", "repo"] {
+            assert_eq!(settled[key], asked[key], "{key}: {settled}");
+        }
+        let summary: Value = serde_json::from_slice(&std::fs::read(home.join("select-summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["at"], std::fs::metadata(&outcomes).unwrap().len());
+        match original {
+            Some(bytes) => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+            None => assert!(!path.try_exists().unwrap()),
+        }
+        let events = home.join("stats/events.jsonl");
+        if events.try_exists().unwrap() {
+            for line in std::fs::read_to_string(events).unwrap().lines() {
+                assert_ne!(serde_json::from_str::<Value>(line).unwrap()["kind"], "rank_fit");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

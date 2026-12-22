@@ -60,9 +60,8 @@
 //!   summary or beliefs a hook or `borg learn` folded from the old log before the erase and saves after
 //!   it names that log's inode (select/summary.rs `Summary::log`, facts.rs's checkpoint) and is never
 //!   resumed. The vector index is dropped and rebuilt when it holds an erased lesson. `reach-plan.json` and
-//!   `rank-model.json` are deleted when they name one: the ranking holds a number per lesson id (rank.rs),
-//!   a cache the next `borg learn` fits again from the pool log and the outcomes, which keep the ids (no
-//!   text) by design, as below. `mesh/origins.jsonl` loses the records of the synced lines removed.
+//!   `rank-model.json` are deleted when they name one: the archived ranking holds a number per lesson id
+//!   (rank.rs). `mesh/origins.jsonl` loses the records of the synced lines removed.
 //! - The synced logs no id rule changes, `outcomes-team.jsonl` (outcome.rs `TEAM_FILE`), `messages.jsonl`
 //!   (msg.rs `FILE`) and `absorbed.jsonl` (absorb.rs `FILE`), and every synced log the rules above pass
 //!   (`lessons.jsonl`, the constraints, the reasoning, the mesh's quarantine), and their copies beside
@@ -3017,9 +3016,7 @@ impl Erase {
         if std::fs::read(&reach_plan).is_ok_and(|b| self.sets.named(&b)) || held() {
             self.plan.deleted.push((reach_plan, Deleted::ReachPlan));
         }
-        // The ranking holds a lesson effect per lesson id (rank.rs): one naming an erased lesson goes too,
-        // as a cache. The next `borg learn` fits it again from the pool log and the outcomes, which keep the
-        // id (never its text), so the effect may come back under it.
+        // An archived ranking holds lesson effects by id, even when no outcome names the erased lesson.
         let ranking = crate::rank::path(home);
         if std::fs::read(&ranking).is_ok_and(|b| self.sets.named(&b)) && !self.plan.deleted.iter().any(|(p, _)| *p == ranking) {
             self.plan.deleted.push((ranking, Deleted::Cache));
@@ -4153,7 +4150,7 @@ mod tests {
     }
 
     /// The ranking names lessons by id (rank.rs): an erase of a lesson it names deletes it even where no
-    /// outcome changed (the next `borg learn` fits it again); one that names only other lessons stays.
+    /// outcome changed; one that names only other lessons stays.
     #[test]
     fn an_erase_deletes_a_ranking_that_names_the_lesson() {
         for (name, effects, gone) in [("rank-named", r#"{"Lsec":0.5,"Lkeep":0.0}"#, true), ("rank-other", r#"{"Lkeep":0.0}"#, false)] {
