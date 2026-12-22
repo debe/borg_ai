@@ -138,7 +138,7 @@ fn until(why: &str, mut ready: impl FnMut() -> bool) {
 #[test]
 fn diagnostics_are_read_only_and_bad_flags_do_not_create_state() {
     let b = Boxed::new("syntax");
-    let estimate = b.json(&["schedule", "estimate", "--json", "--", "/bin/true"]);
+    let estimate = b.json(&["schedule", "estimate", "--json", "--", "/usr/bin/true"]);
     assert_eq!(estimate["samples"], 0);
     assert_eq!(estimate["policy"], "cold");
     assert_eq!(estimate["expected_ms"], Value::Null);
@@ -162,7 +162,7 @@ fn diagnostics_are_read_only_and_bad_flags_do_not_create_state() {
         &["run", "--label", ""],
         &["run", "--label", &"a".repeat(49)],
     ] {
-        let out = b.command(&["schedule"]).args(args).args(["--", "/bin/true"]).output().unwrap();
+        let out = b.command(&["schedule"]).args(args).args(["--", "/usr/bin/true"]).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
     for args in [&["schedule", "run"][..], &["schedule", "run", "--"], &["schedule", "estimate", "--"], &["schedule", "status", "--json", "--json"]] {
@@ -176,7 +176,7 @@ fn broken_policy_fails_before_creating_a_lock_and_infeasible_never_launches() {
     let b = Boxed::new("broken-policy");
     b.caps(1, 128);
     let args = ["schedule", "run", "--cpu", "2", "--", "/bin/sh", "-c", "touch executed"];
-    let estimate = b.json(&["schedule", "estimate", "--cpu", "2", "--json", "--", "/bin/true"]);
+    let estimate = b.json(&["schedule", "estimate", "--cpu", "2", "--json", "--", "/usr/bin/true"]);
     assert_eq!(estimate["feasible"], false);
     fs::write(b.path(FILE), "not json").unwrap();
     let failure = b.command(&args).output().unwrap();
@@ -295,7 +295,7 @@ fn a_reduced_cap_rejects_an_impossible_waiter_but_keeps_the_running_grant() {
     assert!(err(&out).contains("infeasible"), "{}", err(&out));
     assert_eq!(b.rows().len(), 1);
     b.release("owner", owner);
-    success(b.command(&["schedule", "run", "--wait-seconds", "0", "--", "/bin/true"]));
+    success(b.command(&["schedule", "run", "--wait-seconds", "0", "--", "/usr/bin/true"]));
     assert!(!b.work().join("forbidden").exists());
 }
 
@@ -372,7 +372,7 @@ fn launch_mask_is_the_reported_reservation_and_host_io_is_not_a_job_sample() {
 fn a_lock_consumes_the_wait_budget_and_cannot_be_bypassed() {
     let b = Boxed::new("lock");
     b.caps(1, 128);
-    success(b.command(&["schedule", "run", "--", "/bin/true"]));
+    success(b.command(&["schedule", "run", "--", "/usr/bin/true"]));
     let lock = fs::File::open(b.state("queue.json.lock")).unwrap();
     lock.lock().unwrap();
     for seconds in ["0", "1"] {
@@ -385,7 +385,7 @@ fn a_lock_consumes_the_wait_budget_and_cannot_be_bypassed() {
         assert!(!b.work().join("unlocked").exists());
     }
     drop(lock);
-    success(b.command(&["schedule", "run", "--wait-seconds", "0", "--", "/bin/true"]));
+    success(b.command(&["schedule", "run", "--wait-seconds", "0", "--", "/usr/bin/true"]));
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn corrupt_state_fails_closed_but_bad_history_never_changes_the_exit() {
     let mut queue = b.queue();
     queue["next"] = json!(u64::MAX);
     fs::write(&q, queue.to_string()).unwrap();
-    assert_eq!(b.command(&["schedule", "run", "--", "/bin/true"]).output().unwrap().status.code(), Some(125));
+    assert_eq!(b.command(&["schedule", "run", "--", "/usr/bin/true"]).output().unwrap().status.code(), Some(125));
 }
 
 fn git(cwd: &Path, args: &[&str]) {
@@ -438,12 +438,12 @@ fn a_worktree_shares_exact_relative_argv_but_clones_directories_and_args_are_col
     fs::write(b.path("broken/.git"), "not a gitdir").unwrap();
     symlink(b.path("linked/sub"), b.path("alias")).unwrap();
     let samples = |dir: &str, extra: &[&str]| {
-        let out = b.command(&["schedule", "estimate", "--json", "--", "/bin/true"]).args(extra).current_dir(b.path(dir)).output().unwrap();
+        let out = b.command(&["schedule", "estimate", "--json", "--", "/usr/bin/true"]).args(extra).current_dir(b.path(dir)).output().unwrap();
         assert!(out.status.success(), "{}", err(&out));
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["samples"].as_u64().unwrap()
     };
     for (i, (dir, label)) in [("work/sub", "private-label"), ("linked/sub", "b")].iter().enumerate() {
-        let mut cmd = b.command(&["schedule", "run", "--label", label, "--", "/bin/true"]);
+        let mut cmd = b.command(&["schedule", "run", "--label", label, "--", "/usr/bin/true"]);
         cmd.current_dir(b.path(dir));
         success(cmd);
         assert_eq!(samples("alias", &[]), (i + 1) as u64);
@@ -458,19 +458,19 @@ fn a_worktree_shares_exact_relative_argv_but_clones_directories_and_args_are_col
     git(&raw, &["init", "-q"]);
     git(&raw, &["commit", "-qm", "base", "--allow-empty"]);
     git(&raw, &["worktree", "add", "--detach", "../raw-linked"]);
-    let mut run = b.command(&["schedule", "run", "--", "/bin/true"]);
+    let mut run = b.command(&["schedule", "run", "--", "/usr/bin/true"]);
     run.current_dir(&raw);
     success(run);
     assert_eq!(samples("raw-linked", &[]), 1);
     let binary = OsString::from_vec(vec![0xff, b'X']);
-    let mut cmd = b.command(&["schedule", "run", "--", "/bin/true"]);
+    let mut cmd = b.command(&["schedule", "run", "--", "/usr/bin/true"]);
     cmd.arg(&binary).current_dir(b.path("outside"));
     success(cmd);
     assert_eq!(samples("outside", &["�X"]), 0);
     assert_eq!(samples("broken", &[]), 0);
     for file in ["history.json", "queue.json"] {
         let raw = fs::read_to_string(b.state(file)).unwrap();
-        for word in ["private-label", "/bin/true", "--help", b.0.to_str().unwrap(), "other-store"] {
+        for word in ["private-label", "/usr/bin/true", "--help", b.0.to_str().unwrap(), "other-store"] {
             assert!(!raw.contains(word), "{file} leaks {word}");
         }
     }

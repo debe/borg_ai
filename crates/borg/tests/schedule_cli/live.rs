@@ -180,7 +180,7 @@ fn require_delegation(b: &Boxed) -> PathBuf {
     for pressure in ["cpu.pressure", "memory.pressure"] {
         assert!(fs::read_to_string(origin.join(pressure)).unwrap().starts_with("some "), "requires Linux PSI at {pressure}");
     }
-    let estimate = b.json(&["schedule", "estimate", "--json", "--", "/bin/true"]);
+    let estimate = b.json(&["schedule", "estimate", "--json", "--", "/usr/bin/true"]);
     let capacity = &estimate["capacity"];
     assert_eq!(capacity["cpu"], LIVE_CPUS, "requires at least three eligible CPU lanes: {capacity}");
     assert_eq!(capacity["available_mib"], LIVE_MEMORY_MIB, "requires at least 512 MiB currently available: {capacity}");
@@ -390,7 +390,7 @@ fn a_memory_only_drain_protects_competing_admission_before_the_next_owner_tick()
     assert_eq!(leaf, origin.parent().unwrap().join(format!("borg-{}-{}", job.owner.id(), lease["ticket"])));
     assert_eq!(memory(&leaf, "memory.high"), BASE_MIB * MIB);
     job.pause();
-    let contender = || b.command(&["schedule", "run", "--cpu", "1", "--memory-mib", "256", "--wait-seconds", "0", "--", "/bin/true"]);
+    let contender = || b.command(&["schedule", "run", "--cpu", "1", "--memory-mib", "256", "--wait-seconds", "0", "--", "/usr/bin/true"]);
     success(contender());
     let peer = LiveJob::spawn(
         &b,

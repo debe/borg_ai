@@ -107,7 +107,7 @@ fn cancellation_restores_the_group_and_owner_death_leaves_no_worker_or_charge() 
         if signal == libc::SIGTERM {
             assert_eq!(left_behind(&b), Vec::<String>::new());
         }
-        success(b.command(&["schedule", "run", "--wait-seconds", "0", "--", "/bin/true"]));
+        success(b.command(&["schedule", "run", "--wait-seconds", "0", "--", "/usr/bin/true"]));
         assert!(b.rows().is_empty(), "{:?}", b.queue());
     }
 }

@@ -86,7 +86,7 @@ impl Home {
         assert_eq!(status["waiting"], serde_json::json!([]));
         assert_eq!(status["running"], serde_json::json!([]));
         let mut cmd = self.run("probe", &["--wait-seconds", "0"]);
-        cmd.arg("/bin/true");
+        cmd.arg("/usr/bin/true");
         self.job("probe", cmd).exit(0);
     }
 }
@@ -382,9 +382,11 @@ fn nested_run_is_rejected_even_with_a_free_independent_pool() {
 #[test]
 fn exact_non_utf8_executable_cwd_and_args_with_help_and_inherited_pipes() {
     let home = Home::new();
-    let cwd = home.0.join(OsString::from_vec(b"cwd-\xff".to_vec()));
+    // macOS refuses a file name that is not UTF-8; the arguments and stdin keep such bytes there too.
+    let (cwd, name): (&[u8], &[u8]) = if cfg!(target_os = "linux") { (b"cwd-\xff", b"child-\xfe") } else { (b"cwd", b"child") };
+    let cwd = home.0.join(OsString::from_vec(cwd.to_vec()));
     fs::create_dir(&cwd).unwrap();
-    let name = OsString::from_vec(b"child-\xfe".to_vec());
+    let name = OsString::from_vec(name.to_vec());
     let exe = cwd.join(&name);
     fs::write(&exe, "#!/bin/sh\nprintf '%s\\000' \"$@\"\nprintf '%s\\n' 'child stderr' >&2\ncat\nexit 53\n").unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();

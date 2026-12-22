@@ -463,7 +463,7 @@ fn linked_worktrees_share_only_the_same_relative_location_and_exact_argv() {
     for cwd in [&primary, &linked, &independent] {
         fs::create_dir(cwd.join("nested")).unwrap();
     }
-    let args = [OsString::from("/bin/true"), OsString::from_vec(vec![0xff, b'x'])];
+    let args = [OsString::from("/usr/bin/true"), OsString::from_vec(vec![0xff, b'x'])];
     let key = profile_key(&primary.join("nested"), &args);
     assert_eq!(key.len(), 64);
     assert_eq!(key, profile_key(&linked.join("nested"), &args));

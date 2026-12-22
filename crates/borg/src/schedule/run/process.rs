@@ -265,7 +265,7 @@ mod tests {
         use std::os::unix::process::CommandExt as _;
         use std::time::{Duration, Instant};
 
-        let mut child = std::process::Command::new("/bin/true").process_group(0).spawn().unwrap();
+        let mut child = std::process::Command::new("/usr/bin/true").process_group(0).spawn().unwrap();
         let saved = identity(child.id()).unwrap();
         let pid = os_pid(saved.pid).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
