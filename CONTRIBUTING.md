@@ -12,7 +12,7 @@ cannot find the C++ headers, set `CXXFLAGS="-isystem $(xcrun --show-sdk-path)/us
 scripts/check.sh      # what CI runs, plus the tool-backed gates; must pass before a change lands
 ```
 
-It stops at the first failure and runs, in order:
+It stops at the first step that fails; a step of cargo tests runs every suite first. In order:
 
 1. `scripts/portable.sh`: the shell scripts macOS runs use nothing macOS's bash 3.2 and BSD tools
    lack, such as `mapfile` or GNU `sed -i`. It reads `scripts/*.sh` but itself and the tests' fixture
@@ -31,8 +31,37 @@ It stops at the first failure and runs, in order:
 9. `cargo publish --dry-run --workspace --locked`: every published crate packages and builds as
    crates.io would see it (needs the network).
 
+Single parts, while you work:
+
+```sh
+cargo test --workspace
+cargo test -p borg-ai --no-default-features             # the lean build, without vectors
+node --test adapters/omp/borg.test.ts                   # adapter tests need target/debug/borg
+node --test adapters/opencode/borg.test.ts
+node --test adapters/opencode/tui/tui.test.ts           # opencode's TUI plugin; Node only, not bun
+node --test adapters/conformance/conformance.test.ts    # harness conformance; declarations and wake tests sit beside it
+cargo run -p borg-web --example demo_store -- /tmp/borg-demo   # a made-up team store for the web page
+python3 scripts/figures.py                              # regenerates the figures in docs/img
+```
+
 CI runs `scripts/check.sh` on Linux and macOS for every push to main. It does not run on pull
 requests, so run it yourself and say in the pull request that it passed.
+
+## Code layout
+
+| Path | What |
+|---|---|
+| `crates/borg` | The product (crate `borg-ai`, binary and library `borg`). `assets/` holds the skill and the adapters it compiles in |
+| `crates/borg-mesh` | Peer sync, membership and presence over iroh; separate so the hook binary stays small |
+| `crates/borg-trace` | Parses Claude Code and omp transcripts |
+| `crates/borg-web` | `borg web`; `dist/` is its built Leptos client (`ui/`), committed |
+| `crates/borg-eval`, `crates/borg-search`, `eval/` | Eval harness and benchmarks; not shipped |
+| `adapters/omp`, `adapters/opencode` | TypeScript adapters, compiled into `borg` (`borg.ts` links to `crates/borg/assets/adapters/`) |
+| `adapters/codex` | How the Codex hooks are wired and what they miss |
+| `adapters/conformance` | The harness conformance suite ([Harnesses](docs/harnesses.md)) |
+| `skills/borg` | The skill `borg install` copies into each harness (a link to `crates/borg/assets/skills/borg`) |
+| `docs/design` | Decisions behind the code: [errors](docs/design/errors.md), [constants](docs/design/constants.md) |
+| `reports/` | Measured results |
 
 ## Releasing
 
@@ -103,6 +132,12 @@ Every new or changed function meets these limits, measured, not guessed:
 - **cargo-coupling:** no new dependency cycles.
 
 Compare against `main` before and after your change, and put the numbers in the pull request.
+
+## Docs
+
+The README and the pages in `docs/` follow Borg's three features, in this order: knowledge and learning,
+messaging, scheduling. State the fact first, in plain, short sentences. Leave version history to the
+changelog and internals to the code. README links are absolute, because crates.io shows the page too.
 
 ## Style
 

@@ -1,10 +1,10 @@
 # borg-mesh
 
-The team mind without a server: the `borg-mesh` binary syncs a collective's lessons peer to peer between
-its signed members, over iroh QUIC, through NAT or a relay. `borg mesh ...` forwards to it; it is a
-separate binary so the networking stack stays out of `borg hook`, which runs on every tool call.
+Carries [Borg](https://github.com/debe/borg_ai)'s lessons and messages between the members of a team,
+directly from machine to machine, over iroh QUIC, through NAT or a relay. No central server. `borg mesh`
+forwards to this binary; it is separate so that the networking code stays out of Borg's hooks.
 
-Install it next to [borg](https://github.com/debe/borg_ai) for a team:
+Install it next to `borg`:
 
 ```sh
 cargo install borg-ai borg-mesh --locked

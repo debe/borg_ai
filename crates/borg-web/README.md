@@ -1,22 +1,17 @@
 # borg-web
 
-A local, live page of a collective's knowledge and usage statistics on 127.0.0.1: lessons and their
-belief, checks and questions, drones, messages, hand-offs and cost, and the collective live as a Borg
-cube (machines, drones, and what moves between them). `borg web` forwards to this binary; it is
-separate so the web stack stays out of `borg hook`. The page is built and embedded, so installing it
-needs no wasm toolchain.
+[Borg](https://github.com/debe/borg_ai)'s live page on 127.0.0.1: lessons and what came of them, checks,
+messages, hand-offs, drones and cost, and the collective as a live Borg cube. It doesn't show local jobs;
+`borg top` does. `borg web` forwards to this binary. The page is built in, so installing it needs no wasm
+toolchain.
 
 ```sh
 cargo install borg-ai borg-web --locked
 borg web        # http://127.0.0.1:7979/
 ```
 
-To try it without a store of your own, or to film the Cube, generate a made-up team collective (six
-machines, their drones and a week of messages, lessons, hand-offs and syncs; every name invented) and
-point the page at it. It also writes about 170 lessons across five systems and borg's concern areas,
-with two months of sessions that asked them and what came of it (changed, ignored, corrected, vetoed),
-so the Cube's core and the Knowledge tab show every colour and some dormant lessons. `--live 60` keeps
-writing a message about every second for a minute:
+To try it without a store of your own, generate a made-up team: six machines, a week of messages and
+hand-offs, and about 170 lessons with two months of outcomes. `--live 60` keeps writing messages for a minute:
 
 ```sh
 cargo run -p borg-web --example demo_store -- /tmp/borg-demo --live 60 &

@@ -1,5 +1,15 @@
 # Roadmap
 
+This page lists what is open, with what would show it done, and what was tried and dropped.
+
+- **Knowledge and learning,** most of the page. Next: a verdict for 95% of delivered lessons (90% and 88% in the two main
+  stores on 2026-11-19), a readout of what withholding a lesson costs, and one of reworded lessons, due by 2027-01-20.
+  Ranking lessons by value failed its replay. The learned pool order is retired: its estimates after rollout
+  showed neither gain nor harm. Which lessons will change the work is still not predictable.
+- **Messaging:** wider sync tests between two machines, faster first messages to a new remote partner, and erasing only a
+  phrase instead of the whole lesson.
+- **Scheduling:** nothing is planned on this page yet. Whether builds finish sooner is not measured.
+
 What 0.10.0 leaves open, each with what would show it done. Selection changes follow the rule of
 0.6.0: checks written and dated before the change is built ([Evidence](evidence.md#lesson-selection)),
 quality the objective, no cost cap. The numbers below were measured on 2026-11-19 at 0 tokens, on

@@ -1,12 +1,13 @@
 # Running your own relay
 
-[← Team sync](team-sync.md)
+[← README](../README.md) · [Team sync](team-sync.md)
 
-A team collective reaches members behind NAT through a relay. By default that is one of n0's public
-relays. A company that wants even the metadata to stay in-house runs its own `iroh-relay` and points
-the collective at it. Everything below was checked against **iroh-relay 1.3.0**, the version borg-mesh
-uses (`iroh-relay` in `Cargo.lock`). Use the same version: other versions use other ports and config
-keys.
+Knowledge and learning, and messaging, reach team members behind NAT through a relay; scheduling never leaves the
+machine. By default that is one of n0's public relays. This page shows how to run your own `iroh-relay`, so that even
+the metadata stays in-house.
+
+Use **iroh-relay 1.3.0**, the version borg-mesh uses and this page was checked against. Other versions use other ports
+and config keys.
 
 - [What the relay sees](#what-the-relay-sees)
 - [Install](#install)
@@ -23,11 +24,9 @@ keys.
 
 ## What the relay sees
 
-The relay helps peers find each other's public address and forwards packets when no direct path works
-(symmetric NAT, blocked UDP). What any relay can and cannot see is under
-[Privacy on the mesh](team-sync.md#privacy-on-the-mesh). Your own relay adds its logs and Prometheus
-metrics, kept wherever you keep them; with a custom relay, borg also skips n0's public address lookup (DNS
-and pkarr), so nothing about the collective reaches n0.
+Node ids, IP addresses and traffic volume, never content: [Privacy on the mesh](team-sync.md#privacy-on-the-mesh).
+Your own relay keeps its logs and Prometheus metrics wherever you put them. With it, Borg also skips n0's public address
+lookup (DNS and pkarr), so nothing about the collective reaches n0.
 
 ## Install
 
@@ -57,8 +56,8 @@ an internal name is enough, as long as every member's machine trusts the CA that
 | 80 | TCP | Plain HTTP: `/generate_204`, a captive-portal probe | recommended |
 | 9090 | TCP | Prometheus metrics (`/metrics`) | internal only, or `enable_metrics = false` |
 
-iroh 1.x does not use STUN. Port 3478, which older iroh guides and the `EXPOSE` line of n0's image
-still name, is not used. Let's Encrypt validates over 443 (TLS-ALPN-01), not over port 80.
+Port 3478 (STUN), named in older iroh guides and in the `EXPOSE` line of n0's image, is not used. Let's Encrypt
+validates over port 443, not 80.
 
 ## Config file
 
@@ -172,28 +171,26 @@ docker run -d --name iroh-relay --restart unless-stopped \
   n0computer/iroh-relay:v1.3.0 --config-path /config/relay.toml
 ```
 
-In the container, bind metrics to all addresses (`metrics_bind_addr = "[::]:9090"`) and let the
-`-p 127.0.0.1:9090:9090` mapping keep them local. The flag is `--config-path`: the `--config` in
-n0's Docker README is not accepted by 1.3.0.
+In the container, set `metrics_bind_addr = "[::]:9090"`; the `-p 127.0.0.1:9090:9090` mapping keeps the metrics
+local. The flag is `--config-path`: 1.3.0 does not accept the `--config` in n0's Docker README.
 
 ## Behind a load balancer or firewall
 
 The simplest setup is a host with a public address and the ports above open. Behind a load balancer:
 
 - **Pass TCP 443 through (layer 4, no TLS termination).** The relay terminates TLS itself, and Let's
-  Encrypt's TLS-ALPN-01 challenge only works when the relay sees the TLS handshake. Forward UDP 7842
-  too, and TCP 80 if you serve the captive-portal probe.
-- **Long-lived connections.** Each node keeps one WebSocket connection to its relay open for as long
-  as `borg mesh serve` runs. Raise the balancer's idle timeout well above a minute.
+  Encrypt needs to reach its TLS handshake. Forward UDP 7842 too, and TCP 80 if you serve the captive-portal probe.
+- **Raise the idle timeout** well above a minute: each node keeps one WebSocket connection open while
+  `borg mesh serve` runs.
 - **Terminating TLS on the balancer** is possible: leave out `[tls]` and the relay serves plain HTTP
   on `http_bind_addr` behind it. The balancer must allow the WebSocket upgrade on `/relay`. Without
   `[tls]`, address discovery cannot run (iroh-relay refuses `enable_quic_addr_discovery` without
   TLS), so fewer peers get a direct path and more traffic stays on the relay. This setup has not been
-  tested with borg.
+  tested with Borg.
 
-On the members' side, the mesh needs outbound HTTPS to the relay. Outbound UDP (to the relay's 7842 and
+On the members' side, Borg needs outbound HTTPS to the relay. Outbound UDP (to the relay's 7842 and
 to other peers) lets most peers connect directly. Without UDP everything still flows through the
-relay. The mesh does not use `HTTPS_PROXY`: where the only way out is an HTTP proxy, run the relay
+relay. Borg does not use `HTTPS_PROXY`: where the only way out is an HTTP proxy, run the relay
 inside the network so members reach it without one.
 
 ## Who may use it
@@ -268,17 +265,14 @@ The relay's metrics on port 9090 (`relayserver_*` counters) show connections and
 
 ## Two relays
 
-iroh supports several relays per node, and borg passes all of them on. List them comma-separated in
-one string:
+For redundancy, list several relays in one string, separated by commas:
 
 ```json
 { "name": "acme", "paths": ["~/work/acme"], "share": "team",
   "relay": "https://relay-a.acme.example,https://relay-b.acme.example" }
 ```
 
-`--relay` and `BORG_RELAY` take the same form. Each node measures its latency to every listed relay
-and picks the fastest live one as its home relay; if that one stops answering, the node moves to
-another. When borg dials a member, it offers iroh every listed relay, so a member reaches the other on
-whichever relay the other is homed on. The two relays share no state: run two independent instances,
-each with its own name and certificate, and give both the same `access` list. Every member must list
-the same relays.
+`--relay` and `BORG_RELAY` take the same form. Each node uses the fastest relay that answers and moves to another when
+it stops. Members on different relays of the list still reach each other. The relays share no state: run independent
+instances, each with its own name and certificate, and give all the same `access` list. Every member must list the same
+relays.

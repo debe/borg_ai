@@ -2,6 +2,18 @@
 
 [← README](../README.md)
 
+This page holds every result, failed ones included, and every known limit.
+
+- **Knowledge and learning:** in 15 real decisions, lessons raised the engineer's points the agent met from 25% to 34%,
+  which is not significant (+8.8, interval −1.4 to +22.2). Fixed review findings as lessons and team documents
+  condensed into lessons both missed the bars set for them; the first is on anyway. The learned selection policy failed its first
+  checks and one rerun, and became the default after a redesign and a third run on the same cases. How many questions a check asks
+  showed no effect. Whether the learned policy avoids more mistakes than the fixed rule is not measured.
+- **Messaging:** no evaluation, only limits per harness.
+- **Scheduling:** not measured here, including whether builds finish sooner.
+
+Nothing here shows that Borg helps people outside the author's team.
+
 Each change to the defaults was tested against a rule written before the paid run; where a default is
 on although it missed its rule, the row says so. Most tests used the author's and a few colleagues'
 sessions, so their data is not in this repository. The Report column names the published reports in

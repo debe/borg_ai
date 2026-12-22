@@ -23,6 +23,8 @@ upgrade reload running harnesses. Nothing else to do: messaging and learning sta
 - `borg handoff --to` only warns when no clone of the repo is known at the recipient. It still refuses
   when none of their machines was seen in the last day on a borg that takes hand-offs.
 - Dependencies are updated. This clears 13 published advisories.
+- The README and the docs are shorter and follow Borg's three features: knowledge and learning,
+  messaging, scheduling.
 
 ### Fixed
 
