@@ -11,10 +11,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   CARGO_TERM_COLOR: always
   # check.sh builds every test twice (default features and --no-default-features) in one target dir.
@@ -30,6 +26,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # A push replaces the running Linux job. The macOS job finishes first, as a free arm64 Mac can take
+    # hours to get; of the pushes meanwhile only the newest waits.
+    concurrency:
+      group: ci-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: ${{ matrix.os != 'macos-latest' }}
     # A CI hang guard (a test or a build that never returns), not a target: about twice the longest
     # observed run. The longest of 56 runs each (Oct 2026) took 14 min on Linux and 30 min on macOS
     # (a cold cache); typical runs take 7 and 10 min.
@@ -48,6 +49,7 @@ jobs:
           components: rustfmt, clippy
           # check.sh lints the borg web page (crates/borg-web/ui) for the browser.
           targets: wasm32-unknown-unknown
+      # Saves after a green run, and after a failed or cancelled one once check.sh has built the tests.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The adapter tests and the conformance suite run TypeScript with `node --test` (Node 23.6+).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

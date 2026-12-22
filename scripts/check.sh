@@ -44,6 +44,9 @@ cargo clippy -p borg-ai --all-targets --no-default-features -- -D warnings
 
 step "cargo test --workspace"
 cargo test --workspace --no-run
+# In CI the dependencies are now worth caching even if a test fails or the run is cancelled (rust-cache's
+# post step reads this). Not earlier: a cache is never replaced under its key, so half a build would stay.
+if [ -n "${GITHUB_ENV:-}" ]; then echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"; fi
 sync
 cargo test --workspace --no-fail-fast
 
