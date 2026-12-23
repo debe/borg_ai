@@ -57,6 +57,21 @@ Learning and the checks also need a logged-in model CLI on `PATH`: `claude`, `om
 [name a model for it](#model-runner). Without one, Borg still records corrections and delivers lessons by word
 matching, but learns nothing. Messaging and scheduling need no model.
 
+### As a plugin
+
+Claude Code, opencode, omp and Antigravity can install a small plugin that sets up Borg for you. The commands are in
+the [README](../README.md#quick-start). Start it with `/borg:setup` in Claude Code, `/borg-setup` in opencode, and
+by asking for "Set up Borg" in the other two.
+
+The plugin holds only instructions: no hooks, no program, and nothing runs by itself. The agent shows the
+[install command](#install), asks which folders, features and agents you want, and then runs `borg setup` with your
+answers. That one run connects every agent you chose, so you need the plugin in only one of them. For a team, run
+`borg setup` in a terminal yourself.
+
+`borg update` keeps Borg current, with or without the plugin. Removing the plugin leaves Borg connected; `borg service
+remove` and `borg uninstall all --apply` disconnect it. On opencode 1, add `"plugin": ["borg-opencode"]` to
+`opencode.json`.
+
 ### borg setup
 
 Setup asks its questions, shows everything it will change, and writes nothing until you confirm. A second run

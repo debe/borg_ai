@@ -14,6 +14,8 @@ borg uninstall omp --apply    # removes it
 borg doctor                   # checks the wiring
 ```
 
+Or let a plugin guide you from inside omp: [As a plugin](../../docs/configuration.md#as-a-plugin).
+
 The file goes to `~/.omp/agent/extensions/borg.ts`, or `$PI_CODING_AGENT_DIR/extensions`. By hand:
 
 ```sh

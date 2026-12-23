@@ -60,6 +60,15 @@ borg top        # the sessions running now, yours and the team's
 borg doctor     # what is broken, and how to fix it
 ```
 
+**Or start from inside your agent.** A small plugin guides you through the same steps and asks before each one:
+
+| Harness | Install the plugin | Then |
+|---|---|---|
+| Claude Code | `/plugin install borg --marketplace debe/borg_ai` | `/borg:setup` |
+| opencode | `opencode plugin add borg-opencode` | `/borg-setup` |
+| omp | `omp plugin marketplace add debe/borg_ai && omp plugin install borg@borg` | "Set up Borg" |
+| Antigravity | `agy plugin install https://github.com/debe/borg_ai/tree/main/plugins/borg` | "Set up Borg" |
+
 Cargo, setup without questions, Intel Macs and source builds:
 [Install](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#install).
 

@@ -22,6 +22,8 @@ borg uninstall opencode --apply    # removes it; a file Borg did not write stays
 borg doctor                        # checks the wiring and names the step for each warning
 ```
 
+Or let a plugin guide you from inside opencode: [As a plugin](../../docs/configuration.md#as-a-plugin).
+
 | File in `~/.config/opencode/plugins/` | For |
 |---|---|
 | `borg.ts` | Every version |
