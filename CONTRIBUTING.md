@@ -59,6 +59,7 @@ requests, so run it yourself and say in the pull request that it passed.
 | `adapters/omp`, `adapters/opencode` | TypeScript adapters, compiled into `borg` (`borg.ts` links to `crates/borg/assets/adapters/`) |
 | `adapters/codex` | How the Codex hooks are wired and what they miss |
 | `adapters/conformance` | The harness conformance suite ([Harnesses](docs/harnesses.md)) |
+| `plugins/borg`, `plugins/opencode` | The setup plugins ([As a plugin](docs/configuration.md#as-a-plugin)); `.claude-plugin/marketplace.json` lists the first, npm serves the second. Both hold the same `SKILL.md` |
 | `skills/borg` | The skill `borg install` copies into each harness (a link to `crates/borg/assets/skills/borg`) |
 | `docs/design` | Decisions behind the code: [errors](docs/design/errors.md), [constants](docs/design/constants.md) |
 | `reports/` | Measured results |
@@ -81,16 +82,17 @@ A release is made from your machine with `scripts/release.sh`, as in libpetri. P
 own publishes nothing to crates.io.
 
 1. `scripts/release.sh --dry-run X.Y.Z` on an up-to-date main sets the version, if it isn't set
-   already (workspace version, every `=` pin, `Cargo.lock`), and runs `scripts/check.sh`. It commits
+   already (workspace version, every `=` pin, the plugins' manifests, `Cargo.lock`), and runs `scripts/check.sh`. It commits
    nothing.
 2. `scripts/release.sh X.Y.Z` does the same, then:
    - dates the CHANGELOG section and commits `release: X.Y.Z`;
    - publishes borg-trace, borg-ai, borg-mesh and borg-web to crates.io in dependency order. A
      re-run after a partial publish skips the crates already there.
    - tags `vX.Y.Z`, pushes main and the tag, and creates a draft GitHub release whose notes are the
-     CHANGELOG section.
+     CHANGELOG section;
+   - publishes `borg-opencode` to npm, skipping a version npm already has.
 
-   It needs `cargo login` and an authenticated `gh`.
+   It needs `cargo login`, `npm login` and an authenticated `gh`.
 3. The tag starts the release workflow: it builds the Linux and macOS tarballs, attaches them with
    their sha256 files to the draft and publishes the release. `scripts/install.sh` therefore never
    sees a latest release without its tarballs.

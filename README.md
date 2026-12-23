@@ -65,7 +65,7 @@ borg doctor     # what is broken, and how to fix it
 | Harness | Install the plugin | Then |
 |---|---|---|
 | Claude Code | `/plugin install borg --marketplace debe/borg_ai` | `/borg:setup` |
-| opencode | `opencode plugin add borg-opencode` | `/borg-setup` |
+| opencode 2 ([opencode 1](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#as-a-plugin)) | `opencode plugin add borg-opencode` | `/borg-setup` |
 | omp | `omp plugin marketplace add debe/borg_ai && omp plugin install borg@borg` | "Set up Borg" |
 | Antigravity | `agy plugin install https://github.com/debe/borg_ai/tree/main/plugins/borg` | "Set up Borg" |
 
