@@ -1,6 +1,6 @@
 {
   "name": "borg",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Coding agents that learn from your corrections, message each other and share one machine. Guided setup of the Borg CLI.",
   "author": { "name": "debe", "url": "https://github.com/debe" },
   "homepage": "https://github.com/debe/borg_ai",

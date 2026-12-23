@@ -3,7 +3,7 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
-## 0.17.1 (unreleased)
+## 0.17.1 (2026-12-23)
 
 Borg can be installed as a plugin from Claude Code, opencode, omp and Antigravity. Nothing to do if you
 already have it.
