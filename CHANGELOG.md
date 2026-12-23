@@ -3,6 +3,21 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.17.1 (unreleased)
+
+Borg can be installed as a plugin from Claude Code, opencode, omp and Antigravity. Nothing to do if you
+already have it.
+
+### Added
+
+- A setup plugin for each of the four: it asks before it installs `borg`, then connects your agents.
+  [Install as a plugin](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#as-a-plugin)
+
+### Fixed
+
+- Antigravity cut off the end of the `borg` skill, which was longer than it loads. Erasing data and handing
+  lessons to an outside store moved to pages the agent opens when needed.
+
 ## 0.17.0 (2026-12-22)
 
 Sessions on one machine can share its CPUs and memory, and you choose what Borg automates. After the

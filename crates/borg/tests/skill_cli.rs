@@ -58,7 +58,10 @@ fn flags(words: &[String]) -> Vec<String> {
 }
 
 fn all_mentions() -> Vec<(String, Vec<String>)> {
-    rendered(Features { scheduling: true, ..Features::default() }).iter().flat_map(|(_, md)| code(md)).flat_map(|s| mentions(&s)).collect()
+    let skill = rendered(Features { scheduling: true, ..Features::default() });
+    // The plugins' setup skill (tests/plugins.rs) teaches the same CLI.
+    let setup = std::fs::read_to_string(root().join("plugins/borg/skills/setup/SKILL.md")).unwrap();
+    skill.iter().flat_map(|(_, md)| code(md)).chain(code(&setup)).flat_map(|s| mentions(&s)).collect()
 }
 
 fn skill_description(skill: &str) -> String {
@@ -155,6 +158,18 @@ fn every_selection_loads_as_a_skill_and_teaches_only_enabled_automation() {
     for (rel, text) in &raw {
         check_local_links(rel, text, &raw, &pattern);
     }
+}
+
+/// Protocol (Antigravity's): the bytes of a skill's body it loads, cutting the rest; `agy plugin validate`
+/// (1.6.0) says so.
+const ANTIGRAVITY_BODY: usize = 24_000;
+
+#[test]
+fn antigravity_loads_the_whole_skill() {
+    let all = rendered(Features { scheduling: true, ..Features::default() });
+    let (_, skill) = all.iter().find(|(rel, _)| *rel == "SKILL.md").unwrap();
+    let (_, body) = skill.split_once("\n---\n").expect("frontmatter first");
+    assert!(body.len() <= ANTIGRAVITY_BODY, "SKILL.md's body is {} bytes: move a section into references/", body.len());
 }
 
 #[test]

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Releases borg from this machine, as libpetri does: sets the version, dates its CHANGELOG section,
+# Releases borg from this machine, as libpetri does: sets the version (the crates' and the harness
+# plugins'), dates its CHANGELOG section,
 # commits, runs scripts/check.sh, publishes the crates to crates.io, then tags vX.Y.Z, pushes and
 # creates a draft GitHub release with that section as its notes. Pushing the tag publishes nothing to
 # crates.io; the release workflow builds the tarballs scripts/install.sh fetches, attaches them to the
@@ -20,6 +21,7 @@ Release borg-trace, borg-ai, borg-mesh and borg-web to crates.io and GitHub.
 Prerequisites:
   - cargo login (crates.io token in ~/.cargo/credentials.toml)
   - gh CLI authenticated (for the GitHub release)
+  - npm login (for the opencode plugin)
   - a CHANGELOG.md section "## <version> (unreleased)"
 
 Options:
@@ -69,6 +71,7 @@ git fetch -q origin main
 grep -q "^## $VERSION " CHANGELOG.md || error "CHANGELOG.md has no \"## $VERSION\" section"
 if [[ "$DRY_RUN" == false ]]; then
     [[ -f ~/.cargo/credentials.toml ]] || error "no cargo credentials. Run 'cargo login' first."
+    npm whoami >/dev/null 2>&1 || error "npm not authenticated. Run 'npm login' first."
     gh auth status >/dev/null 2>&1 || error "GitHub CLI not authenticated. Run 'gh auth login' first."
     # The release is created after the crates are published, so check the right to create it first.
     perm=$(gh repo view --json viewerPermission --jq .viewerPermission 2>/dev/null || true)
@@ -94,6 +97,11 @@ edit Cargo.toml "/^\[workspace.package\]/,/^\[/ s/^version = \"[^\"]*\"/version 
 for f in crates/*/Cargo.toml; do
     edit "$f" -E "s/(path = \"[^\"]*\", version = \")=[0-9]+\.[0-9]+\.[0-9]+\"/\1=$VERSION\"/"
 done
+# The harness plugins carry borg's version (crates/borg/tests/plugins.rs).
+MANIFESTS=(plugins/borg/.claude-plugin/plugin.json plugins/borg/plugin.json plugins/opencode/package.json)
+for f in "${MANIFESTS[@]}"; do
+    edit "$f" "s/^  \"version\": \"[^\"]*\"/  \"version\": \"$VERSION\"/"
+done
 cargo update -w -q
 bad=$(cargo metadata --format-version 1 --no-deps | jq -r --arg v "$VERSION" \
     '.packages[] | select(.version != $v) | "\(.name) \(.version)"')
@@ -114,7 +122,7 @@ fi
 if [[ "$TAGGED" == false ]]; then
     info "Dating the CHANGELOG section and committing"
     edit CHANGELOG.md "s/^## $VERSION (unreleased)$/## $VERSION ($(date +%Y-%m-%d))/"
-    git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md
+    git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md "${MANIFESTS[@]}"
     git diff --cached --quiet || git commit -q -m "release: $VERSION"
 fi
 
@@ -148,6 +156,14 @@ changelog_section | gh release create "$TAG" --draft --verify-tag --title "borg 
 # The tag's own run found no draft to attach to; this run, on the tag, does.
 if [[ "$TAGGED" == true ]]; then
     gh workflow run release.yml --ref "$TAG"
+fi
+
+# Last, as npm may ask for a one-time password: everything above is done when it stops here.
+info "Publishing borg-opencode to npm"
+if [[ -n "$(npm view "borg-opencode@$VERSION" version 2>/dev/null)" ]]; then
+    info "borg-opencode $VERSION is already on npm, skipping"
+elif ! (cd plugins/opencode && npm publish --access public); then
+    info "borg-opencode is not published; run: (cd plugins/opencode && npm publish --access public)"
 fi
 
 info "Released $VERSION to crates.io. The release workflow attaches the tarballs and publishes the release:"

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "borg",
+  "displayName": "Borg",
+  "version": "0.17.0",
+  "description": "Coding agents that learn from your corrections, message each other and share one machine. Guided setup of the Borg CLI.",
+  "author": {
+    "name": "debe",
+    "url": "https://github.com/debe"
+  },
+  "homepage": "https://github.com/debe/borg_ai",
+  "repository": "https://github.com/debe/borg_ai",
+  "license": "MIT OR Apache-2.0",
+  "logo": "assets/icon.png"
+}

@@ -1,0 +1,13 @@
+{
+  "name": "borg",
+  "description": "Borg for coding agents",
+  "owner": { "name": "debe", "url": "https://github.com/debe" },
+  "plugins": [
+    {
+      "name": "borg",
+      "description": "Coding agents that learn from your corrections, message each other and share one machine. Guided setup of the Borg CLI.",
+      "source": "./plugins/borg",
+      "homepage": "https://github.com/debe/borg_ai"
+    }
+  ]
+}

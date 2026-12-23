@@ -5,9 +5,11 @@ use std::borrow::Cow;
 use crate::evolution::Features;
 
 /// The skill's templates, relative to its directory. Installable text comes from [`rendered`].
-pub const FILES: [(&str, &str); 6] = [
+pub const FILES: [(&str, &str); 8] = [
     ("SKILL.md", include_str!("../../../assets/skills/borg/SKILL.md")),
     ("references/collectives.md", include_str!("../../../assets/skills/borg/references/collectives.md")),
+    ("references/erase.md", include_str!("../../../assets/skills/borg/references/erase.md")),
+    ("references/hand-over.md", include_str!("../../../assets/skills/borg/references/hand-over.md")),
     ("references/handoff.md", include_str!("../../../assets/skills/borg/references/handoff.md")),
     ("references/team.md", include_str!("../../../assets/skills/borg/references/team.md")),
     ("references/vectors.md", include_str!("../../../assets/skills/borg/references/vectors.md")),
@@ -17,7 +19,22 @@ pub const FILES: [(&str, &str); 6] = [
 /// Exact older copies, identified by BLAKE3. Includes the original pre-selection skill shipped
 /// from the release tree and from this checkout, not arbitrary local edits.
 const RETIRED: &[(&str, &[&str])] = &[
-    ("SKILL.md", &["8d9ae28b8cb08143e43b94207a603e378b46063d668b9cb425ed7d5a9e1bb9c9", "bf4a8429207643826cf1b9786581370318a87f14b1441fb86bda483d4e6edc81"]),
+    (
+        "SKILL.md",
+        &[
+            "8d9ae28b8cb08143e43b94207a603e378b46063d668b9cb425ed7d5a9e1bb9c9",
+            "bf4a8429207643826cf1b9786581370318a87f14b1441fb86bda483d4e6edc81",
+            // 0.17.0, one per selection of features.
+            "41bec1e3a43001c930a9dc4c8af423f56002027b27681d1005d9a858023ec980",
+            "530f83d8adb1b2228cd10a10344de1dca19b4ec40cb23161e366997f13464702",
+            "dbb3498382e396a9c4472e79eb44954f95b8f0bc146f687863c2f22e29ad7e4c",
+            "0184f1f298a77be80793522fdc98e10d51aa282c0d7c68a7ba418a440213fe9d",
+            "701b4448cbe02438f1b8a3026fc6c3c78f2e00039ae07efb477d9b560b9ca90f",
+            "98e82d72dea5412f4a3732f251032dd69e3b7732fd515cc26c99defbb7cc13fc",
+            "25e5f44d3e1d8b4244fda23422d40b0fd2024f66bede051749686caed7047b6e",
+            "20635ee9cff4f9ed735612c8d6f54e7aea845e5b63cb11a4a634982373df00eb",
+        ],
+    ),
     ("references/collectives.md", &["ad5a994e3f17d6439c7e6e95f6aa0ce4b45a0f0a58227e8e1e44a95a2e7dcf9a"]),
     (
         "references/handoff.md",
@@ -52,7 +69,7 @@ pub(super) fn entries() -> impl Iterator<Item = Asset> {
 pub(super) fn enabled(rel: &str, features: Features) -> bool {
     match rel {
         "references/handoff.md" => features.messaging,
-        "references/vectors.md" => features.learning,
+        "references/hand-over.md" | "references/vectors.md" => features.learning,
         _ => true,
     }
 }
