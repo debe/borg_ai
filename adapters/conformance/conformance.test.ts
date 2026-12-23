@@ -384,7 +384,7 @@ if [ "$1 $2" = "listen --stream" ]; then
   printf '%s\\n' "$*" >> "${streams}"
   # Until the adapter stops it (SIGTERM), or its host process is gone.
   while kill -0 "$PPID" 2>/dev/null; do
-    if [ -s "${wake}" ]; then cat "${wake}"; : > "${wake}"; printf 'printed\\n' >> "${printed}"; fi
+    if [ -s "${wake}" ]; then mv "${wake}" "${wake}.taken"; cat "${wake}.taken"; printf 'printed\\n' >> "${printed}"; fi
     sleep 0.05
   done
 fi

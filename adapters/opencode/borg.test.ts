@@ -917,7 +917,7 @@ case "$1 $2" in
   # A background job of a script reads /dev/null unless given the script's own stdin explicitly.
   exec 3<&0; cat <&3 >> "${answers}" & reader=$!
   trap 'kill $reader 2>/dev/null; printf "stopped\\n" >> "${rec}"; exit 143' TERM
-  while :; do if [ -s "${wake}" ]; then cat "${wake}"; : > "${wake}"; fi; sleep 0.05; done;;
+  while :; do if [ -s "${wake}" ]; then mv "${wake}" "${wake}.taken"; cat "${wake}.taken"; fi; sleep 0.05; done;;
 "listen --off") printf 'listen\\t%s\\n' "$*" >> "${rec}"; echo "[borg listen] this session listens no more"; exit 0;;
 "listen "*) printf 'listen\\t%s\\n' "$*" >> "${rec}"; [ -n "$LISTEN_HOLD" ] && while [ -e "$LISTEN_HOLD" ]; do sleep 0.05; done
   echo "[borg listen] This session listens: a message for it wakes it while it is idle."; exit 0;;

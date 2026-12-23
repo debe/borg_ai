@@ -411,7 +411,7 @@ if [ "$1 $2" = "listen --stream" ]; then
   while :; do
     if [ -s "${wake}" ]; then
       if grep -q '^END$' "${wake}"; then : > "${wake}"; echo '{"end":"listens no more"}'; kill $reader 2>/dev/null; exit 0; fi
-      cat "${wake}"; : > "${wake}"; printf 'printed\n' >> "${rec}"
+      mv "${wake}" "${wake}.taken"; cat "${wake}.taken"; printf 'printed\n' >> "${rec}"
     fi
     sleep 0.05
   done
