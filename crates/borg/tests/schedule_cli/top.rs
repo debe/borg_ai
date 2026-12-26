@@ -20,6 +20,8 @@ fn screen(b: &Boxed, args: &[&str]) -> String {
 
 struct Terminal {
     master: fs::File,
+    /// Open past the screen's end: macOS drops what nobody has read once the last one closes.
+    _slave: fs::File,
     child: Child,
 }
 
@@ -36,8 +38,17 @@ impl Terminal {
         assert_eq!(result, 0);
         // SAFETY: openpty returned two new descriptors; each becomes a File exactly once.
         let (master, slave) = unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
-        let child = cmd.stdin(slave.try_clone().unwrap()).stdout(slave).stderr(Stdio::inherit()).spawn().unwrap();
-        Self { master, child }
+        let child = cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(Stdio::inherit()).spawn().unwrap();
+        Self { master, _slave: slave, child }
+    }
+
+    /// Whether the screen has written something, within `ms`.
+    fn readable(&self, ms: i32) -> bool {
+        let mut pfd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one writable pollfd, the descriptor remains open for the call.
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+        assert!(ready >= 0, "{}", std::io::Error::last_os_error());
+        ready > 0
     }
 
     fn frame(&mut self, expected: &str) -> String {
@@ -45,11 +56,9 @@ impl Terminal {
         let mut buffer = [0; 8192];
         let end = Instant::now() + Duration::from_secs(10);
         loop {
-            let mut pfd = libc::pollfd { fd: self.master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: one writable pollfd, the descriptor remains open for the call.
-            let ready = unsafe { libc::poll(&raw mut pfd, 1, 1500) };
-            assert!(ready >= 0 && Instant::now() < end, "waiting for {expected}: {frame}");
-            if ready == 0 {
+            let ready = self.readable(1500);
+            assert!(Instant::now() < end, "waiting for {expected}: {frame}");
+            if !ready {
                 continue;
             }
             let n = self.master.read(&mut buffer).unwrap();
@@ -94,9 +103,10 @@ impl Terminal {
     fn ended(&mut self) {
         until("terminal quit", || self.child.try_wait().unwrap().is_some_and(|s| s.success()));
         assert!(self.cooked(), "echo and line input are back");
-        // The slave is closed: what it wrote is still there, then the read fails.
+        // What it wrote is still there, or on its way through the kernel.
         let (mut rest, mut buffer) = (Vec::new(), [0; 8192]);
-        while let Ok(n @ 1..) = self.master.read(&mut buffer) {
+        while self.readable(500) {
+            let n = self.master.read(&mut buffer).unwrap();
             rest.extend_from_slice(&buffer[..n]);
         }
         assert!(rest.ends_with(b"\x1b[?25h\x1b[?1049l"), "the cursor and the shell's screen are back: {}", String::from_utf8_lossy(&rest));

@@ -270,7 +270,7 @@ fn runs_are_kept_for_the_next_one_with_what_they_asked_for_and_how_they_ended() 
 fn a_damaged_or_later_file_is_reported_once_and_changes_nothing_else() {
     let b = Boxed::new("used-damaged");
     b.caps(1, 512);
-    success(run(&b, (1, 64), &["/bin/true"]));
+    success(run(&b, (1, 64), &["/usr/bin/true"]));
     for (text, why) in [("{\"version\":1}", "usage.json is damaged"), ("{\"version\":2}", "from a later borg")] {
         fs::write(b.state("usage.json"), text).unwrap();
         let out = run(&b, (1, 64), &["/bin/sh", "-c", "exit 41"]).output().unwrap();
@@ -288,7 +288,7 @@ fn the_views_show_what_a_running_job_uses_beside_its_share() {
     b.caps(1, 512);
     let mut job = run(&b, (1, 64), &["/bin/sh", "-c", "touch up; while [ ! -e go ]; do :; done"]).spawn().unwrap();
     until("the command", || b.work().join("up").exists());
-    let waiting = run(&b, (1, 64), &["/bin/true"]).spawn().unwrap();
+    let waiting = run(&b, (1, 64), &["/usr/bin/true"]).spawn().unwrap();
     until("a waiting job", || b.rows().len() == 2);
     let status = b.status();
     let mut top = b.command(&["top", "--once"]);

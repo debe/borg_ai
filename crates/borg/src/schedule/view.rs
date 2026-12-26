@@ -303,7 +303,9 @@ mod tests {
     fn lines_share_their_columns_and_cut_a_long_command() {
         let job = |ticket, phase, cpu, memory_mib, label: Option<&str>| {
             let request = Demand { cpu, memory_mib };
-            let mut row = Row { ticket, phase, request, label: label.map(str::to_owned), ..Row::default() };
+            // Just started, so that its time fits the usual column.
+            let owner = Process::current().unwrap();
+            let mut row = Row { ticket, owner, phase, request, label: label.map(str::to_owned), ..Row::default() };
             row.grant.current = request;
             row
         };
