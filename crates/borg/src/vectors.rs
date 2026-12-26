@@ -655,7 +655,8 @@ pub mod engine {
         let b = lock(&index, false, false).expect("readers share it");
         assert!(lock(&index, true, false).is_none(), "no writer while readers hold it");
         drop((a, b));
-        let w = lock(&index, true, false).expect("a writer once they are gone");
+        // Waits: a process another test is just starting holds a copy of the readers' files until its exec.
+        let w = lock(&index, true, true).expect("a writer once they are gone");
         assert!(lock(&index, false, false).is_none(), "no reader while a writer holds it");
         drop(w);
         assert!(lock(&index, false, true).is_some(), "a waiting reader gets a free lock");
