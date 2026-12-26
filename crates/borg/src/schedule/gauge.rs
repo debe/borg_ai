@@ -9,12 +9,14 @@
 //! A short command that leaves processes behind is judged at its own end too: the time Borg gives those to
 //! end is idle, and would make its need look smaller. Work they still do can only raise the value.
 //!
-//! **Memory** is the cgroup's own peak where the memory controller is there. Else it is the largest sum of
-//! the resident memory (RSS) of all processes of the job, looked at once a second. RSS counts a page that
-//! processes share once for each of them. The proportional size (PSS) would not, but the kernel walks all page tables
-//! for it: over process trees of 1 to 7.5 GB on a desktop it took 13 to 109 ms a look against 0.1 to 1.7 ms,
-//! and RSS came out 1.1 to 1.9 times as high. A need seen too large only wastes memory, one seen too small
-//! ends in a swapping machine, so the cheap one is used. A peak between two looks is missed, but never the
+//! **Memory** is the cgroup's own peak where the memory controller is there. Else it is the largest sum over
+//! all processes of the job, looked at once a second: the pages of their own, and those of files and shared memory
+//! of the one that has most of them. Adding up the resident memory (RSS) would count such a page once for each
+//! process: ten Lean compilers that map the same proof files came to 25.8 GB where the job needed 7.5. The
+//! proportional size (PSS) is exact, but the kernel walks all page tables for it: over process trees of 1 to 7.5 GB on
+//! a desktop it took 13 to 109 ms a look against 0.1 to 1.7 ms. Different files in different processes are
+//! missed, but the kernel can drop most of those. Different shared memory is missed too, such as the heaps of two
+//! JVMs with ZGC, and that it cannot drop. What a fork shares with its parent still counts for each. A peak between two looks is missed, but never the
 //! one of the largest process, which the kernel keeps. That one is never under some 10 MB, the size of the borg
 //! that became the command.
 //!

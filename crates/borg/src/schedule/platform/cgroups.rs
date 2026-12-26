@@ -287,11 +287,27 @@ fn constrain_memory(
     let max = unsigned(Some(buf.trim_ascii()), "invalid cgroup memory.max")?;
     caps.memory = caps.memory.min(max);
     if headroom && read("memory.current", buf)? {
-        let used = unsigned(Some(buf.trim_ascii()), "invalid cgroup memory.current")?;
+        let charged = unsigned(Some(buf.trim_ascii()), "invalid cgroup memory.current")?;
+        let cache = if read("memory.stat", buf)? { file_cache(buf)? } else { 0 };
+        let used = charged.saturating_sub(cache);
         let free = max.saturating_sub(used);
         caps.available = Some(caps.available.map_or(free, |known| known.min(free)));
     }
     Ok(())
+}
+
+/// Cached files count toward the limit, but the kernel drops them when a program needs the memory, as
+/// `MemAvailable` assumes for the whole machine. Counted as used, what finished jobs read would keep
+/// the next job waiting for ever: nothing shrinks the cache while nothing runs.
+fn file_cache(stat: &str) -> io::Result<u64> {
+    let mut bytes = 0_u64;
+    for line in stat.lines() {
+        let Some((key, value)) = line.split_once(' ') else { continue };
+        if matches!(key, "inactive_file" | "active_file") {
+            bytes = bytes.saturating_add(unsigned(Some(value), "invalid cgroup memory.stat")?);
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -421,6 +437,9 @@ mod tests {
         let auto = read(Policy::default());
         assert_eq!(auto.allowed, allowed);
         assert_eq!((auto.capacity.cpu, auto.capacity.memory_mib, auto.capacity.available_mib), (1, 3200, Some(900)));
+        fixture.write("mount/session/memory.stat", format!("anon 7\nfile {0}\ninactive_file {1}\nactive_file {2}\n", 1700 * MIB, 900 * MIB, 600 * MIB));
+        assert_eq!(read(Policy::default()).capacity.available_mib, Some(2400), "cached files are free to the next job");
+        fs::remove_file(fixture.0.join("mount/session/memory.stat")).unwrap();
         let explicit = Policy { max_cpu: NonZeroU32::new(4), max_memory_mib: NonZeroU64::new(1100), ..Policy::default() };
         let caps = read(explicit).capacity;
         assert_eq!((caps.cpu, caps.memory_mib, caps.available_mib), (2, 1100, Some(1100)));

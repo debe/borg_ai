@@ -105,13 +105,37 @@ fn pin(pid: libc::pid_t) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// What `pid` holds in memory, pages it shares with others included: 0 once it is gone.
-pub(super) fn resident_bytes(pid: u32) -> Option<u64> {
-    let mut buffer = [0; PROC_BYTES];
-    match of_process(pid, "statm", &mut buffer) {
-        Ok(text) => text.split_ascii_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(page_bytes()?),
-        Err(e) if gone(&e) || e.raw_os_error() == Some(libc::ESRCH) => Some(0),
-        Err(_) => None,
+/// What processes hold in memory together.
+#[derive(Default)]
+pub(super) struct Resident {
+    /// Pages of their own.
+    own: u64,
+    /// Pages of files and shared memory, of the process that has most of them: the others mostly have the same.
+    shared: u64,
+}
+
+impl Resident {
+    /// Adds `pid`, or nothing if it is gone. None if it cannot be seen.
+    pub(super) fn add(&mut self, pid: u32) -> Option<()> {
+        let mut buffer = [0; PROC_BYTES];
+        match of_process(pid, "statm", &mut buffer) {
+            Ok(text) => self.count(text),
+            Err(e) if gone(&e) || e.raw_os_error() == Some(libc::ESRCH) => Some(()),
+            Err(_) => None,
+        }
+    }
+
+    /// `statm`: the size, the resident pages, and those of them that are of files or shared memory.
+    fn count(&mut self, statm: &str) -> Option<()> {
+        let mut pages = statm.split_ascii_whitespace().skip(1).map(|number| number.parse::<u64>().ok());
+        let (resident, shared) = (pages.next()??, pages.next()??);
+        self.own = self.own.checked_add(resident.saturating_sub(shared))?;
+        self.shared = self.shared.max(shared);
+        Some(())
+    }
+
+    pub(super) fn bytes(&self) -> Option<u64> {
+        self.own.checked_add(self.shared)?.checked_mul(page_bytes()?)
     }
 }
 
@@ -138,4 +162,21 @@ fn of_process<'a>(pid: u32, name: &str, bytes: &'a mut [u8; PROC_BYTES]) -> io::
 fn page_bytes() -> Option<u64> {
     // SAFETY: sysconf only reads a constant of the running system.
     u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_processes_share_counts_once_and_what_is_their_own_for_each() {
+        let mut all = Resident::default();
+        for statm in ["9000 700 600 1 0 50 0\n", "9000 650 600 1 0 50 0\n", "20 10 4 1 0 5 0\n"] {
+            all.count(statm).unwrap();
+        }
+        assert_eq!((all.own, all.shared), (156, 600));
+        assert_eq!(all.bytes(), Some(756 * page_bytes().unwrap()));
+        assert_eq!((all.count("9000 700"), all.count("9000 x 1")), (None, None), "not a line of the kernel");
+        assert_eq!((all.own, all.shared), (156, 600));
+    }
 }

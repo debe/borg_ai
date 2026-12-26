@@ -306,6 +306,7 @@ impl Leaf {
             "cpu.max" => c"cpu.max",
             "memory.max" => c"memory.max",
             "memory.current" => c"memory.current",
+            "memory.stat" => c"memory.stat",
             _ => {
                 buffer.clear();
                 if name.contains('/') || matches!(name, "." | "..") {
@@ -485,9 +486,9 @@ impl Leaf {
 
     /// The resident memory of all the job's processes together, or None if they cannot all be seen.
     pub(in crate::schedule) fn resident_bytes(&self) -> Option<u64> {
-        let mut sum = Some(0_u64);
-        members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| sum = sum.and_then(|sum| sum.checked_add(members::resident_bytes(pid)?))).ok()?;
-        sum.filter(|&bytes| bytes > 0)
+        let mut all = Some(members::Resident::default());
+        members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| all = all.take().and_then(|mut all| all.add(pid).map(|()| all))).ok()?;
+        all?.bytes().filter(|&bytes| bytes > 0)
     }
 
     /// Whether one of the job's processes lets a daemon outside do its work. A short one may be missed.

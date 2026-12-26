@@ -150,8 +150,8 @@ MEM █░░░░░░░░░░░░░░  4.0 GB of 50.1 GB reserved ·
   `borg schedule status`. A job that is `left over` keeps its share for the
   few seconds in which Borg stops what its ended command left behind.
 - **Used** is what these jobs use now, in total and in each job's line (`2 CPU, uses 1.4  1.0 GB, uses 300 MB`). The
-  CPU use is the average since the screen before; `--once` looks twice, up to 0.2 seconds apart. Memory that
-  processes share counts for each of them unless the job's cgroup has a memory controller. On macOS it is `-`.
+  CPU use is the average since the screen before; `--once` looks twice, up to 0.2 seconds apart. Files and
+  shared memory that several processes use count once. On macOS it is `-`.
 - **Load** is the whole machine's over the last minute. **Available** is the memory free right now, less the part
   Borg leaves to other programs. With a ceiling (`borg evolution --max-memory-mib`) nothing is left aside, and it is
   never more than that ceiling. Reservations are not taken off: a job may have reserved memory it doesn't use yet.

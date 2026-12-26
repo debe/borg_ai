@@ -793,11 +793,14 @@ fn resident_memory_counts_every_process_and_one_that_is_gone_as_nothing() {
     let me = std::process::id();
     let statm = fs::read_to_string("/proc/self/statm").unwrap();
     let pages: u64 = statm.split(' ').nth(1).unwrap().parse().unwrap();
+    let shared: u64 = statm.split(' ').nth(2).unwrap().parse().unwrap();
     fixture.set("cgroup.procs", &format!("{me}\n"));
     let one = fixture.leaf.resident_bytes().unwrap();
     assert!(one >= pages * 4096 / 2, "{one} bytes, {pages} pages");
     fixture.set("cgroup.procs", &format!("{me}\n{me}\n4194305\n"));
-    assert!(fixture.leaf.resident_bytes().unwrap() > one * 3 / 2, "no process can have the last number");
+    let two = fixture.leaf.resident_bytes().unwrap();
+    // No process can have the last number. Other tests of this process change its size meanwhile.
+    assert!(two > one && two < one * 2 - shared * 4096 / 2, "{one} and {two} bytes, {shared} pages shared");
     fixture.set("cgroup.procs", "4194305\n");
     assert_eq!(fixture.leaf.resident_bytes(), None, "nobody left is not a job without memory");
     fixture.set("memory.current", "4096\n");

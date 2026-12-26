@@ -13,7 +13,7 @@
 //!   really free (queue.rs, `available_mib`). Without a limit there is also none to move: `resize --memory-mib`
 //!   answers `unsupported` for it. A kernel limit above the reservation would look like a job that broke out of it.
 //! - More than the request is never waited for ([`Size::least`]): a job starts as soon as it would without sizing, and
-//!   then gets as much more as is free. The sum over processes counts shared pages often, so a need may be more
+//!   then gets as much more as is free. The sum over processes counts what forks share often, so a need may be more
 //!   than the machine ever has free. What other commands of the kind needed raises only Borg's own estimate,
 //!   not a `--memory-mib`.
 //!
