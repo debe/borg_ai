@@ -18,6 +18,7 @@ Jobs of many processes no longer reserve far more memory than they need, and the
   still counts for a command's next 20 runs; delete `~/.local/state/borg/schedule/usage.json` to start afresh.
 - Under a memory limit, as in a container, cached files no longer count as used memory. Finished builds could leave so
   many that the next job waited although nothing ran.
+- Right after `borg memory forget --apply` ended, a write could still be refused for a moment.
 
 ## 0.18.0 (2026-12-26)
 

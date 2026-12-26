@@ -263,7 +263,7 @@ struct Held {
     dir: PathBuf,
     exclusive: bool,
     depth: usize,
-    _file: File,
+    file: File,
 }
 
 thread_local! {
@@ -290,18 +290,22 @@ fn register(dir: &Path, exclusive: bool, file: File) -> u64 {
         n.set(id.wrapping_add(1));
         id
     });
-    HELD.with_borrow_mut(|held| held.push(Held { id, dir: dir.to_path_buf(), exclusive, depth: 1, _file: file }));
+    HELD.with_borrow_mut(|held| held.push(Held { id, dir: dir.to_path_buf(), exclusive, depth: 1, file }));
     id
 }
 
-/// One guard of the fence `id` less; the lock is let go (its file closed) with the last.
+/// One guard of the fence `id` less; the lock is let go with the last. Closing the file does that, unless a
+/// program another thread starts just then inherited it: then only once that one runs. An erase unlocks it
+/// first, as a writer may try only once. A writer spares the call: whoever waits for it tries again.
 fn leave(id: u64) {
     let last = HELD.with_borrow_mut(|held| {
         let at = held.iter().position(|h| h.id == id)?;
         held[at].depth -= 1;
         (held[at].depth == 0).then(|| held.swap_remove(at))
     });
-    drop(last);
+    if let Some(Held { exclusive: true, file, .. }) = &last {
+        let _ = file.unlock();
+    }
 }
 
 /// The fence held shared ([`shared`]), let go when dropped; on the thread that took it (not `Send`).
@@ -513,6 +517,19 @@ mod tests {
         drop(a);
         let x = std::thread::scope(|s| s.spawn(|| exclusive_within(&d, Duration::from_millis(30)).map(drop).is_ok()).join().unwrap());
         assert!(x, "once the writers let go");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A program that another thread starts just then has a copy of the open lock file until it runs. That
+    /// must not keep a finished erase in the way of a writer that tries once.
+    #[test]
+    fn a_finished_erase_lets_go_even_of_an_inherited_lock_file() {
+        let d = temp("inherited");
+        let ex = exclusive(&d).unwrap();
+        let inherited = HELD.with_borrow(|held| held[0].file.try_clone()).unwrap();
+        drop(ex);
+        assert!(shared_within(&d, Duration::ZERO).is_ok());
+        drop(inherited);
         let _ = std::fs::remove_dir_all(d);
     }
 
