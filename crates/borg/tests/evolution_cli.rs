@@ -375,7 +375,7 @@ fn scheduling_can_be_selected_interactively_before_detection_without_selecting_a
     assert_eq!(h.policy()["features"], json!(["scheduling"]));
     assert!(!h.path(".config/borg/collectives.json").exists() && !h.path(".local").exists());
     let guide = fs::read_to_string(h.path(SKILL).join("SKILL.md")).unwrap();
-    assert!(guide.contains("borg schedule run --label build -- cargo build"));
+    assert!(guide.contains("borg schedule run --label NAME -- COMMAND"));
     assert!(!guide.contains("borg tell") && !guide.contains("borg learn"));
 }
 

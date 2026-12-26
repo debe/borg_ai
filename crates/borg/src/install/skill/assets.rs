@@ -38,6 +38,15 @@ const RETIRED: &[(&str, &[&str])] = &[
             "d09c66595f93c83d24bce052a75a3e77af4d124a953fada0c64af2defac5b84a",
             "d25988cd83bd2bd73e6886bec937b83d16d3cf8773d2a542b27beb4e696ea2eb",
             "f423daed5d0b9aff440a412ddde29381aa34d6e42d982484f1f67f4f23655bf1",
+            // 0.18.0, one per text that a selection gives.
+            "322c6f7c98166bf986ffcd6989dc3129a276567f06b90e28ad05c6f3b1100071",
+            "586a7fdfafb313d93e13a08b9498640f8039b9d9ca79626d088d061296a479e5",
+            "6a9b14cb9bf60c47f37b0ff60e94f25ad9915fb7890e3c67948c660557c48bde",
+            "7344db8925b75d630b537f7dea8655a6a8a4c72e40c52ce0b497126844d866fe",
+            "8ba6af594a675778ccfdea75990b1eb6729c7074ec9f287aa0fea5a3689b13cc",
+            "8e9b4c58e6488311d021cec832ac7165a0be498f48956dbcf5580bba190ef411",
+            "cbaf6c11e2140aa70de371cf801e091f7aad473503c9aac298bc48045613a040",
+            "f54880207f9265835a128c2663624046a56a3df10e9f718039e035c586aac375",
         ],
     ),
     (
@@ -47,13 +56,26 @@ const RETIRED: &[(&str, &[&str])] = &[
             // 0.17.0 and 0.17.1, one per text that a selection gives.
             "01c72ea7a7a77705392dffbc9f5feb103eedddd4250997e99c274d62272051a3",
             "08cc01dcccffa219cf8f1178e956392b7d189a00a302f8d5563342f1310c4e8a",
+            // 0.18.0, one per text that a selection gives.
+            "81dbb760004f627ed4015f87b38fb9f14f1c0e1c09340e87b8b1eddf7173cc94",
+            "eaa34f3841aeb3fe7331f2bd9e1a023fb13f6a88d887093b5dec699d55f04094",
         ],
     ),
     (
         "references/handoff.md",
         &["f6f66d76baa661fe99d1c48eb2770b799105f8b5245caa1257fc8ff01514ba75", "8204315f5d621e2576767e94d273453ee7d684425f7b6b41a40bfe29c7c91b6b"],
     ),
-    ("references/team.md", &["dff8a4c8e998716f4b63eac869fb5b59b8f9c55abe5f5dc327c795746827c1bf"]),
+    (
+        "references/team.md",
+        &[
+            "dff8a4c8e998716f4b63eac869fb5b59b8f9c55abe5f5dc327c795746827c1bf",
+            // 0.18.0, one per text that a selection gives.
+            "084ba3f5122be606ede9096e95c027b2d07e932927fff1d3c9529d4b1c3bf032",
+            "2f85cfaab3650cfb59e153f6da72b47f841abe42ff6dd2663a99932060123019",
+            "596d1984067250f4fc7d9b66f08f9dfafe8ba6050d890014bf01489f0053a088",
+            "cda0a0bf9c64fb227406ba17b49d2bdf2c55597b425d37eedb8c0f5049a54fea",
+        ],
+    ),
     ("references/vectors.md", &["43a13ef68771fde0c5222e55caa61be3b29ee40ee00979ea69717a3cafd833fc"]),
     (
         "references/troubleshooting.md",
@@ -64,6 +86,25 @@ const RETIRED: &[(&str, &[&str])] = &[
             "9231cc82285794c11d781ce80a13c22e2e59a5a05ad652f485eaef2eb9874103",
             "b8f45038ef05c979ec1e4cd2e937636a5f0e62a5959e7a7040da23a59a8d0b81",
             "c224056bb5be91b4b1a19a9ce43220b13eb12c1363f2d805ac101ab9b03b2f7f",
+            // 0.18.0, one per text that a selection gives.
+            "36b7241bb3554bf91869b176e0af5b2d2d05357198e74f5bacc23a3bd7b66013",
+            "422678d3d9ee6378e570fad1d603732091c5396163b0b31db4c5f9c551dc56fd",
+            "79cf221fc2d0581eda99ceef5fddcb4a76e039988c6433af0a737b3c87def694",
+            "9038b9c4c6516eda01a19b64631b1b9ad2a6697a0c3224cf3472606652d30a91",
+        ],
+    ),
+    (
+        "references/erase.md",
+        &[
+            // 0.18.0, one per text that a selection gives.
+            "f3d870b97f62e8807b1dbd3629ccdadf8b81d0bfd2fd6f5b757b2c9ec980c8c6",
+        ],
+    ),
+    (
+        "references/hand-over.md",
+        &[
+            // 0.18.0, one per text that a selection gives.
+            "388539ab499743ffe54d6b1ad92ec3718a697a00b6f80dc3c0b7725461a08ec3",
         ],
     ),
     (
