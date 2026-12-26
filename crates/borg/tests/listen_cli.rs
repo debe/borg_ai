@@ -971,6 +971,13 @@ fn a_waiting_ask_wakes_nothing_while_a_check_of_the_session_runs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A borg of the test's own at `to`. Another process writes it: if this one did, a program that another
+/// test starts meanwhile could inherit the open file, and the kernel runs none that is open for writing.
+#[cfg(target_os = "linux")]
+fn copy_borg(to: &Path) {
+    assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_borg")).arg(to).status().unwrap().success());
+}
+
 /// The running binary of `pid` was replaced on disk and this process still runs it (Linux: `/proc`).
 #[cfg(target_os = "linux")]
 fn runs_deleted(pid: i32) -> bool {
@@ -989,7 +996,7 @@ fn a_reinstall_keeps_message_cancellation_and_waits_for_all_receipts() {
     opt_in(&root, &work, "s-oc");
     oc("stop", json!({}));
     let exe = root.join("borg");
-    std::fs::copy(env!("CARGO_BIN_EXE_borg"), &exe).unwrap();
+    copy_borg(&exe);
     let mut w = Waiter::spawn_from(&exe, &root, &work, "--stream", "s-oc", Stdio::piped());
     let mut notes = Vec::new();
     let first = send(&root, &work, "tell", "s-oc", "first");
@@ -1007,7 +1014,7 @@ fn a_reinstall_keeps_message_cancellation_and_waits_for_all_receipts() {
     w.answer(&json!({"sent":[second]}));
     let new = root.join("new");
     if std::fs::hard_link(env!("CARGO_BIN_EXE_borg"), &new).is_err() {
-        std::fs::copy(env!("CARGO_BIN_EXE_borg"), &new).unwrap();
+        copy_borg(&new);
     }
     std::fs::rename(new, &exe).unwrap();
     policy(&root, &[]);
@@ -1034,7 +1041,7 @@ fn a_waiter_restarts_on_a_reinstalled_borg_only_once_its_wake_is_answered() {
     let check = asked_at_stop(&root, &work, &env, "s-oc");
     let exe = root.join("exe/borg");
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_borg"), &exe).unwrap();
+    copy_borg(&exe);
     let mut w = Waiter::spawn_from(&exe, &root, &work, "--stream", "s-oc", Stdio::piped());
     let mut notes = Vec::new();
     let id = format!("L@{check}:Mdrain");
@@ -1043,7 +1050,7 @@ fn a_waiter_restarts_on_a_reinstalled_borg_only_once_its_wake_is_answered() {
     // The reinstall: another file at the path the waiter was started by.
     let new = root.join("exe/borg.new");
     if std::fs::hard_link(env!("CARGO_BIN_EXE_borg"), &new).is_err() {
-        std::fs::copy(env!("CARGO_BIN_EXE_borg"), &new).unwrap();
+        copy_borg(&new);
     }
     std::fs::rename(&new, &exe).unwrap();
     assert!(runs_deleted(w.pid));
