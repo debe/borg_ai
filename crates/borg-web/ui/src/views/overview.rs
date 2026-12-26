@@ -14,7 +14,7 @@ use crate::views::ranking::{Load, headline};
 /// Change of the last 7 days against the 7 before, or None without a base.
 pub fn delta(s: &Stats, f: impl Fn(&crate::api::Totals) -> f64) -> Option<f64> {
     let (now, before) = (f(&s.last(7)), f(&s.before_last(7)));
-    (before > 0.0).then(|| (now - before) / before)
+    (before > 0.0).then_some((now - before) / before)
 }
 
 /// Rows per day of the given kinds' counts.

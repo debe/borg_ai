@@ -84,7 +84,7 @@ fn trend(num: &[f64], den: &[f64]) -> Option<f64> {
         return None;
     }
     let (now, before) = (window(num, 0, 4) / a, window(num, 4, 4) / b);
-    (before > 0.0).then(|| now / before - 1.0)
+    (before > 0.0).then_some(now / before - 1.0)
 }
 
 /// The note on a series history cannot derive (lesson sources, merges, repeated vetoes): from which

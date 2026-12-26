@@ -300,7 +300,7 @@ pub(crate) const SEED: u64 = 0x006f_7065;
 /// sessions (the session's rewards are not independent), drawn with memory::Rng from `seed`:
 /// deterministic.
 pub fn snips(units: &[(f64, f64, usize)], seed: u64) -> Estimate {
-    let ratio = |sw: f64, swr: f64| (sw > 0.0).then(|| swr / sw);
+    let ratio = |sw: f64, swr: f64| (sw > 0.0).then_some(swr / sw);
     let sw: f64 = units.iter().map(|u| u.0).sum();
     let sw2: f64 = units.iter().map(|u| u.0 * u.0).sum();
     let value = ratio(sw, units.iter().map(|u| u.0 * u.1).sum());

@@ -935,7 +935,7 @@ impl Withheld {
         self.withheld += withheld;
         self.outright += either.len() - withheld;
         self.offered += offered.len();
-        self.psi = (self.offered > 0).then(|| sum / self.offered as f64);
+        self.psi = (self.offered > 0).then_some(sum / self.offered as f64);
         self.refused += usize::from(r.log.refused);
         self.fallbacks += usize::from(r.log.fallback);
         self.dropped += u64::from(r.log.dropped);
@@ -3014,14 +3014,14 @@ pub fn render(r: &Report) -> String {
         w.withheld,
         w.withholding,
         w.candidates,
-        percent((w.candidates > 0).then(|| w.withholding as f64 / w.candidates as f64)),
+        percent((w.candidates > 0).then_some(w.withholding as f64 / w.candidates as f64)),
         w.outright,
         percent(w.psi),
         w.offered,
         w.refused,
-        percent((w.candidates > 0).then(|| w.refused as f64 / w.candidates as f64)),
+        percent((w.candidates > 0).then_some(w.refused as f64 / w.candidates as f64)),
         w.fallbacks,
-        percent((w.candidates > 0).then(|| w.fallbacks as f64 / w.candidates as f64)),
+        percent((w.candidates > 0).then_some(w.fallbacks as f64 / w.candidates as f64)),
         w.dropped,
         w.refusals
     ));

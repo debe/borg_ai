@@ -143,7 +143,7 @@ pub fn of(counts: &BTreeMap<String, u64>) -> Yield {
         no,
         stamps,
         missed,
-        share: (answered > 0).then(|| no as f64 / answered as f64),
+        share: (answered > 0).then_some(no as f64 / answered as f64),
         reward: no as f64 - STAMP_W * stamps as f64 - MISSED_W * missed as f64,
         alpha: STAMP_W,
         beta: MISSED_W,
