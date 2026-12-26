@@ -181,7 +181,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // Linux keeps 15 bytes of a name: the first half of the last letter.
         let program = dir.join("aaaaaaaaaaaaaa\u{e4}");
-        std::os::unix::fs::symlink("/bin/cat", &program).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
         let mut child = std::process::Command::new(&program).stdin(std::process::Stdio::piped()).spawn().unwrap();
         let read = stat(child.id());
         drop(child.stdin.take());

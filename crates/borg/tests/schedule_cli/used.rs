@@ -1,5 +1,6 @@
 //! What a job used, by real commands: what Borg writes down and shows against what the command itself says it
-//! used. Lower bounds come from CPU time really consumed, since a busy machine may give a job less of it.
+//! used. A stand-in under another name is a link to `sh`: a coreutils that is one binary refuses other names.
+//! Lower bounds come from CPU time really consumed, since a busy machine may give a job less of it.
 
 use std::os::unix::fs::PermissionsExt;
 
@@ -117,10 +118,10 @@ fn the_time_borg_gives_leftovers_to_end_does_not_make_a_need_look_smaller() {
 fn a_command_whose_work_a_daemon_may_do_is_measured_in_part() {
     let b = Boxed::new("used-daemon");
     b.caps(1, 512);
-    symlink("/bin/echo", b.work().join("gradlew")).unwrap();
-    success(run(&b, (1, 64), &["./gradlew", "--no-daemon", "build"]));
+    symlink("/bin/sh", b.work().join("gradlew")).unwrap();
+    success(run(&b, (1, 64), &["./gradlew", "-c", ":", "--no-daemon", "build"]));
     let alone = measured(&b).is_some();
-    success(run(&b, (1, 64), &["./gradlew", "build"]));
+    success(run(&b, (1, 64), &["./gradlew", "-c", ":", "build"]));
     let text = fs::read_to_string(b.state("jobs.jsonl")).unwrap();
     let line: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
     assert_eq!((&line["measured"], &line["outcome"]), (&json!("partial"), &json!("finished")));
@@ -140,9 +141,9 @@ fn a_command_that_lets_a_daemon_work_keeps_what_it_asked_for() {
         eprintln!("not checked: two CPUs for one job need a third");
         return;
     }
-    symlink("/bin/sleep", b.work().join("docker")).unwrap();
-    fs::write(b.work().join("image"), "./docker 2.5\n:\n").unwrap();
-    for argv in [&["./docker", "0.6"][..], &["/bin/sh", "-c", "./docker 0.6; :"], &["/bin/sh", "./image"]] {
+    symlink("/bin/sh", b.work().join("docker")).unwrap();
+    fs::write(b.work().join("image"), "./docker -c 'sleep 2.5; :'\n:\n").unwrap();
+    for argv in [&["./docker", "-c", "sleep 0.6; :"][..], &["/bin/sh", "-c", "./docker -c 'sleep 0.6; :'; :"], &["/bin/sh", "./image"]] {
         for _ in 0..4 {
             let out = success(run(&b, (2, 64), argv));
             let text = fs::read_to_string(b.state("jobs.jsonl")).unwrap();
@@ -163,9 +164,9 @@ fn a_target_that_lets_a_daemon_work_is_not_sized_by_the_other_targets() {
         return;
     }
     // Stands in for make, which not every machine has.
-    fs::write(b.work().join("make"), "#!/bin/sh\ncase $1 in lint) sleep 0.6;; *) ./docker 2.5;; esac\n:\n").unwrap();
+    fs::write(b.work().join("make"), "#!/bin/sh\ncase $1 in lint) sleep 0.6;; *) ./docker -c 'sleep 2.5; :';; esac\n:\n").unwrap();
     fs::set_permissions(b.work().join("make"), PermissionsExt::from_mode(0o755)).unwrap();
-    symlink("/bin/sleep", b.work().join("docker")).unwrap();
+    symlink("/bin/sh", b.work().join("docker")).unwrap();
     let target = |argv: &[&str]| {
         let out = success(run(&b, (2, 64), argv));
         let text = fs::read_to_string(b.state("jobs.jsonl")).unwrap();

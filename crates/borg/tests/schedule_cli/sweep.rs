@@ -85,7 +85,7 @@ fn a_launch_removes_the_empty_groups_of_dead_owners_and_no_others() {
     let b = Boxed::new("sweep");
     // The kernel cuts its name inside the last letter, so that it is no text: it must not end the search.
     let program = b.path("aaaaaaaaaaaaaa\u{e4}");
-    std::os::unix::fs::symlink("/bin/cat", &program).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
     let mut worker = Command::new(&program).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     fs::write(full.join("cgroup.procs"), worker.id().to_string()).unwrap();
 
