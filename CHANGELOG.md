@@ -3,6 +3,22 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.18.1 (unreleased)
+
+Jobs of many processes no longer reserve far more memory than they need, and the skill is much shorter.
+
+### Changed
+
+- The skill takes less than half the words: it describes intent and limits, and leaves the flags to `borg help`.
+
+### Fixed
+
+- Files that several processes of a job map, such as Lean's proof files, count once. A Lean build that needs 7.5 GB
+  was measured at 26 GB, so that after three runs other jobs waited for memory that was free. What 0.18.0 measured
+  still counts for a command's next 20 runs; delete `~/.local/state/borg/schedule/usage.json` to start afresh.
+- Under a memory limit, as in a container, cached files no longer count as used memory. Finished builds could leave so
+  many that the next job waited although nothing ran.
+
 ## 0.18.0 (2026-12-26)
 
 Scheduling is on by default, and you can see every local job and what it really uses.
