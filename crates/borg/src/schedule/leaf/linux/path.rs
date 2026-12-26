@@ -46,8 +46,9 @@ pub(super) fn parent_key(id: &LeafId) -> blake3::Hash {
     key.finalize()
 }
 
-pub(super) fn creation_parent() -> io::Result<Parent> {
-    let (mount, current) = platform::cgroup(0).ok_or_else(unavailable)?;
+/// Where the group of a job is made: in the group of `pid`, zero for this process, or beside a dedicated one.
+pub(super) fn creation_parent(pid: u32) -> io::Result<Parent> {
+    let (mount, current) = platform::cgroup(pid).ok_or_else(unavailable)?;
     let root = fd::root(&mount)?;
     creation_from(root, relative(&mount, &current)?)
 }

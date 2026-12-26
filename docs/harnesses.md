@@ -31,8 +31,10 @@ Per harness: [omp](../adapters/omp/README.md) · [opencode](../adapters/opencode
 | A message wakes an idle session ([details](commands.md#waking-a-session)) | yes | yes | yes | yes | **no** |
 | **Scheduling:** `borg schedule run` | yes | yes | yes | yes | yes |
 
-Scheduling uses no hook: the `borg` skill tells the agent which command to run. It is off until you turn it on
-([Local jobs](commands.md#local-jobs)).
+Scheduling uses no hook: the `borg` skill tells the agent which command to run. It is on by default
+([Local jobs](commands.md#local-jobs)). If a harness runs its commands in a sandbox that cannot write to
+`~/.local/state/borg` or has a `/dev/shm` of its own, Borg refuses the job with exit code 125 and says so. The agent
+then asks you to let that command run outside the sandbox.
 
 Borg's own model calls for learning need a logged-in `claude`, `omp` or `opencode` on `PATH`. With only Codex,
 set `BORG_PREDICT_MODEL=codex:<model>` and `BORG_LEARN_MODEL=codex:<model>`. Antigravity can't run them.

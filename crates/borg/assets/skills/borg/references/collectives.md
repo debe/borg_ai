@@ -30,7 +30,7 @@ wiring borg if some repos must stay private.
 | Key | Where | Meaning |
 |---|---|---|
 | `default` | top | `"off"` (the default when the file exists) or a collective's name: where repos no rule matches go |
-| `off` | top | Paths no collective may ever see: the hooks do nothing there and leave no trace |
+| `off` | top | Paths no collective may ever see: the hooks do nothing there and leave no trace. A job queued with `borg schedule` is still recorded, on this machine only |
 | `collectives` | top | The list of collectives |
 | `personal` | top | Unused since 0.7.4 and still accepted: a personal lesson stays in the collective it was learned in. Leave it or drop it |
 | `engineers` | top | One person's several git emails counted as one engineer (trust, status, top). Never synced |

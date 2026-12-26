@@ -95,7 +95,8 @@ borg mesh invite --collective acme                                              
 borg setup --join BORG1... --paths ~/work/acme                                  # each engineer
 ```
 
-- **Off repos.** Setup asks which repos no collective may ever see and where every other repo goes.
+- **Off repos.** Setup asks which repos no collective may ever see and where every other repo goes. Jobs queued in an
+  off repo are still [recorded](commands.md#linux-and-macos) on the engineer's own machine, with the repo's name.
 - **Relay.** Choose it before the first invite: every member must use the same one, and each ticket carries it. Without
   `--relay`, setup asks. A company relay keeps even the metadata in-house: [Running your own relay](relay.md). With
   `--relay disabled`, setup offers no first invite: run `borg mesh invite` once the mesh daemon runs.

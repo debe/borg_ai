@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable)]
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -54,6 +55,52 @@ fn the_skill_installs_borg_as_borg_itself_says() {
 #[test]
 fn both_plugins_give_the_same_instructions() {
     assert_eq!(read(SKILL), read("plugins/opencode/SKILL.md"), "copy {SKILL} to plugins/opencode/");
+}
+
+/// Setup keeps a saved selection unless it is told another one, so the command has to name the user's answer.
+#[test]
+fn the_skills_setup_command_carries_the_answer_over_a_saved_selection() {
+    let skill = read(SKILL);
+    let command = skill.lines().find(|line| line.starts_with("borg setup --yes ")).expect("the setup command");
+    let root = std::env::temp_dir().join(format!("borg-plugins-{}", std::process::id()));
+    let selection = root.join(".config/borg/evolution.json");
+    std::fs::create_dir_all(selection.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(root.join("code")).unwrap();
+    std::fs::write(&selection, r#"{"features":["messaging","learning"]}"#).unwrap();
+    let home = root.to_str().unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_borg"))
+        .args(command.replace('~', home).split_whitespace().skip(1))
+        .args(["--no-vectors", "--harness", "claude", "--home", home])
+        .env_clear()
+        .env("BORG_UPDATE_CHECK", "off")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&selection).unwrap()).unwrap();
+    let guidance = std::fs::read_to_string(root.join(".claude/skills/borg/SKILL.md")).unwrap_or_default();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(saved["features"], serde_json::json!(["messaging", "learning", "scheduling"]), "{command}: {out:?}");
+    assert!(guidance.contains("borg schedule run"), "{command}: {out:?}");
+}
+
+/// Whoever removes borg with its data has to know every folder that holds some.
+#[test]
+fn every_removal_section_names_all_the_data_that_stays() {
+    for (page, heading) in [
+        ("README.md", "\n## Upgrade and uninstall\n"),
+        ("docs/configuration.md", "\n### Uninstall\n"),
+        (SKILL, "\n## Removing Borg\n"),
+        ("crates/borg/assets/skills/borg/references/troubleshooting.md", "\n## Undo\n"),
+    ] {
+        let text = read(page);
+        let (_, section) = text.split_once(heading).unwrap_or_else(|| panic!("{page}: no {heading:?}"));
+        let section = section.split("\n## ").next().unwrap_or_default();
+        for folder in ["`~/.local/share/borg`", "`~/.config/borg`", "`~/.local/state/borg`"] {
+            assert!(section.contains(folder), "{page} leaves out {folder}");
+        }
+    }
 }
 
 /// Claude's plugin directory refuses links, and npm leaves them out.

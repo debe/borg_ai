@@ -166,8 +166,8 @@ pub(super) fn subreaper() -> bool {
 
 pub(super) fn live_children(group: u32, guard: Option<u32>, subreaper: bool) -> bool {
     // On Linux the single-threaded subreaper has adopted the leader's orphans before WEXITED.
-    // We reap nothing during supervision. If only our two known children remain, no intervening
-    // fork can be hidden by a reap and we can avoid walking every process on the host.
+    // Of the group we reap nothing during supervision, and nothing else while this looks. If only our two known
+    // children remain, no intervening fork can be hidden by a reap and we can avoid walking every process on the host.
     if subreaper
         && let Some(watch) = guard
         && only_children(group, watch)
@@ -177,8 +177,50 @@ pub(super) fn live_children(group: u32, guard: Option<u32>, subreaper: bool) -> 
     scan_group(group, guard, members).unwrap_or(true)
 }
 
+/// Whether a process of the group still runs its program. One that is unknown counts.
+pub(super) fn working(group: u32, guard: Option<u32>) -> bool {
+    let inert = |pid: libc::pid_t| inert(pid, group, guard) || u32::try_from(pid).is_ok_and(exiting);
+    members(group).is_none_or(|pids| !pids.into_iter().all(inert))
+}
+
+/// Whether every thread of `pid` is on its way out of the kernel. It takes a process out of its cgroup before it
+/// makes a zombie of it.
+#[cfg(target_os = "linux")]
+fn exiting(pid: u32) -> bool {
+    match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(threads) => leaving(threads.flatten().map(|thread| std::fs::read(thread.path().join("stat")))),
+        Err(e) => gone(&e),
+    }
+}
+
+/// Every thread, by its `stat`. One that vanished meanwhile has left.
+#[cfg(target_os = "linux")]
+fn leaving(mut threads: impl Iterator<Item = io::Result<Vec<u8>>>) -> bool {
+    /// Wire: `PF_EXITING` of the kernel's `sched.h`, in the flags of `/proc/<pid>/stat`.
+    const EXITING: u64 = 4;
+    // State, parent, group, session, terminal, its group, and then the flags.
+    let flags = |bytes: &[u8]| stat_fields(bytes)?.nth(6)?.parse::<u64>().ok();
+    threads.all(|stat| match stat {
+        Ok(bytes) => flags(&bytes).is_some_and(|flags| flags & EXITING != 0),
+        Err(e) => gone(&e),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exiting(_: u32) -> bool {
+    false
+}
+
+/// The children of this single-threaded process, also those that ended.
+const CHILDREN: &str = "/proc/thread-self/children";
+
 fn only_children(leader: u32, watch: u32) -> bool {
-    let Ok(text) = std::fs::read_to_string("/proc/thread-self/children") else { return false };
+    let Ok(text) = std::fs::read_to_string(CHILDREN) else { return false };
     let mut children = text.split_ascii_whitespace().map(str::parse::<u32>);
     match (children.next(), children.next(), children.next()) {
         (Some(Ok(a)), Some(Ok(b)), None) => (a, b) == (leader, watch) || (a, b) == (watch, leader),
@@ -232,6 +274,21 @@ pub(super) fn reap(pid: libc::pid_t) -> io::Result<libc::rusage> {
 pub(super) fn reap_orphans(group: libc::pid_t) {
     // SAFETY: waitpid only reaps our own adopted children. Does not wait for daemonized jobs.
     while unsafe { libc::waitpid(-group, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+}
+
+/// Reaps the adopted children that ended outside the group of `leader`. The watchdog never leaves that group. The
+/// leader can, and its status and usage are still to be read.
+pub(super) fn reap_strays(leader: libc::pid_t) {
+    let text = std::fs::read_to_string(CHILDREN).unwrap_or_default();
+    for pid in text.split_ascii_whitespace().filter_map(|pid| pid.parse::<libc::pid_t>().ok()).filter(|&pid| pid != leader) {
+        // SAFETY: both only take integers and a null output. The number is that of an unreaped child of this
+        // process, so nobody else has it.
+        unsafe {
+            if libc::getpgid(pid) != leader {
+                libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+            }
+        }
+    }
 }
 
 pub(super) fn cpu_ms(usage: &libc::rusage) -> Option<u64> {
@@ -325,5 +382,34 @@ mod tests {
         current.birth ^= 1;
         assert!(!current.alive());
         assert!(!current.group_alive());
+    }
+
+    /// The kernel marks a thread long before it is a zombie, and keeps the mark there.
+    #[test]
+    fn who_is_about_to_end_runs_no_program_any_more() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        assert!(!exiting(std::process::id()));
+        let mut child = Command::new("cat").process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        assert!(!exiting(pid) && working(pid, None));
+        drop(child.stdin.take());
+        // SAFETY: waitid writes one siginfo to a valid place, and WNOWAIT leaves the zombie to `child`.
+        assert_eq!(unsafe { libc::waitid(libc::P_PID, pid, &mut std::mem::zeroed(), libc::WEXITED | libc::WNOWAIT) }, 0);
+        assert!(exiting(pid) && !working(pid, None));
+        child.wait().unwrap();
+        assert!(exiting(pid), "and one that is gone does not either");
+    }
+
+    /// Some threads of a program end while others go on.
+    #[test]
+    fn one_running_thread_is_a_program_that_runs() {
+        let thread = |flags: u64| Ok(format!("45 (a) b) R 1 45 45 0 -1 {flags} 0 0 0\n").into_bytes());
+        let ended = || Err(io::Error::from_raw_os_error(libc::ESRCH));
+        assert!(leaving([thread(0x40_0044), ended()].into_iter()));
+        for running in [thread(0x40_0040), Ok(b"45 (a".to_vec()), Err(io::ErrorKind::PermissionDenied.into())] {
+            assert!(!leaving([thread(0x40_0044), running, ended()].into_iter()));
+        }
     }
 }

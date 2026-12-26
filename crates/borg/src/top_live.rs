@@ -2,24 +2,39 @@
 //! alternate screen, fits the window, and quits on `q`, Esc or Ctrl-C with the terminal as it was.
 //!
 //! Under the header, a line on borg itself when it has news (top.rs `version_line`: a newer release, a
-//! member on another mesh protocol). The screen per collective: a header with the drones by state, then the drones as a table with what
+//! member on another mesh protocol), then the local jobs (jobs.rs). The screen per collective: a header with the drones by state, then the drones as a table with what
 //! each is doing and its unread messages, its lesson selection line (top.rs `Selection`) when it has
 //! one, its hand-offs not taken yet, then the collective's last few messages. `frame` is pure over its inputs (`Coll`); `run` is
 //! the terminal around it, and acknowledges the messages to the engineer a frame showed when no
-//! session runs it (`acknowledge_shown`, top.rs `engineer_looks`). Piped or with `--once` / `--json`,
+//! session runs it (`acknowledge_shown`, top.rs `engineer_looks`). `j` changes to a screen of jobs alone
+//! (jobs.rs `Place`), then the finished ones, which shows no message and so acknowledges none. Piped or with `--once` / `--json`,
 //! `borg top` prints once instead (top.rs).
+//!
+//! Costs: O(jobs + drones) per frame, besides each collective's recent messages. A gathering reads the
+//! scheduler's queue and policy once and each live job's process at most once (schedule/board.rs), and the
+//! tail of the finished jobs only when their file changed (schedule/journal/recent.rs); the
+//! collectives' own part (top.rs `gather`) reads their stores, and collectives.json again for each of them.
+//! A key (keys.rs) redraws what the last gathering read and reads nothing itself.
 
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::clock::ago;
 use crate::collective::Share;
 use crate::msg::Message;
 use crate::presence::State;
+use crate::schedule::{Board, Past, Recent, Watch};
 use crate::top::{self, Drone, Inbox};
+
+mod jobs;
+mod keys;
+
+use jobs::Place;
+pub(crate) use jobs::printed;
+use keys::{Action, Keys};
 
 /// One collective's data for a frame.
 pub struct Coll {
@@ -111,15 +126,7 @@ impl Ln {
 
 /// Local wall-clock time of `ms` as HH:MM:SS.
 fn clock(ms: i64) -> String {
-    let t = (ms / 1000) as libc::time_t;
-    // SAFETY: `libc::tm` holds only integers and a `*const c_char` (`tm_zone`), so all-zero bytes are a
-    // valid value (null pointer, zero fields).
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers come from live, correctly typed locals that outlive the call;
-    // `localtime_r` is the reentrant variant and writes only into `tm`.
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return "--:--:--".into();
-    }
+    let Some(tm) = crate::clock::local(ms) else { return "--:--:--".into() };
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
@@ -164,23 +171,22 @@ struct Frame<'a> {
     shown: Shown<'a>,
 }
 
-fn job_rows(jobs: &[String]) -> impl Iterator<Item = Ln> + '_ {
-    jobs.iter().enumerate().map(|(i, job)| Ln::default().add(if i == 0 { St::Bold } else { St::Plain }, job.as_str()))
-}
-
 /// The screen: at most `h` lines of at most `w` columns, and per collective (its index in `cs`) the
 /// messages its lines show: those within the height whose line, cut to the width, still shows some of
 /// its text: a line cut before the text names only who wrote to whom, and `run` acknowledges what the
 /// engineer read, as msg.rs `deliver` shows a drone at least the start of a message's text. Both
 /// the version notice and local jobs occupy space before any message line is numbered.
-pub fn frame<'a>(cs: &'a [Coll], header: (Option<&str>, &[String]), now: i64, size: Size, color: bool) -> (Vec<String>, Shown<'a>) {
+pub fn frame<'a>(cs: &'a [Coll], header: (Option<&str>, Option<&Board>), now: i64, size: Size, color: bool) -> (Vec<String>, Shown<'a>) {
     let (w, h) = size;
     let (version, jobs) = header;
-    let mut lines = vec![headline(cs, now, w)];
+    let jobs = jobs.filter(|b| b.has_news());
+    let mut lines = vec![headline(cs, jobs.is_some(), now, w)];
     if let Some(v) = version {
         lines.push(Ln::default().add(St::Yellow, v));
     }
-    lines.extend(job_rows(jobs));
+    if let Some(b) = jobs {
+        lines.extend(jobs::section(b, lines.len(), size));
+    }
     if cs.is_empty() {
         lines.push(Ln::default());
         lines.push(Ln::default().add(St::Dim, "no drones yet: sessions show here once their hooks run (borg setup wires them)"));
@@ -196,16 +202,13 @@ pub fn frame<'a>(cs: &'a [Coll], header: (Option<&str>, &[String]), now: i64, si
     (frame.lines.iter().take(h).map(|l| l.render(w, color)).collect(), frame.shown)
 }
 
-fn error_frame(error: &top::TopError, jobs: &[String], size: Size, color: bool) -> Vec<String> {
-    let error = format!("borg top: {error}");
-    if jobs.is_empty() {
-        return vec![error];
-    }
+fn error_frame(error: &str, jobs: Option<&Board>, size: Size, color: bool) -> Vec<String> {
+    let Some(jobs) = jobs.filter(|b| b.has_news()) else { return vec![error.to_owned()] };
     let (w, h) = size;
-    std::iter::once(Ln::default().add(St::Plain, error)).chain(job_rows(jobs)).take(h).map(|l| l.render(w, color)).collect()
+    std::iter::once(Ln::default().add(St::Plain, error)).chain(jobs::section(jobs, 1, size)).take(h).map(|l| l.render(w, color)).collect()
 }
 
-fn headline(cs: &[Coll], now: i64, w: usize) -> Ln {
+fn headline(cs: &[Coll], jobs: bool, now: i64, w: usize) -> Ln {
     let all: Vec<&Drone> = cs.iter().flat_map(|c| &c.drones).collect();
     let count = |s: State| all.iter().filter(|d| d.state == s && !d.paused).count();
     let head = Ln::default()
@@ -215,9 +218,15 @@ fn headline(cs: &[Coll], now: i64, w: usize) -> Ln {
         .add(St::Cyan, format!("{} waiting ", count(State::Waiting)))
         .add(St::Yellow, format!("{} idle ", count(State::Idle)))
         .add(St::Dim, format!("{} ended", count(State::Ended)));
-    let hint = "q quit";
-    let gap = w.saturating_sub(head.len() + hint.len());
-    if gap >= 2 { head.add(St::Plain, " ".repeat(gap)).add(St::Dim, hint) } else { head }
+    let hints = if jobs { &["j all jobs  q quit", "q quit"][..] } else { &["q quit"] };
+    let gap = |hint: &str| w.saturating_sub(head.len() + hint.len());
+    match hints.iter().find(|hint| gap(hint) >= 2) {
+        Some(hint) => {
+            let gap = gap(hint);
+            head.add(St::Plain, " ".repeat(gap)).add(St::Dim, *hint)
+        }
+        None => head,
+    }
 }
 
 fn board(lines: &mut Vec<Ln>, c: &Coll, now: i64) {
@@ -325,6 +334,13 @@ extern "C" fn on_signal(sig: libc::c_int) {
     }
 }
 
+/// Writes to the terminal at once. One that is gone is an error, not the panic of `print!`.
+fn put(text: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
 /// The terminal while the screen runs: alternate screen, no cursor, keys unbuffered and unechoed.
 /// Dropping it puts everything back.
 struct Term {
@@ -359,16 +375,14 @@ impl Term {
             // does an atomic store, which is async-signal-safe.
             unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) };
         }
-        print!("\x1b[?1049h\x1b[?25l");
-        let _ = std::io::stdout().flush();
+        let _ = put("\x1b[?1049h\x1b[?25l");
         Term { saved }
     }
 }
 
 impl Drop for Term {
     fn drop(&mut self) {
-        print!("\x1b[0m\x1b[?25h\x1b[?1049l");
-        let _ = std::io::stdout().flush();
+        let _ = put("\x1b[0m\x1b[?25h\x1b[?1049l");
         if let Some(t) = self.saved {
             // SAFETY: `t` is a live copy of the `termios` that `tcgetattr` returned; `tcsetattr` only
             // reads it.
@@ -389,26 +403,7 @@ fn size() -> Size {
     }
 }
 
-/// Waits up to `d` for a key; true when it asks to quit (`q`, a lone Esc, Ctrl-C).
-fn key(d: Duration, keys: bool) -> bool {
-    if !keys {
-        std::thread::sleep(d);
-        return false;
-    }
-    let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-    // SAFETY: `fd` is one live, initialised `pollfd` and nfds is 1, so poll touches only that struct.
-    if unsafe { libc::poll(&mut fd, 1, d.as_millis() as libc::c_int) } <= 0 {
-        return false;
-    }
-    let mut buf = [0u8; 16];
-    // SAFETY: `buf` is a live, writable local array and the length passed is exactly its length, so
-    // `read` cannot write past it.
-    let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-    let got = &buf[..n.max(0) as usize];
-    got == [27] || got.iter().any(|b| b"qQ\x03".contains(b))
-}
-
-fn draw(lines: &[String]) {
+fn draw(lines: &[String]) -> std::io::Result<()> {
     let mut out = String::from("\x1b[H");
     for (i, l) in lines.iter().enumerate() {
         if i > 0 {
@@ -418,32 +413,87 @@ fn draw(lines: &[String]) {
         out.push_str("\x1b[K");
     }
     out.push_str("\x1b[J");
-    print!("{out}");
-    let _ = std::io::stdout().flush();
+    put(&out)
 }
+
+/// What one gathering read. The jobs, live and finished, are None with `--dir`, which shows none.
+struct Data {
+    colls: Result<(Vec<Coll>, Option<String>), String>,
+    jobs: Option<(Board, Past)>,
+}
+
+impl Data {
+    fn gather(dir: Option<&str>, recent: &mut Recent, watch: &mut Watch) -> Self {
+        let now = crate::learn::now_ms();
+        let colls = top::gather(dir, now).map_err(|e| format!("borg top: {e}"));
+        let drones = || colls.iter().flat_map(|(cs, _)| cs).flat_map(|c| &c.drones);
+        let jobs = dir.is_none().then(|| (crate::schedule::board(drones(), watch), recent.past(drones(), now)));
+        Self { colls, jobs }
+    }
+}
+
+/// What the screen keeps from one frame to the next.
+struct Screen {
+    color: bool,
+    /// Whose messages a frame acknowledges (top.rs `engineer_dir`), and those it already did.
+    cwd: String,
+    acked: HashSet<String>,
+    /// Where the jobs-only view stands, while it is open.
+    place: Option<Place>,
+}
+
+impl Screen {
+    fn lines(&mut self, data: &Data, size: Size) -> Vec<String> {
+        if let (Some(place), Some((jobs, past))) = (&mut self.place, &data.jobs) {
+            return place.screen(jobs, past, data.colls.as_ref().err().map(String::as_str), size, self.color);
+        }
+        let jobs = data.jobs.as_ref().map(|(live, _)| live);
+        match &data.colls {
+            Ok((cs, version)) => {
+                let now = crate::learn::now_ms();
+                let (lines, shown) = frame(cs, (version.as_deref(), jobs), now, size, self.color);
+                acknowledge_shown(cs, &shown, &self.cwd, crate::msg::caller, &mut self.acked, now);
+                lines
+            }
+            Err(e) => error_frame(e, jobs, size, self.color),
+        }
+    }
+
+    /// Opens the jobs-only view at its top, or closes it.
+    fn toggle(&mut self) {
+        self.place = if self.place.is_none() { Some(Place::default()) } else { None };
+    }
+}
+
+/// Display: how old what the live screen shows may get before it gathers again.
+const REFRESH: Duration = Duration::from_secs(1);
 
 /// The live screen until the engineer quits.
 pub fn run(dir: Option<&str>) -> i32 {
-    let color = std::env::var_os("NO_COLOR").is_none();
+    let mut screen = Screen { color: std::env::var_os("NO_COLOR").is_none(), cwd: top::engineer_dir(dir), acked: HashSet::new(), place: None };
     let term = Term::enter();
-    let keys = term.saved.is_some();
-    // The messages to the engineer this screen already acknowledged (top.rs `acknowledge`), as whom.
-    let (mut acked, cwd) = (HashSet::new(), top::engineer_dir(dir));
+    let mut keys = Keys::new(term.saved.is_some());
+    let (mut recent, mut watch) = (Recent::new(), Watch::default());
+    let mut data = Data::gather(dir, &mut recent, &mut watch);
+    let mut due = Instant::now() + REFRESH;
     while !STOP.load(Ordering::SeqCst) {
-        let now = crate::learn::now_ms();
-        let size = size();
-        let jobs = if dir.is_none() { crate::schedule::top_lines() } else { Vec::new() };
-        let lines = match top::gather(dir, now) {
-            Ok((cs, version)) => {
-                let (lines, shown) = frame(&cs, (version.as_deref(), &jobs), now, size, color);
-                acknowledge_shown(&cs, &shown, &cwd, crate::msg::caller, &mut acked, now);
-                lines
-            }
-            Err(e) => error_frame(&e, &jobs, size, color),
-        };
-        draw(&lines);
-        if key(Duration::from_secs(1), keys) {
+        if draw(&screen.lines(&data, size())).is_err() {
             break;
+        }
+        match keys.next(due) {
+            Action::Refresh => {
+                data = Data::gather(dir, &mut recent, &mut watch);
+                due = Instant::now() + REFRESH;
+            }
+            Action::Redraw => {}
+            Action::Quit => break,
+            Action::Jobs if data.jobs.is_some() => screen.toggle(),
+            Action::Jobs => {}
+            Action::Scroll(by) => {
+                if let Some(place) = &mut screen.place {
+                    place.scroll(by);
+                }
+            }
         }
     }
     drop(term);
@@ -479,16 +529,16 @@ mod tests {
             select: None,
             handoffs: Vec::new(),
         }];
-        let f = frame(&cs, (None, &[]), 10_000_000, (100, 6), false).0;
+        let f = frame(&cs, (None, None), 10_000_000, (100, 6), false).0;
         assert_eq!(f.len(), 6, "{f:#?}");
         assert!(f.iter().all(|l| l.chars().count() <= 100), "{f:#?}");
-        assert!(frame(&cs, (None, &[]), 10_000_000, (40, 6), false).0.iter().all(|l| l.chars().count() <= 40));
+        assert!(frame(&cs, (None, None), 10_000_000, (40, 6), false).0.iter().all(|l| l.chars().count() <= 40));
         assert!(f[0].contains("3 drone(s): 0 working 1 waiting 1 idle 0 ended") && f[0].ends_with("q quit"), "{}", f[0]);
         assert!(f[2].starts_with(" corp · team · 3 drone(s)"), "{}", f[2]);
         assert!(f[4].contains("Alice · borg-ai · claude") && f[4].contains("● paused"), "{}", f[4]);
         assert!(f[5].contains("Bob · borg-ai · claude") && !f[5].contains('@') && f[5].contains("bob-laptop"), "{}", f[5]);
         assert!(f[4].contains(" 2    fix"), "the unread count: {}", f[4]);
-        let full = frame(&cs, (None, &[]), 10_000_000, (100, 40), false).0;
+        let full = frame(&cs, (None, None), 10_000_000, (100, 40), false).0;
         let at = full.iter().position(|l| l.starts_with("  MESSAGES  3 in the last day")).expect("the messages section");
         assert!(
             full[at + 1].contains("1m") && full[at + 1].ends_with("Alice · borg-ai · claude #2 asks -> Alice · borg-ai · claude: which test flakes?"),
@@ -496,7 +546,7 @@ mod tests {
             full[at + 1]
         );
         assert_eq!(full.len(), at + 4, "{full:#?}");
-        let empty = frame(&[], (None, &[]), 0, (60, 10), false).0;
+        let empty = frame(&[], (None, None), 0, (60, 10), false).0;
         assert!(empty[2].starts_with("no drones yet"), "{empty:#?}");
     }
 
@@ -514,24 +564,24 @@ mod tests {
             select: None,
             handoffs: Vec::new(),
         }];
-        let ids = |h: usize, w: usize| frame(&cs, (None, &[]), 10_000_000, (w, h), false).1.into_iter().map(|(i, m)| (i, m.id.clone())).collect::<Vec<_>>();
+        let ids = |h: usize, w: usize| frame(&cs, (None, None), 10_000_000, (w, h), false).1.into_iter().map(|(i, m)| (i, m.id.clone())).collect::<Vec<_>>();
         let all: Vec<(usize, String)> = cs[0].inbox.recent.iter().map(|m| (0, m.id.clone())).collect();
-        let (lines, _) = frame(&cs, (None, &[]), 10_000_000, (200, 40), false);
+        let (lines, _) = frame(&cs, (None, None), 10_000_000, (200, 40), false);
         assert_eq!(ids(40, 200), all, "{lines:#?}");
         let at = lines.iter().position(|l| l.starts_with("  MESSAGES")).expect("the messages section");
         assert_eq!(ids(at + 2, 200), all[..1], "the first message line only");
-        let jobs = ["LOCAL JOBS  1 running  0 waiting".into(), "J17 running 2 CPU 1280 MiB integration".into()];
-        let (pushed, shown) = frame(&cs, (None, &jobs), 10_000_000, (200, at + 2), false);
-        assert_eq!(pushed[1..3], jobs);
+        let jobs = jobs::tests::board(1);
+        let (pushed, shown) = frame(&cs, (None, Some(&jobs)), 10_000_000, (200, at + 2), false);
+        assert_eq!((&pushed[1], &pushed[3]), (&jobs.title, &jobs.lines[0]));
         assert!(shown.is_empty(), "job rows hid the only previously visible message");
-        let (_, shown) = frame(&cs, (None, &jobs), 10_000_000, (200, at + 4), false);
+        let (_, shown) = frame(&cs, (None, Some(&jobs)), 10_000_000, (200, at + 5), false);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].1.id, all[0].1);
         assert!(ids(at + 1, 200).is_empty(), "the section's head, no message");
         // The lines: "  1m    Alice · borg-ai · claude #2 asks -> Alice · borg-ai · claude: " (70 columns)
         // then 18 of text, "  2m    Alice -> collective: " (29) then 15, "  3m    Six of Six on feedfeedfeed
         // -> zzzz9999: " (48) then 4.
-        let line = |w: usize, k: usize| frame(&cs, (None, &[]), 10_000_000, (w, 40), false).0[at + 1 + k].clone();
+        let line = |w: usize, k: usize| frame(&cs, (None, None), 10_000_000, (w, 40), false).0[at + 1 + k].clone();
         assert!(ids(40, 30).is_empty(), "each cut before its text: {:?}", line(30, 0));
         assert_eq!(ids(40, 40), all[1..2], "only the second shows any text: {:?}", line(40, 1));
         assert!(line(49, 2).ends_with("zzzz9999: …") && line(49, 1).ends_with("release at five"), "{:?}", line(49, 2));
@@ -559,11 +609,11 @@ mod tests {
             select: None,
             handoffs: Vec::new(),
         }];
-        let (lines, shown) = frame(&cs, (None, &[]), 10_000_000, (47, 40), false);
+        let (lines, shown) = frame(&cs, (None, None), 10_000_000, (47, 40), false);
         let at = lines.iter().position(|l| l.starts_with("  MESSAGES")).expect("the messages section");
         assert_eq!(lines[at + 1], "  1m    Alice · borg-ai · claude -> engineer: …", "the sender as its drone is named now");
         assert!(shown.is_empty(), "{shown:?}", shown = shown.iter().map(|(_, m)| &m.id).collect::<Vec<_>>());
-        let (lines, shown) = frame(&cs, (None, &[]), 10_000_000, (48, 40), false);
+        let (lines, shown) = frame(&cs, (None, None), 10_000_000, (48, 40), false);
         assert_eq!(lines[at + 1], "  1m    Alice · borg-ai · claude -> engineer: p…");
         assert_eq!(shown.iter().map(|(i, m)| (*i, m.id.clone())).collect::<Vec<_>>(), [(0, m.id.clone())]);
     }
@@ -619,7 +669,7 @@ mod tests {
                 handoffs: Vec::new(),
             },
         ];
-        let (_, shown) = frame(&cs, (None, &[]), 10_000_000, (100, 40), false);
+        let (_, shown) = frame(&cs, (None, None), 10_000_000, (100, 40), false);
         assert_eq!(shown.iter().map(|(i, m)| (*i, m.id.as_str())).collect::<Vec<_>>(), [(0, m.id.as_str())], "the frame shows it");
         let seen = || crate::msg::lines(&home).into_iter().filter(|l| matches!(l, crate::msg::Line::Seen(_))).count();
         let cwd = work.display().to_string();
@@ -650,11 +700,11 @@ mod tests {
             select: Some(line.into()),
             handoffs: Vec::new(),
         }];
-        let full = frame(&cs, (None, &[]), 10_000_000, (200, 40), false).0;
+        let full = frame(&cs, (None, None), 10_000_000, (200, 40), false).0;
         let at = full.iter().position(|l| l.starts_with("  SELECTION ")).expect("the selection line");
         assert_eq!(full[at], format!("  SELECTION {line}"));
         assert!(full[at - 1].contains("Alice · borg-ai · claude #2") && full[at + 1].starts_with("  MESSAGES"), "{full:#?}");
-        assert!(frame(&cs, (None, &[]), 10_000_000, (40, 40), false).0.iter().all(|l| l.chars().count() <= 40));
+        assert!(frame(&cs, (None, None), 10_000_000, (40, 40), false).0.iter().all(|l| l.chars().count() <= 40));
     }
 
     /// The line on borg itself sits right under the header, cut to the width; without one the screen is
@@ -671,11 +721,11 @@ mod tests {
             handoffs: Vec::new(),
         }];
         let v = "borg 9.0.0 is released, this is 0.7.0: borg update";
-        let with = frame(&cs, (Some(v), &[]), 10_000_000, (200, 40), false).0;
-        let without = frame(&cs, (None, &[]), 10_000_000, (200, 40), false).0;
+        let with = frame(&cs, (Some(v), None), 10_000_000, (200, 40), false).0;
+        let without = frame(&cs, (None, None), 10_000_000, (200, 40), false).0;
         assert_eq!(with[1], v);
         assert_eq!(with[0], without[0]);
         assert_eq!(&with[2..], &without[1..], "the rest moves down one line");
-        assert!(frame(&cs, (Some(v), &[]), 10_000_000, (30, 40), false).0[1].chars().count() <= 30);
+        assert!(frame(&cs, (Some(v), None), 10_000_000, (30, 40), false).0[1].chars().count() <= 30);
     }
 }

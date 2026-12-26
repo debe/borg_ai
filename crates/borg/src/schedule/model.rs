@@ -56,7 +56,7 @@ const GAIN_BAR: u128 = 95;
 /// Derived: fixed bandwidth of the experiment, baseline and its immediate neighbors.
 const ARMS: usize = 3;
 
-fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
+pub(super) fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(&(bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
 }
@@ -101,6 +101,11 @@ impl Profile {
         self.recent.len()
     }
 
+    /// Oldest first.
+    pub(super) fn samples(&self) -> impl Iterator<Item = &Observation> {
+        self.recent.iter()
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.len() <= SAMPLES
             && self.memory.clean <= MEMORY_CLEAN
@@ -112,6 +117,11 @@ impl Profile {
 
     pub(super) fn generation(&self) -> Option<NonZeroU64> {
         self.generation
+    }
+
+    /// The memory that throttling or a kill in earlier runs asks for.
+    pub(super) fn pressure_mib(&self) -> u64 {
+        self.memory.pressure()
     }
 
     pub(super) fn phase(&self, capacity: Capacity) -> u8 {
@@ -194,6 +204,16 @@ fn scaled(value: u64, ratio: (u32, u32)) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
+/// What to reserve for a peak.
+pub(super) fn with_margin(peak_mib: u64) -> u64 {
+    scaled(peak_mib, PEAK_MARGIN)
+}
+
+/// Where the nearest-rank tail of `len` sorted values is.
+pub(super) fn tail_rank(len: usize) -> usize {
+    (len * PEAK_PERCENTILE).div_ceil(100).saturating_sub(1)
+}
+
 fn clean_outcome(sample: &Observation) -> bool {
     sample.exit == 0 && !sample.caveats.memory_pressure && !sample.pressure_unknown && sample.high_mib.is_none() && sample.oom_mib.is_none()
 }
@@ -215,8 +235,11 @@ struct Memory {
 impl Memory {
     fn demand(&self, capacity: Capacity, hint: Option<u64>) -> u64 {
         let prior = if self.clean < MEMORY_CLEAN { COLD_MIB.min(capacity.memory_mib) } else { 1 };
-        let pressure = self.pressure.iter().copied().max().unwrap_or_default();
-        hint.unwrap_or(prior).max(self.measured_floor).max(pressure)
+        hint.unwrap_or(prior).max(self.measured_floor).max(self.pressure())
+    }
+
+    fn pressure(&self) -> u64 {
+        self.pressure.iter().copied().max().unwrap_or_default()
     }
 
     fn record(&mut self, recent: &VecDeque<Observation>, sample: &Observation) {
@@ -244,8 +267,8 @@ fn peak_floor(recent: &VecDeque<Observation>, latest: u64) -> u64 {
             upward_only = upward_only.max(peak);
         }
     }
-    let rank = (peaks.len * PEAK_PERCENTILE).div_ceil(100);
-    let (_, tail, _) = peaks.as_mut().select_nth_unstable(rank - 1);
+    let rank = tail_rank(peaks.len);
+    let (_, tail, _) = peaks.as_mut().select_nth_unstable(rank);
     scaled(latest.max(*tail).max(upward_only), PEAK_MARGIN)
 }
 

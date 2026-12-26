@@ -57,7 +57,7 @@ where
     if busy(q, row) {
         return Ok(Err("busy"));
     }
-    let pool = probe(&mut q.rows, index);
+    let pool = probe(&mut q.rows, index).map(|pool| pool.held(q.absent.is_some()));
     let row = &q.rows[index];
     if !live(row) || pool.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH)) {
         return Ok(Err("missing"));

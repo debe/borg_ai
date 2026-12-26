@@ -539,6 +539,12 @@ pub fn session_vars() -> Vec<(&'static str, &'static str)> {
     ALL.iter().filter_map(|h| h.caps().session_env.map(|v| (v, h.name()))).collect()
 }
 
+/// The variables harnesses set to their own pid in every command their model runs (`Caps::pid_env`), each
+/// with its harness, in [`ALL`]'s order.
+pub fn pid_vars() -> Vec<(&'static str, &'static str)> {
+    ALL.iter().filter_map(|h| h.caps().pid_env.map(|v| (v, h.name()))).collect()
+}
+
 /// Every session id set in this process's environment (`session_vars`, trimmed, non-empty), each with
 /// its harness, in `session_vars`' order. More than one when a harness runs inside another's shell (omp
 /// in a Claude Code session): it inherits the outer one's variable too.
@@ -565,11 +571,11 @@ pub fn innermost<'c>(cands: &'c [(String, &'static str)], chain: &[String]) -> O
     chain.iter().find_map(|comm| cands.iter().find(|(_, name)| runs_as(name, comm)))
 }
 
-/// Every harness pid set in this process's environment (`Caps::pid_env`), each with its harness, in
-/// [`ALL`]'s order.
+/// Every harness pid set in this process's environment (`pid_vars`), each with its harness, in their
+/// order.
 pub fn env_pids() -> Vec<(u32, &'static str)> {
     let pid = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u32>().ok());
-    ALL.iter().filter_map(|h| h.caps().pid_env.and_then(pid).map(|p| (p, h.name()))).collect()
+    pid_vars().into_iter().filter_map(|(k, h)| pid(k).map(|p| (p, h))).collect()
 }
 
 /// A directory a harness's own variable names (`CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `CODEX_HOME`,

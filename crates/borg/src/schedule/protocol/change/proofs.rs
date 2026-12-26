@@ -1,5 +1,5 @@
 //! Bounded checking of the production topology (VER-002/004/006/013/017/024).
-//! These markings do not prove quantity arithmetic, clock/OS truth, or durable I/O.
+//! These markings do not prove quantity arithmetic, clock/OS truth, or what a power loss leaves of the queue.
 
 pub(in crate::schedule::protocol) mod world;
 
@@ -89,6 +89,11 @@ impl<'a> Proof<'a> {
     pub(in crate::schedule::protocol) fn proven(&self, property: Property) {
         let result = self.query(property);
         assert!(result.is_proven(), "{}", result.report);
+    }
+
+    pub(in crate::schedule::protocol) fn refuted(&self, property: Property) {
+        let result = self.query(property);
+        assert!(result.is_violated(), "{}", result.report);
     }
 
     pub(in crate::schedule::protocol) fn forbidden(&self, places: &[String]) {

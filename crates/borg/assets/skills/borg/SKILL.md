@@ -42,13 +42,15 @@ collective they belong to is synced with a team over the mesh.
 
 With scheduling on, submit each ready heavy command once. You own the dependencies: if tests need a
 build, wait for its success, then submit independent suites in parallel. Borg queues, supervises and
-learns the resources for the exact command. It does not need a model or a job classification.
+learns the resources for the exact command. It needs no model.
 
 ```sh
-borg schedule run -- cargo build
+borg schedule run --label build -- cargo build
 borg schedule run --label integration -- ./gradlew --no-daemon test
-borg schedule run -- npm run e2e
+borg schedule run --label e2e -- npm run e2e
 ```
+
+Always give a `--label`: what a colleague would call the job, such as `api-tests` (letters, digits, `.`, `_`, `-`).
 
 Borg gives each job a share of the CPUs and RAM, so that sessions on this machine do not all start one
 worker per core. On Linux the job starts on its own CPUs. Borg does not set how many workers a program
@@ -58,19 +60,26 @@ each with its own memory. Give those tools the share, which the job finds in its
 quotes so that the value is read inside the job:
 
 ```sh
-borg schedule run -- sh -c 'exec make -j"$BORG_SCHEDULE_CPU"'
-borg schedule run -- sh -c 'LEAN_NUM_THREADS="$BORG_SCHEDULE_CPU" exec lake build'
+borg schedule run --label build -- sh -c 'exec make -j"$BORG_SCHEDULE_CPU"'
+borg schedule run --label proofs -- sh -c 'LEAN_NUM_THREADS="$BORG_SCHEDULE_CPU" exec lake build'
 ```
+
+A job gets the CPUs it asks for with `--cpu`. Its memory follows earlier runs: less than `--memory-mib`, or more if
+this command needed more. On Linux a job that only waits for CPUs may start on idle ones that others
+have reserved (`borrows` in the status), and is slower whenever these want them back. Give benchmarks and
+timing-sensitive tests `--no-borrow`.
 
 These are examples: look up the setting of the tool at hand. Keep the command the same each time,
 because Borg learns per exact command. Both values are those at the start and do not follow a later
 resize. On macOS nothing confines the job, so the worker count is the only control.
 
 Wait for `run` as for the wrapped command. Do not poll for admission, resubmit a queued command,
-nest runs or bypass the queue on refusal. A label is for people, not identity. For diagnostics use
+nest runs or bypass the queue on refusal. Exit code 125 means that Borg refused: tell the engineer the reason it
+printed. If that is a sandbox, ask to run it outside. For diagnostics use
 `borg schedule status` or `borg schedule estimate -- cargo build`. Only on the engineer's request,
 use the ticket, e.g. `borg schedule resize 17 --cpu 3`. An unconfirmed change may have applied:
-check status rather than retrying it. `--no-daemon` keeps Gradle work in the job. Borg cannot resize
+check status rather than retrying it. A job ends with its command: Borg stops what it leaves behind, so
+start servers that must stay outside a job. `--no-daemon` keeps Gradle work in the job. Borg cannot resize
 JVM heaps, start more workers or account for an existing daemon or external service.
 <!-- borg:end -->
 

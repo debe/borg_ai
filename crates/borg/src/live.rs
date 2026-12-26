@@ -207,6 +207,19 @@ pub fn lock_path(file: &Path) -> PathBuf {
     file.with_extension(format!("{}.lock", file.extension().and_then(|e| e.to_str()).unwrap_or_default()))
 }
 
+/// Opens a file of Borg's own without a new access time. Writing that down can wait for a busy disk (up to 40 s
+/// beside heavy writers), for the first read of a replaced file and once a day after that.
+pub(crate) fn open_quietly(options: &mut std::fs::OpenOptions, flags: libc::c_int, path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(target_os = "linux")]
+    match options.custom_flags(flags | libc::O_NOATIME).open(path) {
+        // Somebody else's file.
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
+        opened => return opened,
+    }
+    options.custom_flags(flags).open(path)
+}
+
 thread_local! {
     /// How many file locks ([`FileLock`]) this thread holds.
     static FILE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

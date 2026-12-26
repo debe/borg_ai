@@ -50,7 +50,8 @@ start your agent as usual:
 | Codex CLI | `codex` | Run `/hooks` once and trust Borg's hooks. [Notes](https://github.com/debe/borg_ai/blob/main/adapters/codex/README.md) |
 | Antigravity | `agy`, the App or the IDE | Messages can't wake an idle session. [Notes](https://github.com/debe/borg_ai/blob/main/docs/harnesses.md#antigravity-notes) |
 
-Messaging and learning are on after setup; scheduling is off until you turn it on. Learning needs a logged-in
+All three features are on after setup, and you can [turn each one
+off](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#features-on-and-off). Learning needs a logged-in
 model CLI on your `PATH`: `claude`, `omp` or `opencode`, or Codex once you name a model for it. Messaging and
 scheduling need no model.
 
@@ -178,30 +179,31 @@ More: [Messages](https://github.com/debe/borg_ai/blob/main/docs/commands.md#mess
 
 ## Scheduling
 
-Three sessions that build at the same time each start as many workers as the machine has cores. With
-scheduling on, the agent hands its heavy commands to Borg:
+Three sessions that build at the same time each start as many workers as the machine has cores. With Borg,
+the agent hands over its heavy commands:
 
 ```sh
-borg schedule run -- cargo build
+borg schedule run --label build -- cargo build
 borg schedule run --label integration -- ./gradlew --no-daemon test
 ```
 
 Borg estimates what the command needs, from its earlier runs once there are any, and starts it when that much
 is free. The agent gets the output and the exit code as if it had run the command itself.
 
-<p align="center"><img src="docs/img/local-jobs.webp" width="880" alt="borg top in a terminal: three local jobs running on 4, 2 and 2 CPUs, one more waiting, above the three drones of the collective"></p>
+<p align="center"><img src="docs/img/local-jobs.webp" width="880" alt="borg top in a terminal: 8 of 8 CPUs reserved and 4 of them used, three local jobs running with what each one uses, one more waiting, above the three drones of the collective"></p>
 
-Turn it on, then reload your harness:
-
-```sh
-borg evolution --features messaging,learning,scheduling --apply
-```
-
-- **CPUs:** on Linux each job runs on its own CPUs. On macOS Borg only decides when a job starts.
+- **CPUs:** on Linux each job runs on its own CPUs. One that would have to wait can start on CPUs that others leave
+  idle, and [gives way to them](https://github.com/debe/borg_ai/blob/main/docs/commands.md#borrowed-cpus). On macOS Borg only decides when a job starts.
 - **Workers:** Borg tells each job its share in `BORG_SCHEDULE_CPU` and `BORG_SCHEDULE_MEMORY_MIB`. The agent
   passes it on to tools that would otherwise use every core.
 - **Memory** is planned, not enforced, unless Linux gives Borg a control group of its own.
+- **A job ends with its command.** Borg stops what the command leaves running, such as a build daemon.
 - **Scope:** jobs stay on this machine, need no collective and cost no tokens.
+- **On or off:** it is on by default. To turn it off, name only the others, then reload your harness:
+
+```sh
+borg evolution --features messaging,learning --apply
+```
 
 More: [Local jobs](https://github.com/debe/borg_ai/blob/main/docs/commands.md#local-jobs)
 
@@ -213,7 +215,7 @@ Each repo belongs to one collective, and you choose which kind:
 |---|---|
 | Team | Shared with the members, directly between your machines, encrypted |
 | Private | Never synced to another machine |
-| Off | Borg reads and writes nothing |
+| Off | None |
 
 ```sh
 borg setup --team <name>        # start a team collective
@@ -235,8 +237,8 @@ relay](https://github.com/debe/borg_ai/blob/main/docs/relay.md)
 live: machines, sessions, and the messages and lessons travelling between them. The other tabs show every
 lesson and what came of it, messages, hand-offs, open decisions and cost.
 
-`borg top` shows the team's sessions and this machine's jobs in the terminal. `borg schedule status` lists
-every job; the web page doesn't show jobs.
+`borg top` shows the team's sessions and this machine's jobs in the terminal, `j` the jobs alone with the
+finished ones. The page's **Scheduling** tab shows them too.
 
 More: [Statistics and the page](https://github.com/debe/borg_ai/blob/main/docs/statistics.md)
 
@@ -254,7 +256,11 @@ More: [Statistics and the page](https://github.com/debe/borg_ai/blob/main/docs/s
 
 - **Stays on your machine,** except what the model provider receives (below): everything from private
   collectives, your personal lessons, your raw corrections, transcripts, and your source code unless you hand
-  work over. In repos that are off, Borg records nothing.
+  work over. In repos that are off, Borg's hooks record nothing.
+- **Every queued job is recorded on your machine,** also in repos that are off, and never synced: the repo's
+  name, the session, the label, the program and what it used, for about 30 days. Its arguments and output are
+  not. With scheduling off, agents queue no jobs. [What is
+  stored](https://github.com/debe/borg_ai/blob/main/docs/commands.md#linux-and-macos)
 - **Goes to your team,** from team collectives only: lessons with author emails and repo names, messages,
   usage counts, outcomes with session and repo hashed, excerpts of the reasoning behind landed commits, and
   which session works where, including the first line of its latest prompt, the last files it touched, the
@@ -303,8 +309,8 @@ borg uninstall all --apply       # disconnect every harness; keeps a backup
 
 Your agent tells you when a new release is out, and updates only when you say yes. Team members on different
 versions stay in sync as far as the older one can. After `borg uninstall`, delete the binaries. Your lessons
-remain in `~/.local/share/borg`, your settings in `~/.config/borg` and the scheduler's history in
-`~/.local/state/borg` until you delete those too.
+remain in `~/.local/share/borg`, your settings in `~/.config/borg` and the scheduler's history and finished
+jobs in `~/.local/state/borg` until you delete those too.
 
 More: [Updates, services and
 removal](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#upgrade-and-uninstall)

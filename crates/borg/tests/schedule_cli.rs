@@ -4,10 +4,27 @@
 
 #[path = "schedule_cli/examples.rs"]
 mod examples;
+#[path = "schedule_cli/journal.rs"]
+mod journal;
+#[path = "schedule_cli/late.rs"]
+mod late;
 #[path = "schedule_cli/launch.rs"]
 mod launch;
+#[cfg(target_os = "linux")]
+#[path = "schedule_cli/lend.rs"]
+mod lend;
+#[cfg(target_os = "linux")]
+#[path = "schedule_cli/memory.rs"]
+mod memory;
+#[path = "schedule_cli/sizing.rs"]
+mod sizing;
+#[cfg(target_os = "linux")]
+#[path = "schedule_cli/sweep.rs"]
+mod sweep;
 #[path = "schedule_cli/top.rs"]
 mod top;
+#[path = "schedule_cli/used.rs"]
+mod used;
 
 #[cfg(target_os = "linux")]
 #[path = "schedule_cli/live.rs"]
@@ -45,6 +62,8 @@ struct Boxed(PathBuf);
 
 impl Drop for Boxed {
     fn drop(&mut self) {
+        end_jobs(&self.path("home"));
+        forget_memory(&self.path(STATE));
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -61,7 +80,11 @@ impl Boxed {
     fn path(&self, path: &str) -> PathBuf {
         self.0.join(path)
     }
+    /// What ended jobs left is in the files that hold it before a test looks at them.
     fn state(&self, file: &str) -> PathBuf {
+        if ["history.json", "usage.json", "jobs.jsonl"].contains(&file) {
+            until("the records to be on the disk", || waiting(&self.path(STATE)).is_empty());
+        }
         self.path(STATE).join(file)
     }
     fn work(&self) -> PathBuf {
@@ -90,7 +113,11 @@ impl Boxed {
         serde_json::from_slice(&success(self.command(args)).stdout).unwrap()
     }
     fn queue(&self) -> Value {
-        serde_json::from_slice(&fs::read(self.state("queue.json")).unwrap()).unwrap()
+        let file: Value = serde_json::from_slice(&fs::read(self.state("queue.json")).unwrap()).unwrap();
+        if !file["memory"].is_null() {
+            return serde_json::from_slice(&fs::read(memory_folder(&self.path(STATE)).unwrap().join("queue.json")).unwrap()).unwrap();
+        }
+        file
     }
     fn rows(&self) -> Vec<Value> {
         self.queue()["rows"].as_array().unwrap().clone()
@@ -116,6 +143,67 @@ impl Boxed {
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{}", err(&out));
         assert_eq!(fs::read_to_string(self.work().join(name)).unwrap().lines().count(), 1);
+    }
+}
+
+/// Ends what a failed test left running: an owner would make the memory folder again.
+#[cfg(target_os = "linux")]
+fn end_jobs(home: &Path) {
+    let home = [b"HOME=", home.as_os_str().as_encoded_bytes()].concat();
+    let ours = |pid: &libc::pid_t| {
+        fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == Path::new(BIN))
+            && fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|&b| b == 0).any(|var| var == home))
+    };
+    let left =
+        || -> Vec<libc::pid_t> { fs::read_dir("/proc").unwrap().filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok()).filter(ours).collect() };
+    for pid in left() {
+        // The watchdog of a job goes with its owner.
+        if fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.split(|&b| b == 0).skip(1).take(2).eq([&b"schedule"[..], b"run"])) {
+            // SAFETY: asks a borg of this test's own home to stop, no pointers involved.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+    let start = Instant::now();
+    while !left().is_empty() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn end_jobs(_: &Path) {}
+
+/// The memory folder of the queue in the state folder `state`, if there is or was one.
+fn memory_folder(state: &Path) -> Option<PathBuf> {
+    let state = fs::metadata(state).ok()?;
+    let born = state.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let name = blake3::Hasher::new().update(&state.dev().to_le_bytes()).update(&state.ino().to_le_bytes()).update(&born.to_le_bytes()).finalize().to_hex();
+    Some(PathBuf::from(format!("/dev/shm/borg-{}/{}", state.uid(), &name[..32])))
+}
+
+/// The folders where records wait for the disk: beside the queue's, and one in the state folder.
+fn shelves(state: &Path) -> Vec<PathBuf> {
+    let disk = fs::read_dir(state).into_iter().flatten().flatten().map(|entry| entry.path());
+    let disk = disk.filter(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(b"late-"));
+    memory_folder(state).map(|folder| PathBuf::from(format!("{}-late", folder.display()))).into_iter().chain(disk).collect()
+}
+
+/// The records that are not on the disk yet.
+fn waiting(state: &Path) -> Vec<PathBuf> {
+    let files = shelves(state).into_iter().flat_map(|shelf| fs::read_dir(shelf).into_iter().flatten().flatten()).map(|entry| entry.path());
+    let mut records: Vec<_> = files.filter(|path| path.extension().is_some_and(|end| end == "feedback" || end == "run" || end == "line")).collect();
+    records.sort();
+    records
+}
+
+/// Before `state` goes.
+fn forget_memory(state: &Path) {
+    if let Some(folder) = memory_folder(state) {
+        for folder in shelves(state).iter().chain([&folder]) {
+            // A test may have put a file in its place.
+            let _ = fs::remove_dir_all(folder).or_else(|_| fs::remove_file(folder));
+        }
+        // Only if nobody else has a queue there.
+        let _ = folder.parent().map(fs::remove_dir);
     }
 }
 
@@ -155,6 +243,8 @@ fn diagnostics_are_read_only_and_bad_flags_do_not_create_state() {
         &["run", "--label", "one", "--label", "two"],
         &["run", "--cpu", "1", "--cpu", "2"],
         &["run", "--json"],
+        &["run", "--no-borrow", "--no-borrow"],
+        &["estimate", "--no-borrow"],
         &["run", "--kind", "gradle"],
         &["run", "--label", "bad\nlabel"],
         &["run", "--label", "\x1b[2J"],
@@ -220,7 +310,7 @@ fn single_lane_admission_serializes_different_stores_and_keeps_a_stable_ticket()
     b.release("two", two);
     assert!(b.rows().is_empty());
     assert_eq!(b.path(STATE).metadata().unwrap().mode() & 0o777, 0o700);
-    for file in ["queue.json", "queue.json.lock", "history.json", "history.json.lock"] {
+    for file in ["queue.json", "queue.json.lock", "history.json", "history.json.lock", "jobs.jsonl", "jobs.jsonl.lock"] {
         assert_eq!(b.state(file).metadata().unwrap().mode() & 0o777, 0o600, "{file}");
     }
 }
@@ -470,8 +560,8 @@ fn a_worktree_shares_exact_relative_argv_but_clones_directories_and_args_are_col
     success(cmd);
     assert_eq!(samples("outside", &["�X"]), 0);
     assert_eq!(samples("broken", &[]), 0);
-    for file in ["history.json", "queue.json"] {
-        let raw = fs::read_to_string(b.state(file)).unwrap();
+    let files = ["history.json", "queue.json"].map(|file| (file, fs::read_to_string(b.state(file)).unwrap()));
+    for (file, raw) in files.into_iter().chain([("queue", b.queue().to_string())]) {
         for word in ["private-label", "/usr/bin/true", "--help", b.0.to_str().unwrap(), "other-store"] {
             assert!(!raw.contains(word), "{file} leaks {word}");
         }

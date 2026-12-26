@@ -44,20 +44,20 @@ borg completions fish > ~/.config/fish/completions/borg.fish
 
 ### Choosing features
 
-Messaging (with pause and hand-off) and learning are on by default; scheduling is off until you select it.
-`--features` replaces the whole selection: name `messaging`, `learning` and `scheduling` separated by commas,
-or `none` alone.
+Messaging (with pause and hand-off), learning and scheduling are on by default. `--features` replaces the whole
+selection: name `messaging`, `learning` and `scheduling` separated by commas, or `none` alone.
 
 ```sh
-borg evolution --features messaging,learning,scheduling           # preview
-borg evolution --features messaging,learning,scheduling --apply   # then reload running harnesses
+borg evolution --features messaging,learning           # preview: everything but scheduling
+borg evolution --features messaging,learning --apply   # then reload running harnesses
 ```
 
 - Turning a feature off stops new automatic work. Manual commands, team sync, erases, hand-offs already taken
   and your data stay. Work in progress may finish. When learning is on again, Borg catches up from the
   transcripts.
-- The selection is in `~/.config/borg/evolution.json`. If that file is broken, all automation is off until you
-  repair it. `borg uninstall` keeps it.
+- The selection is in `~/.config/borg/evolution.json`. Without that file everything is on. A saved selection never
+  changes by itself, so one from before 0.18 may lack `scheduling`: `borg evolution` shows it. If the file is broken,
+  all automation is off until you repair it. `borg uninstall` keeps it.
 - An older borg does not enforce these settings, so disconnect the harnesses before a downgrade if that
   matters.
 - `borg setup` and `borg install` take the same three flags. A flag you leave out keeps its setting; `auto`
@@ -417,31 +417,120 @@ not listen; 128 plus the signal when stopped. `borg listen --off` exits 1 if it 
 ## Local jobs
 
 Scheduling: sessions hand their builds and tests to Borg, which starts each when this machine has room. It
-needs no collective, model or service, and nothing leaves this machine. Turn it on with
-[`borg evolution`](#choosing-features) and reload the harness. The agent then learns to use the commands; Borg
-does not intercept other shell commands. You can run `borg schedule` yourself whatever is selected.
+needs no collective, model or service, and nothing leaves this machine. It is on by default
+([turn it off](#choosing-features)): the `borg` skill tells the agent to use these commands, and Borg does not
+intercept other shell commands. You can run `borg schedule` yourself whatever is selected.
 
 | Command | Shows or does |
 |---|---|
-| `borg schedule run [--label NAME] [--cpu N] [--memory-mib N] [--wait-seconds N] -- PROGRAM [ARG...]` | Queues and runs one command. `--cpu` fixes the number of CPUs. `--memory-mib` replaces the first estimate; a higher measured need still wins. `--wait-seconds` limits the wait for a start (default 900), not the runtime; 0 tries once, after up to two seconds for a busy queue |
-| `borg schedule estimate [--cpu N] [--memory-mib N] [--json] -- PROGRAM [ARG...]` | What the command would need, whether it fits, and how long it took before. Reserves nothing |
-| `borg schedule status [--json]` | Capacity, running and waiting jobs, and disk activity over half a second. `borg top` shows the first three jobs |
-| `borg schedule resize TICKET (--cpu N \| --memory-mib N) [--json]` | Asks for a new share for a running job. Only `applied` or `unchanged` confirms it. `unconfirmed` may have applied: look at the status, don't retry |
+| `borg schedule run [--label NAME] [--cpu N] [--memory-mib N] [--wait-seconds N] [--no-borrow] -- PROGRAM [ARG...]` | Queues and runs one command. `--cpu` and `--memory-mib` say what it needs, without them Borg estimates it. It may get [less or more memory](#what-a-job-gets), as earlier runs needed. `--wait-seconds` limits the wait for a start (default 900), not the runtime; 0 tries once, after up to two seconds for a busy queue. `--no-borrow`: never start on [CPUs that others may want back](#borrowed-cpus) |
+| `borg schedule estimate [--cpu N] [--memory-mib N] [--json] -- PROGRAM [ARG...]` | The share the command would get now and why, whether its request fits, and how long it took before with that many CPUs. Reserves nothing |
+| `borg schedule status [--json]` | Capacity, running and waiting jobs, and disk activity over half a second. Each job shows how long it has run or waited, its share, the drone that queued it, and its label and command. Secrets borg recognizes are hidden, as a best effort: do not type passwords into commands. `borg top` shows as many jobs as a third of its window holds, all of them after `j`; `borg top --once` prints all of them |
+| `borg schedule resize TICKET (--cpu N \| --memory-mib N) [--json]` | Asks for a new share for a running job; the CPUs of one started with `--cpu` stay as they are, and so does the memory of one that [got less than it asked for](#what-a-job-gets). Only `applied` or `unchanged` confirms it. `unconfirmed` may have applied: look at the status, don't retry |
 
 ```sh
-borg schedule run -- cargo build
+borg schedule run --label build -- cargo build
 borg schedule run --label integration -- ./gradlew --no-daemon test
-borg schedule run -- sh -c 'exec make -j"$BORG_SCHEDULE_CPU"'
+borg schedule run --label build -- sh -c 'exec make -j"$BORG_SCHEDULE_CPU"'
 ```
 
 **What the command sees.** It keeps its directory, arguments and output. Piped or file input passes through;
 terminal input is disconnected. `BORG_SCHEDULE_CPU`, `BORG_SCHEDULE_MEMORY_MIB` and `BORG_SCHEDULE_TICKET`
 hold its first share. **Borg does not set a program's number of workers:** pass the share to a tool that would
 use every core, as in the `make` line. A job inside a job is refused. A label has up to 48 ASCII letters,
-digits, `.`, `_` or `-` and starts with a letter or digit.
+digits, `.`, `_` or `-` and starts with a letter or digit. Give each job the name a colleague would use for it:
+`borg top` and `borg web` show it.
 
 **Exit codes.** The command's own, or 128 plus its signal; 2 wrong usage; 125 Borg refused the job; 126 it
 could not be executed; 127 not found. Borg's progress goes to stderr.
+
+### What a job gets
+
+**CPUs:** what it asks for, or without `--cpu` Borg's estimate. These are its own: nobody else is promised them while it
+runs. If a job leaves them idle, another one can [borrow](#borrowed-cpus) them on Linux.
+
+**Memory:** what it asked for until Borg knows better. After three measured runs the next one gets what the last ones
+needed, and Borg says so on stderr:
+
+```
+borg schedule: J12 requested 4096 MiB, gets 900: used at most 720 MiB in 12 runs
+```
+
+- **Which runs count:** the last 20 of the exact command. If fewer than three of them can be used, those of its
+  kind ([what that is](#linux-and-macos)). A failed, cancelled or partly measured run, or one on borrowed CPUs, can only raise the share.
+- **How much:** the peak and a quarter more, up as well as down. Less than you asked for is only reserved, not a limit: a job
+  that needs more takes it, and the next run gets more. Other jobs start only while the machine has memory
+  that is really free. As there is no limit to change, `borg schedule resize --memory-mib` answers `unsupported` for
+  such a job.
+- **More memory than you asked for** is reserved if the command itself needed it before, and Borg says so. The job does not
+  wait for it: it starts when your number is free and gets as much more as there is. What other commands of its
+  kind needed counts only without `--memory-mib`.
+- **Every fifth smaller share is the full request**, in case the smaller one hides a need.
+- `borg schedule estimate` says which of this holds. Whether a job can ever fit is asked of the request.
+- Not sized: a command that Borg has timed with more and fewer CPUs (Linux with a delegated `cpuset`, without
+  `--cpu`), and a command whose work a daemon outside the job does: `docker`, `podman`, `bazel` and the like, and
+  Gradle without `--no-daemon`. Borg knows them by the command line, also in `sh -c '...'`. There the reservation you
+  ask for stays: give `--memory-mib` for what the daemon needs.
+- On Linux Borg also sees such a client, but not Gradle's, when a script or a make target runs it. Then the command keeps
+  its reservation as long as that run is among its last 20. While its kind has such a run among its last 20,
+  no command is sized by the kind. A run before Borg has seen the client may still get less.
+- Borg cannot see a client that is part of another program, as in tests that start containers through a library,
+  one that a script runs for less than a second, nor Gradle in a script: use `--no-daemon` there. Such a job is
+  sized by what it uses itself, whatever you reserve.
+
+### Borrowed CPUs
+
+Most jobs use all their CPUs only at times. On Linux with a systemd user session, a job that would only wait for CPUs can
+start on those that others have reserved and leave idle. `borg schedule status` and `borg top` then say `borrows`.
+
+This is on by default. More gets done and jobs wait less, but those that lend their CPUs can get slower: by 6% to 22% in our
+tests ([measured](#what-borrowing-brings)). A job can refuse to borrow, but not to lend. `BORG_LEND=off` in the environment of
+`borg schedule run` switches borrowing off for that job; set it where your agents start to switch it off for all.
+
+- **It gives way** to jobs with a share and to your other programs, whenever they want the CPU, as long as they run below
+  your systemd user manager, like everything started from most desktops. Programs outside of it are its equals: those of a login by
+  ssh or on a text console, and on some desktops the window manager and what it starts. On a CPU that both want, such a
+  program gets about half.
+- **It may use** every CPU jobs may run on, and `BORG_SCHEDULE_CPU` says as many as it asked for. While a job outside of the
+  user manager has a share, it keeps off that job's CPUs. If it may use no others, it nearly stands still until they are free.
+- **When:** for three seconds at least half of the CPUs it asks for were idle (and at least one), beside the CPU that Borg
+  leaves free; every running job is known to have waited for a CPU for less than half of that time, to keep to its CPUs and
+  not to wait for the disk; and the memory it needs is free beside that of
+  everybody before it in line. One job starts at a time, and the next three seconds later at the earliest.
+- **It keeps its place in line** for CPUs of its own. As with any waiting job, at most two later ones that need fewer can start before
+  it. Then it runs like any other. A job before it that waits for many CPUs does not wait longer for it.
+- **If its share can never come**, because you lowered `--max-cpu` below what it asked for or the system refused it, it leaves
+  the line and goes on with idle CPUs.
+- **Timing-sensitive commands**, such as benchmarks and tests with short time limits: `--no-borrow` waits for CPUs of its own.
+- A borrower cannot be resized: `borg schedule resize` answers `unsupported`, also after it got its share.
+- How long it took teaches Borg nothing about the command, since it may be slower.
+- **Nobody starts to borrow** while a job outside of the user manager has a share, while more is reserved than the settings now
+  allow, while the queue is still on the disk (as beside a job of Borg 0.17), on macOS, in containers, without the systemd user manager, if `--max-cpu` lets jobs reserve every
+  CPU, or if borg runs under a CPU, memory, disk or process limit set for its cgroup, or in one outside of the user manager, as
+  after a login by ssh. There jobs wait as before. A limit that is set while a job waits counts too.
+
+A borrower runs in a systemd scope of its own, `borg-<pid>-<ticket>.scope`, which ends with it. Limits a program sets for itself
+stay with it. Rules that an administrator bound to one cgroup of your session, such as a firewall rule, do not.
+
+#### What borrowing brings
+
+Measured on a notebook with 16 threads: two jobs with `--cpu 6` as owners, and one with `--cpu 4` that has to wait for them or
+borrows. Medians of three to four runs each way, in turns.
+
+| Jobs | | Owners run | The third waits | All done after |
+|---|---|---|---|---|
+| Rust builds, the owners' `cargo build -p borg-ai` | waits | 33.9 s | 33-34 s | 56-57 s |
+| | borrows | 37.9 s (+12%) | 3.2 s | 38-39 s |
+| Reading code with one thread and packing with all, in turns | waits | 21.0 s | 20.5 s | 35.6 s |
+| | borrows | 22.2 s (+6%) | 3.2 s | 22.4 s |
+
+Eight different jobs that together asked for more CPUs than there are were all done after 200 s instead of 258 s, and waited
+57 s in all instead of 406 s. Of the CPU time that was reserved, 69% was used instead of 48%. The longest of the jobs, with
+`--cpu 6`, took 22% longer; two shorter ones that also lent their CPUs were faster.
+
+The owners had their CPUs whenever they wanted them. They got slower because jobs that run at once share caches and cores,
+which no priority changes. In an earlier comparison a build took only 3% longer beside a borrower than beside a job with a
+share of its own.
 
 ### Capacity and memory
 
@@ -451,22 +540,27 @@ By default Borg leaves one CPU and 20% of the RAM free where possible. Explicit 
 borg evolution --max-cpu 4 --max-memory-mib 8192 --apply      # auto restores the default
 ```
 
-- A waiting job can be overtaken at most twice. Jobs borrow spare CPUs and RAM, and extra CPUs go back when
+- A waiting job can be overtaken at most twice. Jobs can get spare CPUs and RAM on top of their share, and extra CPUs go back when
   others wait. Extra RAM goes back only after ten seconds of low use.
-- **The memory limit is soft.** Borg plans memory from what earlier runs of the same command used. It does not
+- **The memory limit is soft.** Borg [plans memory](#what-a-job-gets) from what earlier runs used. It does not
   measure work a command starts elsewhere, for example with `systemd-run`: give `--memory-mib` for those.
 - Borg refuses a start with 125 if you lowered a limit below what is reserved, or if a neighbouring job was
   just seen using more than its share.
-- A process that stays after the command ends, such as a build daemon, keeps the job open and its share
-  reserved. Borg says so after two seconds. It cannot measure a Gradle daemon that already runs or an external
-  service, resize a JVM heap, or add workers to a program.
+- **A job ends with its command.** What the command leaves behind, such as a build daemon, gets two seconds to
+  finish, then a stop signal, and is killed after two more. Only then is the share free; until then the job is shown
+  as `left over`. Start a service that should stay outside a job. A process that the system cannot end keeps the
+  share, and Borg says so.
+- Borg cannot measure a Gradle daemon that already runs or an external service, resize a JVM heap, or add workers to
+  a program.
+- **If `borg` itself is killed,** its job is stopped at once. On Linux that can leave an empty cgroup
+  `borg-<pid>-<ticket>`, which holds nothing; the next job started from the same terminal or service removes it.
 - When the scheduler is busy, a job waits up to 60 seconds at each step. Ctrl-C ends the wait.
 - Busy disks can delay a job with much disk use once, for at most two seconds. There is no disk limit, and the
   disk numbers are approximate: missing ones mean unavailable, not idle.
 
 ### Linux and macOS
 
-- **Linux:** each job starts on its own CPUs, though a program can move its workers off them. Stopping a whole
+- **Linux:** each job starts on its own CPUs, or [borrows](#borrowed-cpus) some, though a program can move its workers off them. Stopping a whole
   job and changing its share while it runs need a delegated cgroup v2 with `cgroup.kill` (and `cpuset` for
   CPUs; `memory` and Linux 6.16 or newer for RAM). Without it, a job keeps its first placement, and stopping
   it covers only its original process group.
@@ -476,24 +570,101 @@ For live memory control without root, run one job in its own user service:
 
 ```sh
 systemd-run --user --wait --pipe --collect -p Delegate=memory -p DelegateSubgroup=borg-origin \
-  borg schedule run -- cargo test
+  borg schedule run --label tests --no-borrow -- cargo test
 ```
 
+Without `--no-borrow` a job that has to wait may leave the service to [borrow](#borrowed-cpus), and cannot be resized then.
 The service must hold nothing else, must not be `Type=oneshot` and must not restart itself (`Restart=`,
 `RestartForceExitStatus=`). Otherwise the job keeps its first placement.
 
-**What is stored.** The queue and a bounded history are in `~/.local/state/borg/schedule/`, for your user
-only, never synced. The history holds measurements and a digest, not paths, labels, commands, environment or
+**Where the queue is.** On Linux it is in memory, in `/dev/shm/borg-<your user number>/`, so that a busy disk holds up no
+job. `queue.json` in `~/.local/state/borg/schedule/` says so, and holds the queue itself on macOS, in containers and
+wherever that folder cannot be used.
+
+- **In a sandbox** that sees another `/dev/shm`, Borg says that it cannot use the queue and starts nothing. Run it outside,
+  or share `/dev/shm` with the sandbox.
+- **As another user** with your home, such as with `sudo -E`, Borg starts nothing and shows no jobs, wherever the queue is:
+  its files would be closed to you. Run it as yourself, and put `sudo` inside the job if it needs it.
+- **A copy or snapshot of your home** gets a queue of its own, but Borg starts nothing there while jobs of the original
+  run or wait. Jobs whose `borg` was killed do not count once their processes are gone.
+- **After your last logout** the system may delete the queue in memory. Jobs that still run enter it again within a
+  second. Until all have, no job starts, and `borg schedule status` names the one that is missing. A job stopped with
+  Ctrl-Z holds up the others until it goes on or ends. An open `borg schedule resize` may end as `unconfirmed`. The turns of
+  the full request since the last job ended may be lost: one job then gets a full or a smaller share out of turn.
+- **Older versions:** Borg 0.17 finishes the jobs it has, then refuses to start another one: `the queue is in memory and needs borg
+  0.18 or newer`. To go back to it, wait until no job runs and delete `~/.local/state/borg/schedule/queue.json`.
+- **Damage:** a queue on the disk that a power loss damaged counts as empty, and tickets start at 1 again. A queue
+  damaged while the machine runs stays an error: once no job runs, delete the same file.
+
+**What is stored.** A bounded history, the finished jobs and what recent runs used are in `~/.local/state/borg/schedule/`, for your user
+only, never synced, also for jobs in repos that are [`off`](configuration.md#collectives). The history holds measurements and a digest, not paths, labels, commands, environment or
 output. Linked work trees share it for the same directory and exact command; other clones and changed
 arguments start fresh.
+
+**When it is written.** `borg schedule run` returns when its share is free, without waiting for the disk. What it
+learned waits in memory, in `/dev/shm/borg-<your user number>/`, and the next job, `borg schedule estimate`, `borg top` and
+`borg web` count it from then on. A short process of Borg's own, `borg schedule --late`, writes it and ends. It is not part of your
+terminal or your job. If the disk is busy, one such process waits; if it is stopped, the next job starts another.
+
+- **What can be lost:** what is not written when you log out for the last time or the machine stops. Usually that is less than a
+  second's worth. On a server you reach by `ssh`, the process may end with your connection; the next job then writes the rest.
+- **At most 3,072 records wait**, three per job and 12 MB in all. A job that ends while there are more says on stderr that its own are
+  not kept. Its exit code stays.
+- **In a container or a sandbox** all processes may end with your command. There `borg schedule run` stays until its records are
+  written, so a busy disk can hold it up, for a minute at most. It does the same if records have waited for over a minute and no process is
+  writing them, as in a system service that ends with every job. Ctrl-C ends the wait; the records then wait for the next job.
+- **Where `/dev/shm` cannot be used**, such as on macOS, they wait in `~/.local/state/borg/schedule/late-<boot id>/`. A very busy disk can
+  then hold up the end of a job while three small files are created.
+
+`jobs.jsonl` holds one line per `borg schedule run` that ended, for about 30 days:
+
+- the version of the format (`v`) and its ticket;
+- the session and harness that started it, the repository's name, the label, and the program's file name (for a
+  job that never ran, only if there is such a program);
+- when it was queued, started and ended, and when its share was free again, which is later if the command left
+  processes behind; `ms` is when the line was made, the time the job is listed under;
+- the share it asked for (`asked`) and got (`share`), the most it held while it ran (`largest`), and the least (`smallest`) if
+  that was less than it got;
+- its CPU time (`cpu_ms`), exit code and outcome;
+- `borrowed_ms`, if it started on [CPUs of others](#borrowed-cpus): for how long it had none of its own;
+- how much it needed at most, and how Borg found that out:
+
+| Field | Holds |
+|---|---|
+| `busiest_milli` | The most CPUs it used on average over about 5 seconds, in thousandths. A shorter one counts over its whole run, without the time Borg gives processes it left behind to end |
+| `busiest_by` | `window` or `life`, both from its cgroup. `reaped`: a job under 5 seconds without a cgroup, only its processes that ended |
+| `peak_mib` | Its peak memory. Never less than its largest process used, and that is never under about 10 MB, the size of the `borg` that became the command |
+| `peak_by` | How Borg looked at the whole job. `cgroup`: the kernel's peak of the whole job. `processes`: the largest sum over its processes, looked at once a second; memory they share counts for each of them, and a shorter peak can be missed. `largest`: only its largest process, so the job may have used more |
+| `held_back` | `share`: it used at least 85% of its CPUs. `pressure`: its processes waited for a CPU at least 10% of a window, though the share was not used up. `no`: neither |
+| `measured` | `whole`, or `partial` when Borg missed a part: the job needed at least this much. A client of a daemon that Borg knows, such as `docker build` or `gradle` without `--no-daemon`, is always `partial`, because the work is done outside the job ([which ones Borg knows](#what-a-job-gets)). The `outcome` says whether it was cancelled, which also cuts the need short |
+
+A job that never ran has none of these.
+
+It never holds arguments, paths, directories, output, error texts or the values of other variables. A label is
+stored as you typed it. What Borg doesn't know is left out. The file has no line for a job whose `borg` was
+killed, that ran under a version before this file existed, or whose line could not be written; Borg says the
+last on stderr. Neither has it one for a command line Borg rejects, or for a run refused before this machine
+had a scheduler directory. Old lines go when a job ends, about once a day, so on a machine without jobs they
+stay. After a break the first job removes only what was over 30 days old at the last job before it, in case the
+clock is wrong; the rest goes when a job ends a day or more later. `borg memory forget` doesn't touch it: delete the file to forget the finished jobs.
+
+`usage.json` keeps the peak memory of each run and how Borg found that out, what it asked for and got, how it ended, and whether it borrowed CPUs or
+used a daemon Borg knows, to plan the memory of the next one. How many CPUs a run used is only in `jobs.jsonl`. `turns.json` counts
+the smaller shares since the last full one. On Linux the copy that counts is beside the queue in memory; the one here is
+written soon after a job, and is read when there is none in memory. To start the turns afresh, delete both while no job runs. While `usage.json` cannot be read, the request counts. A run
+counts for its exact command and for its kind: the repository, the program and its subcommand, such as `cargo
+test`. For make, Gradle and similar the task names are left out, and a shell or `env` has no kind. Both are
+stored as a hash, never as text. Borg keeps 256 commands and kinds together, and the last 20 runs of each. The
+one used longest ago goes first. If the file is damaged or from a newer Borg, Borg says so at the end of a job
+and leaves it alone; delete it to start afresh.
 
 ## Team and watching
 
 | Command | Shows or does |
 |---|---|
 | `borg mesh <command>` | Team sync: `id`, `init`, `invite`, `invites`, `join`, `revoke`, `members`, `peer`, `serve`, `sync`, `fetch` ([Team sync](team-sync.md)) |
-| `borg top [--once] [--json] [--dir DIR]` | A live screen of the collective's drones, yours and your team's: number, label, host, state, WAKE and UNREAD, with the last day's messages and this machine's first local jobs. `q`, Esc or Ctrl-C quits. `--once`, or a pipe, prints it once |
-| `borg web [--port PORT] [--dir DIR]` | The live page on 127.0.0.1: the Cube, lessons, checks, learning, steering, messages, the queen, cost, drones and hand-offs. It does not show local jobs ([Statistics and the page](statistics.md)) |
+| `borg top [--once] [--json] [--dir DIR]` | A live screen of the collective's drones, yours and your team's: number, label, host, state, WAKE and UNREAD, with the last day's messages and this machine's local jobs: a bar each for the CPU and the memory they reserve, then a line per job in up to a third of the window. `j` shows the jobs alone, all of them, and below them the last 100 finished ones: the arrows, PgUp/PgDn and Home/End scroll, `j` goes back. It shows no messages and marks none as read. `q`, Esc or Ctrl-C quits. `--once`, or a pipe, prints it once with every local job |
+| `borg web [--port PORT] [--dir DIR]` | The live page on 127.0.0.1: the Cube, lessons, checks, learning, steering, messages, the queen, cost, drones, hand-offs, and this machine's local jobs in the Scheduling tab ([Statistics and the page](statistics.md)) |
 
 **Run by Borg, not by you:** `borg hook <harness> <event>` is what the harnesses call.
 `borg learn --session ID` and `borg notes attach [<commit>]` run when a session ends.

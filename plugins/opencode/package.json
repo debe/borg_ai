@@ -1,6 +1,6 @@
 {
   "name": "borg-opencode",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "description": "Guided setup of Borg in opencode: coding agents that learn from your corrections, message each other and share one machine.",
   "type": "module",
   "exports": { ".": "./index.js" },

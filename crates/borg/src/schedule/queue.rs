@@ -4,7 +4,7 @@
 use std::io;
 
 use super::protocol::{self, Admit, Fact, Skip, Turn};
-use super::{CpuSet, Demand, Limits, Phase, Pool, Row};
+use super::{CpuSet, Demand, Lend, Limits, Phase, Pool, Row};
 
 /// Guard: after two later grants pass a blocked ticket, drain capacity for it.
 pub(super) const MAX_BYPASSES: u8 = 2;
@@ -28,6 +28,7 @@ pub(super) enum Selection {
 #[derive(Default)]
 pub(super) struct Snapshot {
     used: Demand,
+    lent: u32,
     overflow: bool,
     occupied: CpuSet,
     pub waiting: bool,
@@ -49,7 +50,8 @@ impl Excess {
 }
 
 pub(super) fn stalled(row: &Row) -> bool {
-    matches!(row.phase, Phase::Running | Phase::Draining) && row.io_stalled
+    // A borrower may hold up nobody, so its storage stall holds back no start either.
+    matches!(row.phase, Phase::Running | Phase::Draining) && row.io_stalled && !row.lend.borrows()
 }
 
 /// Only reservations are global. Aggregate them once, then project them into each owner's
@@ -57,9 +59,12 @@ pub(super) fn stalled(row: &Row) -> bool {
 pub(super) fn snapshot(rows: &[Row]) -> Snapshot {
     let mut state = Snapshot::default();
     for row in rows {
+        state.waiting |= row.in_line();
         if row.phase == Phase::Waiting {
-            state.waiting = true;
             continue;
+        }
+        if row.lend.borrows() {
+            state.lent = state.lent.saturating_add(row.grant.current.cpu);
         }
         let charge = row.charged();
         state.used.cpu = state.used.cpu.saturating_add(charge.cpu);
@@ -74,6 +79,25 @@ pub(super) fn snapshot(rows: &[Row]) -> Snapshot {
 }
 
 impl Snapshot {
+    /// The CPUs and the MiB every job past admission is charged for; None for a sum no counter holds.
+    pub fn reserved(&self) -> (u32, Option<u64>) {
+        (self.used.cpu, (!self.overflow).then_some(self.used.memory_mib))
+    }
+
+    /// The CPUs that borrowers were told to use, on top of what is reserved.
+    pub fn lent(&self) -> u32 {
+        self.lent
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.io_stalled
+    }
+
+    /// The numbers of those CPUs. A job under change is charged for the old and the new ones.
+    pub fn reserved_ids(&self) -> CpuSet {
+        self.occupied
+    }
+
     /// The queue already charges the componentwise maximum and ID union once. A growth
     /// must satisfy both totals and the private cap, not merely fit its own leaf.
     pub fn room(&self, pending: &super::Pending, limits: &Limits, before_write: bool) -> bool {
@@ -115,6 +139,12 @@ pub(super) fn pool(rows: &[Row], limits: &Limits) -> Pool {
 }
 
 impl Pool {
+    /// A job that is not in the queue may be using what looks free (claims.rs).
+    pub(super) fn held(mut self, absent: bool) -> Self {
+        self.drift |= absent;
+        self
+    }
+
     /// A private quota is not shared. Only the target's current grant is spent against it.
     pub(super) fn for_job(mut self, grant: &super::Grant, limits: &Limits) -> Self {
         let cap = limits.private.unwrap_or(limits.capacity);
@@ -127,7 +157,7 @@ impl Pool {
 }
 
 fn fit_ids(row: &Row, pool: &Pool) -> Option<CpuSet> {
-    if !row.request.fits(pool.spare) {
+    if !row.lacks().fits(pool.spare) {
         return None;
     }
     let ids = pool.free_ids.intersection(&row.allowed);
@@ -141,9 +171,8 @@ enum Standing {
 }
 
 fn standing(row: &Row, state: &Snapshot, now: u64, limits: &mut impl FnMut(&Row) -> Option<Limits>) -> Standing {
-    if state.io_stalled
-        && let Some(until) = row.io_hold_until.filter(|&until| now < until)
-    {
+    let waits = state.io_stalled && row.phase == Phase::Waiting;
+    if waits && let Some(until) = row.io_hold_until.filter(|&until| now < until) {
         return Standing::Stalled { until };
     }
     // The original mask can only shrink. Don't read another supervisor's limits for a job
@@ -152,7 +181,7 @@ fn standing(row: &Row, state: &Snapshot, now: u64, limits: &mut impl FnMut(&Row)
         return Standing::Blocked;
     }
     let Some(ids) = limits(row).and_then(|own| fit_ids(row, &state.pool(&own))) else { return Standing::Blocked };
-    if state.io_stalled && row.io_heavy == Some(true) && row.io_hold_until.is_none() && row.deadline.saturating_sub(now) > IO_HOLD_MS {
+    if waits && row.io_heavy == Some(true) && row.io_hold_until.is_none() && row.deadline.saturating_sub(now) > IO_HOLD_MS {
         return Standing::Stalled { until: now.saturating_add(IO_HOLD_MS) };
     }
     Standing::Fits(ids)
@@ -166,6 +195,8 @@ pub(super) struct Scan {
     skipped: Vec<Skip>,
 }
 
+/// Borrowers that want a share of their own are in this line like all others, by their ticket.
+///
 /// Rows must be in ticket order, with departed and expired waiters already pruned. A persisted
 /// hold reserves position even if capacity fluctuates during the hold; earlier tickets can win.
 /// `claimant` says whether a fitting waiter may be granted by this process, and only then.
@@ -182,7 +213,7 @@ pub(super) fn scan(
     }
     for index in 0..rows.len() {
         let row = &rows[index];
-        if row.phase != Phase::Waiting {
+        if !row.in_line() {
             continue;
         }
         let ticket = row.ticket;
@@ -209,11 +240,19 @@ pub(super) fn scan(
 }
 
 impl Scan {
-    /// Start the winner and spend every pass paid to reach it, together. False, and no change, if
+    /// The CPUs `ticket` may take now, if this scan grants it.
+    pub fn won(&self, ticket: u64) -> Option<CpuSet> {
+        match self.choice {
+            Selection::Winner { ticket: winner, ids } if winner == ticket && self.admit.is_some() => Some(ids),
+            _ => None,
+        }
+    }
+
+    /// Start the winner, or give it as a borrower CPUs of its own, and spend every pass paid to reach it, together. False, and no change, if
     /// the scan granted nothing or the queue has moved on since.
     pub fn commit(self, rows: &mut [Row]) -> bool {
         let (Some(admit), Selection::Winner { ids, .. }) = (self.admit, self.choice) else { return false };
-        let waiting = |rows: &[Row], ticket| rows.iter().position(|row| row.ticket == ticket && row.phase == Phase::Waiting);
+        let waiting = |rows: &[Row], ticket| rows.iter().position(|row| row.ticket == ticket && row.in_line());
         let Some(winner) = waiting(rows, admit.ticket) else { return false };
         let paid = |skip: &Skip| waiting(rows, skip.ticket).filter(|&i| rows[i].bypasses + 1 == skip.spent).map(|i| (i, skip.spent));
         let Some(paid) = self.skipped.iter().map(paid).collect::<Option<Vec<_>>>() else { return false };
@@ -221,7 +260,10 @@ impl Scan {
             rows[index].bypasses = spent;
         }
         rows[winner].grant(ids);
-        rows[winner].phase = Phase::Starting;
+        rows[winner].lend = Lend::No;
+        if rows[winner].phase == Phase::Waiting {
+            rows[winner].phase = Phase::Starting;
+        }
         true
     }
 }

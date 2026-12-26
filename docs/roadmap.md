@@ -8,7 +8,7 @@ This page lists what is open, with what would show it done, and what was tried a
   showed neither gain nor harm. Which lessons will change the work is still not predictable.
 - **Messaging:** wider sync tests between two machines, faster first messages to a new remote partner, and erasing only a
   phrase instead of the whole lesson.
-- **Scheduling:** nothing is planned on this page yet. Whether builds finish sooner is not measured.
+- **Scheduling:** nothing is planned on this page yet. It is on by default since 0.18. Whether builds finish sooner is not measured.
 
 What 0.10.0 leaves open, each with what would show it done. Selection changes follow the rule of
 0.6.0: checks written and dated before the change is built ([Evidence](evidence.md#lesson-selection)),

@@ -58,6 +58,17 @@ pub struct Drone {
     pub p: Presence,
 }
 
+impl Drone {
+    /// The designation without its engineer, "borg-ai · claude #2": for a view of this machine alone,
+    /// where a job is a drone's and not the engineer's (schedule/describe.rs).
+    #[must_use]
+    pub fn unowned(&self) -> String {
+        let own = place(&self.p);
+        // From the right: an engineer's name may hold the separator, or this very text.
+        self.designation.rfind(&own).and_then(|at| self.designation.get(at..)).map_or(own, str::to_owned)
+    }
+}
+
 /// The messages side of a collective's screen.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Inbox {
@@ -113,9 +124,17 @@ pub fn word(n: usize) -> String {
 /// A drone's label: its engineer as `names` names them, its repo and its harness. Every part may be a
 /// peer's, so each is cleaned (names.rs `clean`).
 pub fn label(names: &Book, p: &Presence) -> String {
-    let part = |s: &str, none: &str| Some(names::clean(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| none.to_string());
     let who = if p.engineer.is_empty() { String::new() } else { names.display(&p.engineer) };
-    format!("{}{SEP}{}{SEP}{}", part(&who, "someone"), part(&p.repo, "?"), part(&p.harness, "?"))
+    format!("{}{SEP}{}", part(&who, "someone"), place(p))
+}
+
+fn part(s: &str, none: &str) -> String {
+    Some(names::clean(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| none.to_string())
+}
+
+/// The repo and the harness of a drone, as its label ends.
+fn place(p: &Presence) -> String {
+    format!("{}{SEP}{}", part(&p.repo, "?"), part(&p.harness, "?"))
 }
 
 /// A label as a message line carries it (msg.rs `Message::name`, which a node of any version checks
@@ -193,6 +212,17 @@ pub fn named(home: &Path, may_sync: bool, now: i64) -> (Vec<Drone>, Book) {
     let names = Book::of(home, &remote);
     let ds = assemble(presence::local(home, now), remote, &names, now, presence::alive, |p| steer::paused(home, &p.session, Some(p.started), now));
     (ds, names)
+}
+
+/// The drones of every collective on this machine, labelled as `borg top` labels them, for a view that
+/// has not gathered them (`borg schedule status`). None when the collectives config cannot be read:
+/// `borg top` reports that, a view of local jobs does without.
+pub(crate) fn everywhere(now: i64) -> Vec<Drone> {
+    let drones_of = |r: &Route| match r {
+        Route::Collective { home, .. } => drones(home, collective::may_sync(r), now),
+        Route::Off => Vec::new(),
+    };
+    routes(None).map(|all| all.iter().flat_map(drones_of).collect()).unwrap_or_default()
 }
 
 /// The drones and the name book a reader names a message's sender with (`sender_name`): every one the
@@ -428,9 +458,9 @@ fn pick<'a>(mut hits: Vec<&'a Drone>, target: &str) -> Result<Option<&'a Drone>,
 
 /// Display: the characters of one message line on the printed screen (`render`): about one wide
 /// terminal line after the age column; `borg inbox --show` prints the whole text.
-const MESSAGE_CHARS: usize = 120;
+pub(crate) const MESSAGE_CHARS: usize = 120;
 
-fn cut(s: &str, n: usize) -> String {
+pub(crate) fn cut(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
 
@@ -472,7 +502,7 @@ pub fn render(name: &str, share: Share, drones: &[Drone], inbox: &Inbox, now: i6
 
 /// Display: the characters of a drone's label in the printed table (`drone_table`): a name, a repo and
 /// a harness of common length.
-const LABEL_CHARS: usize = 36;
+pub(crate) const LABEL_CHARS: usize = 36;
 /// Display: the characters of a host in a drone table (here and top_live.rs, cut by names.rs `Book::host_cell`).
 pub const HOST_CHARS: usize = 14;
 
@@ -1502,10 +1532,13 @@ pub fn gather(dir: Option<&str>, now: i64) -> Result<(Vec<crate::top_live::Coll>
     Ok((out, version))
 }
 
-/// The printed screen, with the line on borg itself first (`version_line`; not in `--json`).
-fn screen(dir: Option<&str>, json_out: bool, now: i64, jobs: &[String]) -> Result<String, TopError> {
+/// The printed screen, with the line on borg itself first (`version_line`), then without `--dir` every
+/// local job under what they reserve (top_live/jobs.rs); neither in `--json`.
+fn screen(dir: Option<&str>, json_out: bool, now: i64) -> Result<String, TopError> {
     let routes = routes(dir)?;
-    let text = screen_of(&routes, dir.is_some(), &engineer_dir(dir), msg::caller, json_out, now);
+    // The first look at the jobs. The second comes when the rest of the screen is gathered.
+    let watch = (dir.is_none() && !json_out).then(crate::schedule::Watch::begun);
+    let (text, drones) = screen_of(&routes, dir.is_some(), &engineer_dir(dir), msg::caller, json_out, now);
     if json_out {
         return Ok(text);
     }
@@ -1518,9 +1551,12 @@ fn screen(dir: Option<&str>, json_out: bool, now: i64, jobs: &[String]) -> Resul
         header.push_str(&v);
         header.push_str("\n\n");
     }
-    for line in jobs {
-        header.push_str(line);
-        header.push('\n');
+    if let Some(mut watch) = watch {
+        watch.settle();
+        for line in crate::top_live::printed(&crate::schedule::board(drones.iter().flatten(), &mut watch)) {
+            header.push_str(&line);
+            header.push('\n');
+        }
     }
     if header.is_empty() {
         Ok(text)
@@ -1533,7 +1569,8 @@ fn screen(dir: Option<&str>, json_out: bool, now: i64, jobs: &[String]) -> Resul
 /// The printed screen (or `--json`) of the collectives `routes`, `one` when `--dir` named the one to
 /// show (shown even with nothing in it); when `caller` finds no session (`engineer_looks`), the text
 /// screen acknowledges the messages to the engineer of the repo at `cwd` whose text it prints
-/// (`prints_text`, `acknowledge`).
+/// (`prints_text`, `acknowledge`). With it the drones of each collective, gathered once for all of the
+/// screen.
 fn screen_of(
     routes: &[Route],
     one: bool,
@@ -1541,7 +1578,7 @@ fn screen_of(
     caller: impl Fn(&[Drone]) -> Result<Option<(String, &'static str)>, msg::MsgError>,
     json_out: bool,
     now: i64,
-) -> String {
+) -> (String, Vec<Vec<Drone>>) {
     let mut text = String::new();
     let mut all = Vec::new();
     // Every collective's drones, and what each store's text screen printed: whether the engineer is
@@ -1578,12 +1615,12 @@ fn screen_of(
         }
     }
     if json_out {
-        return serde_json::to_string_pretty(&all).unwrap_or_default() + "\n";
+        return (serde_json::to_string_pretty(&all).unwrap_or_default() + "\n", gathered);
     }
     if text.is_empty() {
         text = "no drones (borg top lists sessions whose hooks ran in the last day)\n".into();
     }
-    text
+    (text, gathered)
 }
 
 pub fn main(args: &[&str]) -> i32 {
@@ -1607,16 +1644,18 @@ pub fn main(args: &[&str]) -> i32 {
 }
 
 fn print_screen(dir: Option<&str>, json_out: bool) -> i32 {
-    // Local scheduling state does not depend on collective routing.
-    let jobs = if dir.is_none() && !json_out { crate::schedule::top_lines() } else { Vec::new() };
-    match screen(dir, json_out, learn::now_ms(), &jobs) {
+    match screen(dir, json_out, learn::now_ms()) {
         Ok(s) => {
             print!("{s}");
             0
         }
         Err(e) => {
             eprintln!("borg top: {e}");
-            if !jobs.is_empty() {
+            if dir.is_none() && !json_out {
+                // Local jobs do not depend on collective routing: only their drones' names do.
+                let mut watch = crate::schedule::Watch::begun();
+                watch.settle();
+                let jobs = crate::top_live::printed(&crate::schedule::board(&[], &mut watch));
                 let mut out = std::io::stdout().lock();
                 // A closed pipe must not replace the configuration failure.
                 let _ = jobs.iter().try_for_each(|line| writeln!(out, "{line}"));
@@ -2619,9 +2658,9 @@ corp (team): 3 drone(s), 2 active, 1 remote
         let (home, cwd, to_me) = acked_fixture(&base);
         let routes = [Route::Collective { name: "corp".into(), home: home.clone(), share: Share::Local }];
         let terminal = || shell(Vec::new(), Vec::new());
-        let json = screen_of(&routes, true, &cwd, terminal(), true, NOW);
+        let json = screen_of(&routes, true, &cwd, terminal(), true, NOW).0;
         assert!(json.contains("the build is green") && seen_lines(&home).is_empty(), "--json acknowledges nothing: {json}");
-        let text = screen_of(&routes, true, &cwd, terminal(), false, NOW);
+        let text = screen_of(&routes, true, &cwd, terminal(), false, NOW).0;
         assert!(text.contains("the build is green") && text.contains("look at recon"), "{text}");
         assert_eq!(seen_lines(&home), [("engineer:ann@x".to_string(), vec![to_me.id.clone()])], "the engineer's message only, as theirs");
         screen_of(&routes, true, &cwd, terminal(), false, NOW + 1_000);
@@ -2653,7 +2692,7 @@ corp (team): 3 drone(s), 2 active, 1 remote
             ("opencode without a hook record", shell(Vec::new(), vec![(pid + 1, "opencode")])),
         ];
         for (what, caller) in shells {
-            let text = screen_of(&routes, false, &cwd, caller, false, NOW);
+            let text = screen_of(&routes, false, &cwd, caller, false, NOW).0;
             assert!(text.contains("the build is green"), "{what}: shown {text}");
             assert!(seen_lines(&home).is_empty() && seen_lines(&other).is_empty(), "{what}: acknowledged nothing as the engineer");
         }
@@ -2679,7 +2718,7 @@ corp (team): 3 drone(s), 2 active, 1 remote
         msg::send(&home, one.clone(), NOW).unwrap();
         msg::send(&home, none.clone(), NOW).unwrap();
         let routes = [Route::Collective { name: "corp".into(), home: home.clone(), share: Share::Local }];
-        let text = screen_of(&routes, true, &cwd, shell(Vec::new(), Vec::new()), false, NOW);
+        let text = screen_of(&routes, true, &cwd, shell(Vec::new(), Vec::new()), false, NOW).0;
         assert!(text.contains(&format!("{} -> {email}: o…", one.name)) && text.contains(&format!("{} -> {email}: …", none.name)), "{text}");
         let mut acked: Vec<String> = seen_lines(&home).into_iter().flat_map(|(by, ids)| ids.into_iter().map(move |id| format!("{by} {id}"))).collect();
         acked.sort();

@@ -571,7 +571,7 @@ impl Bounded {
 pub fn run_bounded(cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Option<Bounded> {
     let mut child = bounded_child(cmd, input.is_some())?;
     let group = libc::pid_t::try_from(child.id()).ok()?;
-    let watchdog = Watchdog::start(group, None);
+    let watchdog = Watchdog::start(group, None, None);
     let rx = relay(&mut child, input)?;
     let started = Instant::now();
     loop {
@@ -659,14 +659,14 @@ fn helper(f: impl FnOnce() + Send + 'static) {
 /// A member of the child's own group waits for EOF from its only writer, this process. Even if
 /// the owner and leader both die before it wakes, its membership pins the original group and
 /// `kill 0` can only address that group. A scheduled job may also have a pinned cgroup.kill file:
-/// write it first, to cover workers that started a new session.
+/// write it first, to cover workers that started a new session. `claim` stays open as long as the watchdog lives.
 pub(crate) struct Watchdog {
     child: std::process::Child,
     _writer: std::io::PipeWriter,
 }
 
 impl Watchdog {
-    pub(crate) fn start(group: libc::pid_t, tree: Option<&std::fs::File>) -> Option<Watchdog> {
+    pub(crate) fn start(group: libc::pid_t, tree: Option<&std::fs::File>, claim: Option<&std::fs::File>) -> Option<Watchdog> {
         use std::os::unix::process::CommandExt as _;
         let (reader, writer) = std::io::pipe().ok()?;
         let output = match tree {
@@ -675,10 +675,15 @@ impl Watchdog {
         };
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "read -r _; printf 1; kill -9 0"]).process_group(group).stdin(reader).stdout(output).stderr(Stdio::null());
-        // SAFETY: only async-signal-safe disposition changes after fork. Ignore the group's
-        // graceful stops before exec, so even an immediate forwarding cannot disarm the guard.
+        let claim = claim.map(std::os::fd::AsRawFd::as_raw_fd);
+        // SAFETY: only async-signal-safe disposition and descriptor flag changes after fork; `claim` stays
+        // open across the spawn. Ignore the group's graceful stops before exec, so even an immediate
+        // forwarding cannot disarm the guard.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if claim.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) < 0) {
+                    return Err(std::io::Error::last_os_error());
+                }
                 for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
                     if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
                         return Err(std::io::Error::last_os_error());
@@ -739,7 +744,7 @@ mod tests {
         use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
         let mut leader = Command::new("/bin/cat").stdin(Stdio::piped()).process_group(0).spawn().unwrap();
         let group = libc::pid_t::try_from(leader.id()).unwrap();
-        let watch = Watchdog::start(group, None).unwrap();
+        let watch = Watchdog::start(group, None, None).unwrap();
         drop(leader.stdin.take());
         assert!(leader.wait().unwrap().success());
         let pid = libc::pid_t::try_from(watch.id()).unwrap();
@@ -754,7 +759,7 @@ mod tests {
     fn group_alive_after(stop_first: bool) -> bool {
         use std::os::unix::process::CommandExt as _;
         let mut sleeper = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
-        let mut w = Watchdog::start(sleeper.id() as libc::pid_t, None).expect("a watchdog");
+        let mut w = Watchdog::start(sleeper.id() as libc::pid_t, None, None).expect("a watchdog");
         if stop_first {
             w.stop();
         }

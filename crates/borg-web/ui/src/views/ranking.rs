@@ -195,7 +195,7 @@ fn px(v: f64) -> String {
 }
 
 /// The pixel width of a chart's box, followed while the page resizes.
-fn width_of(host: NodeRef<html::Div>) -> Signal<f64> {
+pub(super) fn width_of(host: NodeRef<html::Div>) -> Signal<f64> {
     let w = RwSignal::new(START_W);
     let held = StoredValue::new_local(None::<(web_sys::ResizeObserver, Closure<dyn FnMut()>)>);
     Effect::new(move |_| {
@@ -234,7 +234,7 @@ fn width_of(host: NodeRef<html::Div>) -> Signal<f64> {
 }
 
 /// The pointer's place in a chart's box.
-fn pointer(host: NodeRef<html::Div>, e: &web_sys::MouseEvent) -> Option<(f64, f64)> {
+pub(super) fn pointer(host: NodeRef<html::Div>, e: &web_sys::MouseEvent) -> Option<(f64, f64)> {
     let r = host.get_untracked()?.get_bounding_client_rect();
     Some((f64::from(e.client_x()) - r.left(), f64::from(e.client_y()) - r.top()))
 }
@@ -242,7 +242,7 @@ fn pointer(host: NodeRef<html::Div>, e: &web_sys::MouseEvent) -> Option<(f64, f6
 /// A tooltip beside the pointer at (x, y) in a box `w` wide: right of it, or, where the right has no
 /// room for the widest and the left has more, with its right edge left of it (so a narrow one stays
 /// beside the pointer too).
-fn tip_style(x: f64, y: f64, w: f64) -> String {
+pub(super) fn tip_style(x: f64, y: f64, w: f64) -> String {
     let side = if x + TIP_GAP + TIP_W > w && x > w - x { format!("right:{:.0}px", w - x + TIP_GAP) } else { format!("left:{:.0}px", x + TIP_GAP) };
     format!("{side};top:{:.0}px", y + 10.0)
 }

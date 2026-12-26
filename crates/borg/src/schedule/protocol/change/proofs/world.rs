@@ -28,7 +28,7 @@ const GONE: Name = "PeerDrained";
 const SPARE: Name = "AvailableGrowth";
 const SPENT: Name = "ChargedGrowth";
 const POST: Name = "Post";
-const ACT: Name = "DurableIssue";
+const ACT: Name = "PublishedIssue";
 const BACK: Name = "ReadbackReady";
 const WROTE: Name = "KernelWriteCompleted";
 const BAD_WRITE: Name = "WriteAfterCut";
@@ -194,7 +194,7 @@ impl World {
         let back = owner.local(BACK);
         let wrote = owner.local(WROTE);
         let bad = owner.local(BAD_WRITE);
-        // The one durable write: the charge and the permission to act become visible together.
+        // The one write of the queue: the charge and the permission to act become visible together.
         self.step(
             owner.local("CommitIssue"),
             &[&owner.port(Stage::Issue, ISSUED), &owner.resource(SPARE)],
@@ -366,7 +366,7 @@ fn owner_properties(proof: &Proof<'_>, owner: Owner) {
     proof.forbidden(&[issued, LOW.to_owned(), PEER.to_owned()]);
     proof.forbidden(&[writing, LOW.to_owned(), PEER.to_owned()]);
     proof.forbidden(&[applied, LOW.to_owned(), PEER.to_owned()]);
-    // A write is authorized only once its charge is durable, and an unissued revision charges nothing.
+    // A write is authorized only once its charge is published, and an unissued revision charges nothing.
     proof.forbidden(&[owner.local(ACT), owner.resource(SPARE)]);
     for result in [REFUSED, DECLINED, FENCED] {
         proof.forbidden(&[owner.finishes(Stage::Issue, result), owner.local(CHARGE)]);

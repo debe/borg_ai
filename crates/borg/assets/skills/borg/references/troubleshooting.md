@@ -97,4 +97,6 @@ shell profile, after showing the engineer the change.
 `borg uninstall all` (dry run), then `borg uninstall all --apply`: removes borg's hooks, adapters and
 this skill, and only those (a file someone changed is left alone and named). Every file `--apply`
 changed has a `<file>.borg-backup-<time>` beside it, except skill files removed because they were
-exactly this borg's. The stores under `~/.local/share/borg` stay.
+exactly this borg's. The engineer's data stays: the stores under
+`~/.local/share/borg`, the settings in `~/.config/borg` and the finished jobs, with repo names and session
+ids, in `~/.local/state/borg`.

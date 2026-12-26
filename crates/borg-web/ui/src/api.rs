@@ -36,11 +36,17 @@ pub async fn fetch(url: String) -> Result<Value, Miss> {
 
 /// The body of a GET as text, for a view that parses it borrowed (model.rs).
 pub async fn text(url: String) -> Option<String> {
-    let r = gloo_net::http::Request::get(&url).send().await.ok()?;
-    if !r.ok() {
-        return None;
+    body(url).await.ok()
+}
+
+/// The same, or why there is none.
+pub async fn body(url: String) -> Result<String, Miss> {
+    let r = gloo_net::http::Request::get(&url).send().await.map_err(|_| Miss::Failed)?;
+    match r.status() {
+        404 => Err(Miss::Gone),
+        _ if !r.ok() => Err(Miss::Failed),
+        _ => r.text().await.map_err(|_| Miss::Failed),
     }
-    r.text().await.ok()
 }
 
 /// POSTs `body` as JSON (a CORS preflight from any other site's page, which borg web never answers);
@@ -1419,6 +1425,8 @@ pub struct Data {
     pub open: RwSignal<Option<String>>,
     /// Bumped when the stream names the Cube's files (`mesh`): views/cube.rs fetches what is new.
     pub mesh: RwSignal<u32>,
+    /// Bumped when the stream names the scheduler's files (`schedule`): views/scheduling.rs asks at its pace.
+    pub schedule: RwSignal<u32>,
 }
 
 impl Data {
@@ -1439,6 +1447,13 @@ impl Data {
 
 pub fn data() -> Data {
     expect_context::<Data>()
+}
+
+/// Counts up if the stream names the view.
+fn bump(names: &[String], view: &str, count: RwSignal<u32>) {
+    if names.iter().any(|n| n == view) {
+        count.set(count.get_untracked().wrapping_add(1));
+    }
 }
 
 /// Creates the shared data, loads it for the shown collective and follows the change stream.
@@ -1478,6 +1493,7 @@ pub fn provide() -> Data {
         seen: RwSignal::new(0.0),
         open: RwSignal::new(None),
         mesh: RwSignal::new(0),
+        schedule: RwSignal::new(0),
     };
     provide_context(d);
 
@@ -1508,8 +1524,8 @@ pub fn provide() -> Data {
                 let which: Value = serde_json::from_str(&e.data().as_string().unwrap_or_default()).unwrap_or(Value::Null);
                 let names: Vec<String> = which["changed"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
                 let c = d.collective.get_untracked();
-                if names.iter().any(|n| n == "mesh") {
-                    d.mesh.set(d.mesh.get_untracked().wrapping_add(1));
+                for (view, count) in [("mesh", d.mesh), ("schedule", d.schedule)] {
+                    bump(&names, view, count);
                 }
                 for src in d.sources {
                     // An old server names no feed or queen view: refresh them with the lessons and stats.

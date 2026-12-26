@@ -5,40 +5,59 @@ use std::fs::File;
 use std::io;
 use std::time::{Duration, Instant};
 
+use super::admit::{Promote, Turn};
+use super::gauge::{Gauge, Span, Usage};
 use super::io::Tracker;
-use super::leaf::Leaf;
+use super::journal::{Ending, Trail};
+use super::leaf::{Leaf, Pace};
+use super::lend::Loan;
 use super::protocol::{self, Ended, Go, Ready};
 use super::reconcile::{self, Controller, Tick};
 use super::store::{Event as QueueEvent, Queue, Wait};
 use super::{
-    Award, Backend, Change, Counters, Demand, Grant, LeafId, Lease, Limits, Observation, Phase, Process, Quality, Row, Spec, Stability, platform, queue,
-    report, run, store,
+    Award, Backend, Change, Counters, CpuSet, Demand, Grant, LeafId, Lease, Limits, Observation, Phase, Process, Quality, Row, Spec, Stability, platform,
+    queue, report, run, store,
 };
 use crate::evolution::Guard;
 
-pub(super) fn execute(lease: Lease<'_>, award: &Award, spec: &Spec<'_>) -> io::Result<(i32, Option<Observation>)> {
-    let ticket = lease.ticket;
+pub(super) fn execute(lease: &Lease<'_>, mut award: Award, spec: &Spec<'_>, trail: &Trail) -> io::Result<(i32, Option<Observation>)> {
+    let ticket = lease.ticket();
     let initial = award.grant.base;
     // Outlives the job below: undone only after its group was removed.
     #[cfg(target_os = "linux")]
-    let _nest = super::leaf::Nest::enter()?;
+    let _nest = if award.loan.is_some() { None } else { super::leaf::Nest::enter()? };
     let mut job = Job {
         lease,
+        trail,
         controller: Controller::new(&award.grant),
+        soft_limit: award.soft_limit,
+        loan: award.loan.take(),
         admitted: Admitted { total: award.capacity.total(), shared_cpu: award.shared_cpu },
         child: None,
         leaf: None,
         tracker: None,
         #[cfg(target_os = "linux")]
         comparison: None,
-        trace: Trace::new(award, spec.hints.shared_daemon),
+        trace: Trace::new(&award, spec.hints.shared_daemon),
+        placed: Counters::default(),
+        gauge: None,
         started: Instant::now(),
         reported_error: false,
     };
-    let result = run::execute(spec.argv, ticket, initial, &mut job);
+    let result = match run::execute(spec.argv, ticket, initial, &mut job) {
+        Err(e) if NotLent::is(&e) => {
+            job.step_back()?;
+            return Err(e);
+        }
+        ended => ended,
+    };
     let feedback = result.as_ref().ok().filter(|e| e.launched && !e.cancelled).map(|exit| job.feedback(exit));
+    if let Ok(exit) = &result {
+        trail.ending(job.ending(exit, feedback.as_ref()));
+    }
     let settled = job.cleanup(result.is_ok());
-    let feedback = feedback.and_then(|sample| {
+    // It ran slower than on a share of its own, or on more CPUs than it reserved: no time to compare with.
+    let feedback = feedback.filter(|_| job.loan.is_none()).and_then(|sample| {
         let qualified = qualify(ticket, sample, job.controller.whole(), settled);
         qualified.inspect_err(|e| report(format_args!("J{ticket} feedback unqualified: {e}"))).ok()
     });
@@ -72,7 +91,9 @@ impl Admitted {
     /// own, takes nothing back. Only smaller limits or a neighbour outside its own charge do.
     fn keeps(&self, grant: &Grant, limits: &Limits, rows: &[Row]) -> bool {
         let private = limits.private.unwrap_or(limits.capacity).total();
-        let own = grant.current.fits(private) && limits.allowed.covers(&grant.cpu_ids);
+        // A borrower has none.
+        let placed = grant.cpu_ids.is_empty() || limits.allowed.covers(&grant.cpu_ids);
+        let own = grant.current.fits(private) && placed;
         let now = limits.capacity;
         let over = queue::snapshot(rows).excess(limits);
         let cut = over.local && now.cpu < self.total.cpu
@@ -83,8 +104,13 @@ impl Admitted {
 }
 
 struct Job<'a> {
-    lease: Lease<'a>,
+    lease: &'a Lease<'a>,
+    trail: &'a Trail,
     controller: Controller,
+    /// Whether the memory of the grant may throttle the job (`Award::soft_limit`).
+    soft_limit: bool,
+    /// For a job that started as a borrower, to its end.
+    loan: Option<Loan>,
     admitted: Admitted,
     child: Option<Process>,
     leaf: Option<Leaf>,
@@ -92,6 +118,9 @@ struct Job<'a> {
     #[cfg(target_os = "linux")]
     comparison: Option<platform::Comparison>,
     trace: Trace,
+    /// The counters as the job was placed, and what it used since it started.
+    placed: Counters,
+    gauge: Option<Gauge>,
     started: Instant,
     reported_error: bool,
 }
@@ -105,7 +134,7 @@ impl QueueEvent for Pin<'_> {
     type Output = ();
 
     fn react(self, q: &mut Queue) -> io::Result<((), bool)> {
-        let row = q.owned(self.lease.ticket, self.lease.owner)?;
+        let row = q.owned(self.lease.ticket(), self.lease.owner())?;
         if row.phase != Phase::Starting || row.leaf.is_some() {
             return Err(store::invalid("lost placement reservation"));
         }
@@ -123,9 +152,9 @@ impl QueueEvent for Placed<'_> {
     type Output = ();
 
     fn react(self, q: &mut Queue) -> io::Result<((), bool)> {
-        let lease = &self.job.lease;
+        let lease = self.job.lease;
         let grant = &self.job.controller.grant;
-        let row = q.owned(lease.ticket, lease.owner)?;
+        let row = q.owned(lease.ticket(), lease.owner())?;
         if row.phase != Phase::Starting || row.grant.cpu_ids != grant.cpu_ids {
             return Err(store::invalid("lost starting reservation"));
         }
@@ -150,40 +179,38 @@ impl<'e> QueueEvent for Launch<'_, 'e> {
     type Output = Option<Go<'e>>;
 
     fn react(self, q: &mut Queue) -> io::Result<(Self::Output, bool)> {
-        let lease = &self.job.lease;
+        let lease = self.job.lease;
         let grant = &self.job.controller.grant;
         let leaf = self.job.leaf.as_ref();
-        let row = q.owned(lease.ticket, lease.owner)?;
+        let row = q.owned(lease.ticket(), lease.owner())?;
         if row.phase != Phase::Running || row.child != Some(self.child) || &row.grant != grant || row.leaf.as_ref() != leaf.map(Leaf::id) {
             return Err(store::invalid("lost launch identity"));
         }
         let limits = super::limits_for(0, leaf)?;
         let mut dirty = false;
         // Look at every neighbour now. An escape seen here is published together with the answer.
-        super::leaf::peers_hold(&mut q.rows, Some(lease.ticket), leaf, &mut dirty);
+        super::leaf::peers_hold(&mut q.rows, Some(lease.ticket()), leaf, &mut dirty);
         #[cfg(target_os = "linux")]
         let placed = super::leaf::ready(leaf, self.child, grant);
         #[cfg(target_os = "macos")]
         let placed = self.child.alive();
         let room = self.job.admitted.keeps(grant, &limits, &q.rows);
         let ready = Ready { placed, room, supervised: self.watched && self.child.alive() && run::cancelled().is_none() };
-        let row = q.owned(lease.ticket, lease.owner)?;
+        let row = q.owned(lease.ticket(), lease.owner())?;
         Ok((protocol::launch(self.fence, row, self.child, ready)?, dirty))
     }
 }
 
 impl Job<'_> {
     fn place(&mut self, child: Process, offered: Option<LeafId>) -> io::Result<(Backend, Option<File>)> {
-        self.leaf = offered.map(|id| Leaf::claim(self.lease.owner, self.lease.ticket, id)).transpose()?;
+        if self.loan.is_some() {
+            return self.place_borrower(child, offered);
+        }
+        self.claim(offered, 0)?;
         if let Some(leaf) = &mut self.leaf {
-            // Persist recovery identity before moving any task. Only this fresh, empty leaf can
-            // supply a zero baseline for devices that first appear after exec.
-            #[cfg(all(borg_scheduler_test, target_os = "linux"))]
-            super::barriers::at("pinning")?;
-            self.lease.store.submit(Wait::Launch, Pin { lease: &self.lease, id: leaf.id() })?;
             if let Some(killer) = leaf.killer()? {
                 let tracker = Tracker::new(leaf);
-                if let Some(backend) = leaf.place(child, &self.controller.grant)? {
+                if let Some(backend) = leaf.place(child, &self.controller.grant, self.soft_limit)? {
                     self.tracker = Some(tracker);
                     return Ok((backend, Some(killer)));
                 }
@@ -194,8 +221,41 @@ impl Job<'_> {
         Ok((platform::pin(child.pid, &self.controller.grant.cpu_ids)?, None))
     }
 
+    /// Persists the recovery identity before any task moves. Only this fresh, empty leaf can supply a zero baseline for
+    /// devices that first appear after exec.
+    fn claim(&mut self, offered: Option<LeafId>, beside: u32) -> io::Result<()> {
+        self.leaf = offered.map(|id| Leaf::claim(self.lease.owner(), self.lease.ticket(), id, beside)).transpose()?;
+        if let Some(leaf) = &self.leaf {
+            #[cfg(all(borg_scheduler_test, target_os = "linux"))]
+            super::barriers::at("pinning")?;
+            self.lease.submit(Wait::Launch, Pin { lease: self.lease, id: leaf.id() })?;
+        }
+        Ok(())
+    }
+
+    /// Without a group of its own nobody could give a borrower its CPUs later.
+    fn place_borrower(&mut self, child: Process, offered: Option<LeafId>) -> io::Result<(Backend, Option<File>)> {
+        let beside = self.loan.as_ref().map_or(0, |loan| loan.scope.guard());
+        self.claim(offered, beside)?;
+        let Some(leaf) = &mut self.leaf else { return Err(NotLent(store::invalid("it has no group of its own")).into()) };
+        let (tracker, killer) = (Tracker::new(leaf), leaf.killer()?);
+        leaf.lodge(child)?;
+        self.tracker = Some(tracker);
+        Ok((Backend::Advisory, killer))
+    }
+
+    /// Reads the counters, all absent without a cgroup, and gives them to the gauge.
+    fn counters(&mut self, take: fn(&mut Gauge, Span, u32, &Counters)) -> Counters {
+        let begun = self.started.elapsed();
+        let counters = self.leaf.as_mut().map_or_else(Counters::default, Leaf::sample);
+        if let Some(gauge) = &mut self.gauge {
+            take(gauge, Span { begun, done: self.started.elapsed() }, self.controller.grant.current.cpu, &counters);
+        }
+        counters
+    }
+
     fn sample(&mut self) -> Counters {
-        let mut counters = self.leaf.as_mut().map_or_else(Counters::default, Leaf::sample);
+        let mut counters = self.counters(Gauge::read);
         let grant = &self.controller.grant;
         if grant.current.memory_mib > grant.base.memory_mib {
             // Without resettable peak evidence the lifetime peak is a conservative bound.
@@ -203,6 +263,17 @@ impl Job<'_> {
         }
         self.trace.reading(counters, &self.controller);
         counters
+    }
+
+    fn look_at_processes(&mut self) {
+        let (Some(gauge), Some(leaf)) = (&mut self.gauge, &self.leaf) else { return };
+        let now = self.started.elapsed();
+        if gauge.wants_memory(now) {
+            gauge.memory(now, leaf.resident_bytes());
+        }
+        if gauge.wants_names(now) {
+            gauge.names(now, leaf.runs_client());
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -220,7 +291,7 @@ impl Job<'_> {
         let elapsed = self.started.elapsed();
         #[cfg(target_os = "linux")]
         self.compare(false);
-        let ticket = self.lease.ticket;
+        let ticket = self.lease.ticket();
         let mut observation = self.trace.finish(exit, &mut self.controller, counters, elapsed);
         if let (Some(leaf), Some(tracker)) = (&self.leaf, self.tracker.take()) {
             tracker.finish(leaf, ticket, &mut observation);
@@ -238,7 +309,40 @@ impl Job<'_> {
         observation
     }
 
+    /// How the run ended, with what the command used if it ran: as measured for `feedback`, which a
+    /// cancelled one does not give.
+    fn ending(&mut self, exit: &run::Exit, feedback: Option<&Observation>) -> Ending {
+        let cpu_ms = match feedback {
+            Some(sample) => sample.cpu_ms,
+            None if exit.launched => self.sample().cpu_usage_us.map(|us| us / 1000).or(exit.cpu_ms),
+            None => None,
+        };
+        let gauge = self.gauge.take().filter(|_| exit.launched);
+        // A client of a daemon waits while the work is done outside the job.
+        let inside = self.controller.whole() && !self.trace.sample.shared_daemon;
+        let usage = gauge.map_or_else(Usage::default, |gauge| gauge.finish(exit, inside));
+        Ending { status: exit.status, launched: exit.launched, cancelled: exit.cancelled, cpu_ms, usage }
+    }
+
     fn cleanup(&mut self, drained: bool) -> bool {
+        self.vacated(drained) && self.lease.release()
+    }
+
+    /// After a loan that came to nothing, and before the command ran: the job is where it was, by its old ticket.
+    ///
+    /// # Errors
+    /// It is not proven that nothing is left of it, or the queue could not be written. Then it ends.
+    fn step_back(&mut self) -> io::Result<()> {
+        if !self.vacated(false) {
+            return Err(io::Error::other("could not leave the idle CPUs it did not get"));
+        }
+        // Its scope ends first.
+        self.loan = None;
+        self.lease.rejoin()
+    }
+
+    /// Whether nothing is left of the job. If not, whoever comes later recovers its share.
+    fn vacated(&mut self, drained: bool) -> bool {
         if !drained && self.child.is_some_and(Process::group_alive) {
             self.lease.defer_recovery();
             return false;
@@ -246,35 +350,118 @@ impl Job<'_> {
         if let Some(leaf) = &self.leaf
             && let Err(error) = leaf.remove()
         {
-            report(format_args!("J{} leaf cleanup unconfirmed: {error}", self.lease.ticket));
+            report(format_args!("J{} leaf cleanup unconfirmed: {error}", self.lease.ticket()));
             self.lease.defer_recovery();
             return false;
         }
-        self.lease.release()
+        true
+    }
+
+    /// The step of a borrower at every tick: keep its place behind everybody, or take a share of its own.
+    fn borrow(&mut self, leader_live: bool) -> io::Result<()> {
+        let (Some(loan), Some(leaf)) = (&mut self.loan, &self.leaf) else { return Ok(()) };
+        // Also after the promotion, and after one whose publication failed.
+        loan.scope.hold(loan.pace)?;
+        if !loan.borrows() || !leader_live || run::cancelled().is_some() {
+            return Ok(());
+        }
+        let ticket = self.lease.ticket();
+        match turn(self.lease, loan, leaf)? {
+            Turn::Promoted(grant) => {
+                loan.pace = Pace::Share;
+                self.controller.grant = grant;
+                self.trail.borrowed(millis(self.started.elapsed()));
+                report(format_args!("J{ticket} has a share of its own now: {} CPU", grant.current.cpu));
+            }
+            Turn::Stays(why) => report(format_args!("J{ticket} could not take a share of its own and goes on with idle CPUs: {why}")),
+            Turn::Borrows(open) => stay_clear(loan, leaf, open)?,
+        }
+        Ok(())
     }
 
     fn changed(&mut self, change: Change) {
         self.trace.changed(change);
+        self.trail.resized(change.to);
         let Change { revision, from, to, reason, elapsed_ms } = change;
         report(format_args!(
             "J{} revision {revision} {reason:?} at {elapsed_ms} ms: {} CPU {} MiB -> {} CPU {} MiB",
-            self.lease.ticket, from.cpu, from.memory_mib, to.cpu, to.memory_mib
+            self.lease.ticket(),
+            from.cpu,
+            from.memory_mib,
+            to.cpu,
+            to.memory_mib
         ));
     }
 }
 
+/// Keeps a borrower on the CPUs `open` to it. If there are none it cannot go anywhere, so it stands still.
+fn stay_clear(loan: &mut Loan, leaf: &Leaf, open: CpuSet) -> io::Result<()> {
+    loan.pace = if open.is_empty() { Pace::Barely } else { Pace::Idle };
+    loan.scope.hold(loan.pace)?;
+    if !open.is_empty() && open != loan.mask {
+        leaf.confine(&open)?;
+        loan.mask = open;
+    }
+    Ok(())
+}
+
+/// Asks whether it is the turn of a borrower. The queue, the threads and the weight change under one lock.
+fn turn(lease: &Lease<'_>, loan: &mut Loan, leaf: &Leaf) -> io::Result<Turn> {
+    let (_fence, locked) = lease.fenced(Wait::Admission(0))?;
+    let take = |ids: &CpuSet| leaf.confine(ids).and_then(|()| loan.scope.hold(Pace::Share));
+    let turn = locked.submit(Promote { lease, open: |rows: &[Row], allowed| loan.open(rows, allowed), take });
+    if matches!(turn, Err(_) | Ok(Turn::Stays(_))) {
+        // Whatever of a share the kernel took goes back at once. The next tick opens the other CPUs again.
+        loan.mask = CpuSet::default();
+        loan.scope.hold(loan.pace)?;
+    }
+    turn
+}
+
+/// A borrower that could not be put where it gives way to others. It has not started, and waits again.
+#[derive(Debug, thiserror::Error)]
+#[error("could not run on idle CPUs: {0}")]
+pub(super) struct NotLent(#[source] io::Error);
+
+impl From<NotLent> for io::Error {
+    fn from(e: NotLent) -> Self {
+        Self::other(e)
+    }
+}
+
+impl NotLent {
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+/// A queue that is busy now is asked again at the next tick.
+fn busy(error: io::Error) -> io::Result<()> {
+    if error.kind() == io::ErrorKind::TimedOut { Ok(()) } else { Err(error) }
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
 impl run::Supervisor for Job<'_> {
-    fn prepare(&mut self, child: Process, offered: Option<LeafId>) -> io::Result<Option<File>> {
+    fn lodge(&mut self, child: u32) -> io::Result<u32> {
+        let Some(loan) = &self.loan else { return Ok(0) };
+        loan.scope.take_in(child).map_err(NotLent)?;
+        Ok(loan.scope.guard())
+    }
+
+    fn prepare(&mut self, child: Process, offered: Option<LeafId>) -> io::Result<run::Hold> {
         self.child = Some(child);
         let (backend, killer) = self.place(child, offered)?;
         self.controller.grant.backend = backend;
         let grant = &self.controller.grant;
         #[cfg(all(borg_scheduler_test, target_os = "linux"))]
         super::barriers::at("placing")?;
-        self.lease.store.submit(Wait::Launch, Placed { job: self, child })?;
+        self.lease.submit(Wait::Launch, Placed { job: self, child })?;
         report(format_args!(
             "J{} running {} CPU {} MiB backend={}",
-            self.lease.ticket,
+            self.lease.ticket(),
             grant.base.cpu,
             grant.base.memory_mib,
             serde_json::json!(grant.backend)
@@ -287,41 +474,60 @@ impl run::Supervisor for Job<'_> {
             }
             self.compare(false);
         }
-        let initial = self.sample();
-        self.controller.baseline(initial);
-        Ok(killer)
+        self.placed = self.sample();
+        self.controller.baseline(self.placed);
+        Ok(run::Hold { killer, claim: self.lease.claim()? })
     }
 
     fn start<'e>(&mut self, child: Process, watched: bool, fence: &'e mut Option<Guard>) -> io::Result<(Instant, Go<'e>)> {
         #[cfg(all(borg_scheduler_test, target_os = "linux"))]
         super::barriers::at("launching")?;
-        let (guard, locked) = self.lease.store.fenced(Wait::Launch)?;
+        let (guard, locked) = self.lease.fenced(Wait::Launch)?;
         let fence = &*fence.insert(guard);
         let go = locked
             .submit(Launch { job: self, child, watched, fence })?
             .ok_or_else(|| io::Error::other("the job's placement, a neighbour's placement or the resource limits changed before launch"))?;
         self.started = Instant::now();
+        self.gauge = Some(Gauge::start(&self.placed));
         if let Some(tracker) = &mut self.tracker {
             tracker.start(self.started);
         }
         Ok((self.started, go))
     }
 
+    fn launched(&mut self) {
+        self.trail.launched();
+    }
+
+    fn exited(&mut self, stopped: bool) {
+        self.trail.exited(stopped);
+        if self.loan.as_ref().is_some_and(Loan::borrows) {
+            self.trail.borrowed(millis(self.started.elapsed()));
+        }
+    }
+
     fn tick(&mut self, leader_live: bool) {
         let counters = self.sample();
         let sampled = Instant::now();
+        self.look_at_processes();
         let stalled = self.tracker.as_mut().zip(self.leaf.as_ref()).and_then(|(tracker, leaf)| tracker.sample(leaf));
         #[cfg(target_os = "linux")]
         self.compare(stalled == Some(true));
         let Some(child) = self.child else { return };
-        let tick = Tick { lease: &self.lease, child, elapsed: sampled.duration_since(self.started), sampled, counters, stalled };
-        let result = if leader_live && run::cancelled().is_none() {
+        let tick = Tick { lease: self.lease, child, elapsed: sampled.duration_since(self.started), sampled, counters, stalled };
+        // First of all: until its row is back in a lost queue, nobody else is given a share.
+        let kept = self.lease.keep();
+        let result = if let Err(e) = kept {
+            Err(e)
+        } else if leader_live && run::cancelled().is_none() {
             let old = self.controller.memory_threshold();
             let bracket = |before, after| self.trace.bracket(before, after, old);
             self.controller.tick(&tick, self.leaf.as_mut(), bracket)
         } else {
             self.controller.check_drain(&tick, self.leaf.as_ref(), leader_live).map(|()| None)
         };
+        // No share that was ever borrowed changes afterwards, so no change gets lost here.
+        let result = result.and_then(|change| self.borrow(leader_live).or_else(busy).map(|()| change));
         match result {
             Ok(change) => {
                 self.reported_error = false;
@@ -332,20 +538,27 @@ impl run::Supervisor for Job<'_> {
             Err(e) => {
                 self.controller.uncertain = true;
                 if !std::mem::replace(&mut self.reported_error, true) {
-                    report(format_args!("J{} control unconfirmed: {e}", self.lease.ticket));
+                    report(format_args!("J{} control unconfirmed: {e}", self.lease.ticket()));
                 }
             }
         }
     }
 
     fn draining(&mut self) {
-        if let Err(e) = reconcile::draining(&self.lease, self.controller.escaped) {
-            report(format_args!("J{} could not report group drain: {e}", self.lease.ticket));
+        self.counters(Gauge::command_ended);
+        if let Err(e) = reconcile::draining(self.lease, self.controller.escaped) {
+            report(format_args!("J{} could not record that its command ended: {e}", self.lease.ticket()));
         }
     }
 
     fn empty(&self) -> bool {
         self.leaf.as_ref().is_none_or(Leaf::empty)
+    }
+
+    fn ask(&self, group: libc::pid_t, signal: libc::c_int) {
+        if let Some(Err(e)) = self.leaf.as_ref().map(|leaf| leaf.ask(group, signal)) {
+            report(format_args!("J{} could not ask all its processes to end: {e}", self.lease.ticket()));
+        }
     }
 
     fn strayed(&mut self) {
@@ -499,6 +712,8 @@ pub(crate) mod tests {
             shared_cpu: 4,
             policy: Strategy::Baseline,
             stability: Stability::Stable,
+            soft_limit: true,
+            loan: None,
         }
     }
 
@@ -764,7 +979,10 @@ pub(crate) mod tests {
         let initial = Demand { cpu: 2, memory_mib: 1024 };
         let grant = Grant { base: initial, current: initial, backend: Backend::CgroupCpuset, ..Grant::default() };
         let capacity = Capacity { cpu: 4, memory_mib: 8192, available_mib: None };
-        let mut trace = Trace::new(&Award { grant, capacity, shared_cpu: capacity.cpu, policy: Strategy::Baseline, stability: Stability::Stable }, false);
+        let mut trace = Trace::new(
+            &Award { grant, capacity, shared_cpu: capacity.cpu, policy: Strategy::Baseline, stability: Stability::Stable, soft_limit: true, loan: None },
+            false,
+        );
         let mut counters = Counters { tree_high: Some(0), high: Some(0), oom: Some(0), peak_bytes: Some(900 * platform::MIB), ..Counters::default() };
         trace.measure(counters, Some(1024));
         counters.high = Some(1);

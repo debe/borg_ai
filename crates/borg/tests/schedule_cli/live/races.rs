@@ -1,5 +1,5 @@
 //! Real process cuts in a disposable cgroup v2 guest. An arrived marker identifies the owner
-//! that crossed the boundary; assertions use the durable queue, Linux state and CLI receipts.
+//! that crossed the boundary; assertions use the published queue, Linux state and CLI receipts.
 
 use super::*;
 use std::fs::{File, TryLockError};
@@ -265,7 +265,7 @@ impl Resize {
     fn pending(&self, f: &Fixture, step: &str, growth: Growth) -> Value {
         let current = row(&f.b, "tree");
         assert_eq!(current["ticket"], self.ticket);
-        assert_eq!(current["step"], step, "wrong durable phase: {current}");
+        assert_eq!(current["step"], step, "wrong published step: {current}");
         let pending = &current["pending"];
         assert_eq!(pending["revision"], self.revision);
         assert_eq!(pending["from"], json!({"cpu": 2, "memory_mib": BASE_MIB}));
@@ -639,7 +639,7 @@ fn cancellation_never_certifies_an_issued_change() {
 }
 
 const ESCAPE_TREE: &str = r#"
-import os, sys, time
+import os, signal, sys, time
 
 def note(name):
     with open(name, 'w') as f: print(os.getpid(), file=f)
@@ -654,6 +654,7 @@ with open('/proc/self/cgroup') as f:
     leaf = '/sys/fs/cgroup' + f.read().strip().removeprefix('0::')
 origin, mask = sys.argv[1:]
 if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     note('tree.descendant')
     await_file('escape.go')
     move(origin)
@@ -813,7 +814,7 @@ fn a_job_does_not_start_beside_a_neighbour_seen_outside_its_reservation() {
 
 const LEAVE_TREE: &str = r#"
     exec 3<&0
-    /bin/sh -c 'echo $$ > tree.descendant; read -r line || :' <&3 &
+    /bin/sh -c 'trap "" TERM; echo $$ > tree.descendant; read -r line || :' <&3 &
     echo $$ > tree.leader
     while [ ! -e leader.exit ]; do sleep 0.02; done
 "#;

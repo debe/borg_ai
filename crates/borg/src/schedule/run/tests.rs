@@ -42,7 +42,7 @@ fn interrupted_creator_recovers_only_the_witnessed_generation() {
     let (_, origin) = platform::cgroup(0).unwrap();
     assert!(origin.ends_with("borg-origin"));
     for (ticket, replace) in [(1, false), (2, true)] {
-        let watch = Creation::watch(ticket).unwrap();
+        let watch = Creation::watch(ticket, 0).unwrap();
         let parent = if watch.sibling { origin.parent().unwrap() } else { origin.as_path() };
         let path = parent.join(format!("borg-{}-{ticket}", std::process::id()));
         let mut helper = Command::new("/bin/sh")
@@ -58,7 +58,7 @@ fn interrupted_creator_recovers_only_the_witnessed_generation() {
         let mut made = [0];
         output.read_exact(&mut made).unwrap();
         assert!(path.is_dir());
-        assert!(Creation::watch(ticket).is_none(), "a pre-existing leaf is not ours");
+        assert!(Creation::watch(ticket, 0).is_none(), "a pre-existing leaf is not ours");
         if replace {
             fs::remove_dir(&path).unwrap();
             fs::create_dir(&path).unwrap();
@@ -142,11 +142,11 @@ mod delegated_preparation {
         if moved_to.is_some() {
             fs::write(source.join("cgroup.procs"), pid.to_string()).unwrap();
         }
-        let sibling = Creation::watch(ticket).unwrap().sibling;
+        let sibling = Creation::watch(ticket, 0).unwrap().sibling;
         let parent = if sibling { source.parent().unwrap() } else { source };
         let candidate = parent.join(format!("borg-{}-{ticket}", std::process::id()));
         let _foreign = preexisting.then(|| Group::create(candidate.clone()));
-        let offered = leader.offer(ticket, &mut gate, &mut errors);
+        let offered = leader.offer((ticket, 0), &mut gate, &mut errors);
         if moved_to.is_some() {
             assert!(offered.is_err(), "preparation must reject the unwatched parent");
             assert_eq!(candidate.try_exists().unwrap(), preexisting);

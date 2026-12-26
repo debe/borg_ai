@@ -11,20 +11,21 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::protocol::Go;
+use super::protocol::{self, Go, Over, Push};
 use super::{Demand, LeafId, Process, report};
 use crate::evolution::Guard;
 use crate::runner::Watchdog;
 
-pub(super) use child::launch;
+pub(super) use child::{launch, program};
 
 /// Method: cancellation, admission, lock and receipt polling bound the delay to the next observation.
 pub(super) const POLL: Duration = Duration::from_millis(50);
 
 /// Method: half-second pressure samples share one supervisor and status cadence.
 pub(super) const TICK: Duration = Duration::from_millis(500);
-/// Guard: allow the command to handle a stop before killing the remaining group.
-const STOP_GRACE: Duration = Duration::from_secs(2);
+/// Guard: time to end by themselves for processes that outlived the command, and again for all that
+/// were asked to end, before they are killed.
+pub(super) const STOP_GRACE: Duration = Duration::from_secs(2);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn record_signal(signal: libc::c_int) {
@@ -45,13 +46,29 @@ pub(super) fn cancelled() -> Option<i32> {
     (signal != 0).then_some(signal)
 }
 
+/// What the watchdog holds for the job.
+pub(super) struct Hold {
+    /// Kills the whole tree.
+    pub killer: Option<File>,
+    /// The claim on the share (claims.rs). Dropped once the watchdog has its own.
+    pub claim: Option<File>,
+}
+
 pub(super) trait Supervisor {
-    fn prepare(&mut self, child: Process, leaf: Option<LeafId>) -> io::Result<Option<File>>;
+    /// Puts the gated `child` where its own group shall be made. Returns a process that stays there, zero for this one.
+    fn lodge(&mut self, child: u32) -> io::Result<u32>;
+    fn prepare(&mut self, child: Process, leaf: Option<LeafId>) -> io::Result<Hold>;
     /// The caller's empty `fence` receives E and must outlive the returned permission.
     fn start<'e>(&mut self, child: Process, watched: bool, fence: &'e mut Option<Guard>) -> io::Result<(Instant, Go<'e>)>;
+    /// The command's permission is spent: from here on it runs.
+    fn launched(&mut self);
     fn tick(&mut self, leader_live: bool);
+    /// The command itself ended, `stopped` if a stop signal was passed on to it before. Its group may live on.
+    fn exited(&mut self, stopped: bool);
     fn draining(&mut self);
     fn empty(&self) -> bool;
+    /// Passes `signal` on to the job's processes that left its process group `group`.
+    fn ask(&self, group: libc::pid_t, signal: libc::c_int);
     /// The job's process group still works although its tree is empty.
     fn strayed(&mut self);
 }
@@ -82,8 +99,7 @@ pub(super) fn execute(argv: &[OsString], ticket: u64, demand: Demand, supervisor
     let mut leader = Leader::new(&mut child, subreaper)?;
     // Drop the permit before the leader guard on every failed preparation path.
     let mut gate = permit;
-    let offered = leader.offer(ticket, &mut gate, &mut errors)?;
-    let identity = leader.prepare_launch(supervisor, offered)?;
+    let identity = leader.prepare_launch(supervisor, ticket, (&mut gate, &mut errors))?;
     if let Some(signal) = cancelled() {
         return Ok(Exit::before_go(signal));
     }
@@ -93,8 +109,9 @@ pub(super) fn execute(argv: &[OsString], ticket: u64, demand: Demand, supervisor
         return Ok(Exit::before_go(signal));
     }
     child::release(gate, go)?;
+    supervisor.launched();
     drop(fence);
-    let (status, last_live) = supervise(&mut leader, identity, supervisor, started)?;
+    let (status, last_live) = supervise(&mut leader, identity, ticket, supervisor, started)?;
     let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let last_live_ms = u64::try_from(last_live.duration_since(started).as_millis()).unwrap_or(u64::MAX);
     let usage = leader.finish();
@@ -111,48 +128,39 @@ pub(super) fn execute(argv: &[OsString], ticket: u64, demand: Demand, supervisor
     })
 }
 
-fn supervise(leader: &mut Leader<'_>, identity: Process, supervisor: &mut impl Supervisor, started: Instant) -> io::Result<(i32, Instant)> {
+/// The end of the command ends the job: what it left behind gets a grace and is then stopped, because
+/// nobody waits for it any more while it would keep the share (`protocol::ending`).
+fn supervise(leader: &mut Leader<'_>, identity: Process, ticket: u64, supervisor: &mut impl Supervisor, started: Instant) -> io::Result<(i32, Instant)> {
     let mut status = None;
     let mut last_live = started;
     let mut ended = None;
-    let mut told = false;
     let mut stop = Stop::default();
     let mut next_tick = started + TICK;
     loop {
         let now = Instant::now();
-        stop.advance(leader, now);
-        let just_exited = status.is_none() && {
-            status = leader.observe()?;
-            status.is_some()
-        };
+        stop.advance(leader, supervisor, ticket, ended, now)?;
+        let just_exited = status.is_none() && exited(leader, supervisor, &stop, &mut status)?;
         let vacant = status.is_some() && supervisor.empty();
         let works = vacant && leader.group_has_work(identity);
         if let Some(code) = status
             && vacant
             && !works
         {
-            // Don't include a queue lock/sync in a completed command's timing or final sample.
+            // Don't include the wait for the queue lock in a completed command's timing or final sample.
             // A final mailbox is settled with release instead of writing a transient drain row.
             return Ok((code, last_live));
         }
-        // This may also catch a worker of the tree in the middle of its exit. That costs one clean
-        // measurement. The other mistake would teach a need that is too low.
-        if works {
+        // Not a worker of the tree in the middle of its exit: that has left the cgroup too, but was counted there.
+        if works && leader.group_strays(identity) {
             supervisor.strayed();
         }
         last_live = now;
-        if let Some(since) = ended
-            && !told
-            && now.duration_since(since) >= STOP_GRACE
-        {
-            told = true;
-            report(format_args!("the command ended; waiting for processes it left behind"));
-        }
         if just_exited {
             ended = Some(now);
             supervisor.draining();
         }
         if now >= next_tick {
+            leader.collect();
             supervisor.tick(status.is_none());
             next_tick = now + TICK;
         }
@@ -160,23 +168,52 @@ fn supervise(leader: &mut Leader<'_>, identity: Process, supervisor: &mut impl S
     }
 }
 
+/// Whether the command has ended by now; its `status` then is set.
+fn exited(leader: &mut Leader<'_>, supervisor: &mut impl Supervisor, stop: &Stop, status: &mut Option<i32>) -> io::Result<bool> {
+    *status = leader.observe()?;
+    if status.is_some() {
+        supervisor.exited(stop.asked.is_some());
+    }
+    Ok(status.is_some())
+}
+
 #[derive(Default)]
 struct Stop {
-    sent: Option<Instant>,
-    killed: bool,
+    /// The last push: the request to end, then each kill.
+    asked: Option<Instant>,
+    kills: u32,
 }
 
 impl Stop {
-    fn advance(&mut self, leader: &Leader<'_>, now: Instant) {
-        if let Some(sent) = self.sent {
-            if !self.killed && now.duration_since(sent) >= STOP_GRACE {
-                leader.signal(libc::SIGKILL);
-                self.killed = true;
-            }
-        } else if let Some(signal) = cancelled() {
-            leader.signal(signal);
-            self.sent = Some(now);
+    fn advance(&mut self, leader: &Leader<'_>, supervisor: &impl Supervisor, ticket: u64, ended: Option<Instant>, now: Instant) -> io::Result<()> {
+        let signal = cancelled();
+        if signal.is_none() && ended.is_none() {
+            return Ok(());
         }
+        let due = self.asked.or(ended).is_some_and(|since| now.duration_since(since) >= STOP_GRACE);
+        match protocol::ending(ticket, Over { asked: self.asked.is_some(), stopped: signal.is_some(), due })? {
+            Push::Wait => return Ok(()),
+            Push::Ask => {
+                if signal.is_none() {
+                    report(format_args!("J{ticket} the command ended; stopping the processes it left behind"));
+                }
+                let signal = signal.unwrap_or(libc::SIGTERM);
+                leader.signal(signal);
+                // A worker with a session or a group of its own holds the share just the same.
+                if leader.owned {
+                    supervisor.ask(leader.pid, signal);
+                }
+            }
+            Push::Force => {
+                leader.signal(libc::SIGKILL);
+                self.kills = self.kills.saturating_add(1);
+                if self.kills == 2 {
+                    report(format_args!("J{ticket} the system has not ended all its processes yet; they keep its share"));
+                }
+            }
+        }
+        self.asked = Some(now);
+        Ok(())
     }
 }
 
@@ -208,15 +245,15 @@ impl<'a> Leader<'a> {
         })
     }
 
-    fn offer(&mut self, ticket: u64, gate: &mut io::PipeWriter, errors: &mut io::PipeReader) -> io::Result<Option<LeafId>> {
+    fn offer(&mut self, (ticket, beside): (u64, u32), gate: &mut io::PipeWriter, errors: &mut io::PipeReader) -> io::Result<Option<LeafId>> {
         #[cfg(target_os = "linux")]
         let authorization = {
-            self.creation = super::leaf::Creation::watch(ticket);
+            self.creation = super::leaf::Creation::watch(ticket, beside);
             self.creation.as_ref().map(super::leaf::Creation::authorization)
         };
         #[cfg(target_os = "macos")]
         let authorization = {
-            let _ = ticket;
+            let _ = (ticket, beside);
             None
         };
         child::prepare(gate, authorization)?;
@@ -228,18 +265,22 @@ impl<'a> Leader<'a> {
         Ok(offered)
     }
 
-    fn prepare_launch(&mut self, supervisor: &mut impl Supervisor, leaf: Option<LeafId>) -> io::Result<Process> {
+    fn prepare_launch(&mut self, supervisor: &mut impl Supervisor, ticket: u64, pipes: (&mut io::PipeWriter, &mut io::PipeReader)) -> io::Result<Process> {
+        let beside = supervisor.lodge(self.child.id())?;
+        let leaf = self.offer((ticket, beside), pipes.0, pipes.1)?;
         if self.observe()?.is_some() {
             return Err(io::Error::other("schedule launch helper exited before the gate"));
         }
         let identity = process::identity(self.child.id())?;
-        self.tree = supervisor.prepare(identity, leaf)?;
-        // Placement and its recovery identity are durable before the watchdog or workload start.
+        let Hold { killer, claim } = supervisor.prepare(identity, leaf)?;
+        self.tree = killer;
+        // Placement and its recovery identity are published before the watchdog or workload start.
         #[cfg(target_os = "linux")]
         {
             self.creation = None;
         }
-        self.watchdog = Some(Watchdog::start(self.pid, self.tree.as_ref()).ok_or_else(|| io::Error::other("could not start schedule watchdog"))?);
+        self.watchdog =
+            Some(Watchdog::start(self.pid, self.tree.as_ref(), claim.as_ref()).ok_or_else(|| io::Error::other("could not start schedule watchdog"))?);
         Ok(identity)
     }
 
@@ -257,6 +298,10 @@ impl<'a> Leader<'a> {
         process::live_children(identity.pid, self.watchdog.as_ref().map(Watchdog::id), self.subreaper)
     }
 
+    fn group_strays(&self, identity: Process) -> bool {
+        process::working(identity.pid, self.watchdog.as_ref().map(Watchdog::id))
+    }
+
     fn signal(&self, signal: libc::c_int) {
         if !self.owned {
             return;
@@ -271,6 +316,13 @@ impl<'a> Leader<'a> {
         unsafe { libc::kill(-self.pid, signal) };
     }
 
+    /// Reaps what others let go of and what has ended: nobody else can, and a long job may start many such processes.
+    fn collect(&self) {
+        if self.subreaper {
+            process::reap_strays(self.pid);
+        }
+    }
+
     fn disarm(&mut self) {
         if let Some(mut watchdog) = self.watchdog.take() {
             watchdog.stop();
@@ -279,6 +331,7 @@ impl<'a> Leader<'a> {
 
     fn finish(mut self) -> Option<libc::rusage> {
         self.disarm();
+        self.collect();
         match process::reap(self.pid) {
             Ok(usage) => {
                 self.owned = false;

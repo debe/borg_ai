@@ -102,7 +102,7 @@ pub(super) fn field(buffer: &str, name: &str) -> Option<u64> {
     entries.next().is_none().then_some(value)
 }
 
-fn pressure(dir: &File, name: &CStr, buffer: &mut String) -> Option<u64> {
+pub(super) fn pressure(dir: &File, name: &CStr, buffer: &mut String) -> Option<u64> {
     fd::read(dir, name, buffer).ok()?;
     let mut lines = buffer.lines().map(str::split_ascii_whitespace).filter_map(|mut row| (row.next()? == "some").then_some(row));
     let row = lines.next()?;

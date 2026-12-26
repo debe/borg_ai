@@ -59,9 +59,11 @@ fn ready_build_then_independent_suites_learn_without_lesson_automation() {
     ]));
     assert!(!home.join(".config/borg/collectives.json").exists());
     let guide = fs::read_to_string(home.join(".claude/skills/borg/SKILL.md")).unwrap();
-    for example in
-        ["borg schedule run -- cargo build", "borg schedule run --label integration -- ./gradlew --no-daemon test", "borg schedule run -- npm run e2e"]
-    {
+    for example in [
+        "borg schedule run --label build -- cargo build",
+        "borg schedule run --label integration -- ./gradlew --no-daemon test",
+        "borg schedule run --label e2e -- npm run e2e",
+    ] {
         assert!(guide.contains(example), "{example}");
     }
     fixture(&b, "cargo", "test \"$*\" = build; echo built > build.ok");
@@ -75,9 +77,9 @@ fn ready_build_then_independent_suites_learn_without_lesson_automation() {
     export BORG_FIXTURE_TOUCH="$PRESSURE_MIB"
     exec "$TEST_BINARY" --exact examples::ready_build_then_independent_suites_learn_without_lesson_automation"#,
     );
-    success(submit(&b, &["--", "cargo", "build"]));
+    success(submit(&b, &["--label", "build", "--", "cargo", "build"]));
     let first = gradle(&b, "integration", 32);
-    let other = submit(&b, &["--", "npm", "run", "e2e"]).spawn().unwrap();
+    let other = submit(&b, &["--label", "e2e", "--", "npm", "run", "e2e"]).spawn().unwrap();
     check(first);
     check(other);
     assert!(b.work().join("npm.ok").is_file() && b.work().join("touched-32").is_file());

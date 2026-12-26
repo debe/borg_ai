@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -33,6 +33,7 @@ use futures_util::StreamExt;
 
 pub mod learning;
 mod mesh;
+mod schedule;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -57,6 +58,8 @@ pub struct App {
     pub stop: tokio::sync::watch::Receiver<bool>,
     /// `/api/ranking`'s views, each kept until the files it reads change (`RankingCache`).
     pub ranking: RankingCache,
+    /// This machine's scheduler, which belongs to no collective (schedule.rs).
+    pub schedule: borg::schedule::Monitor,
 }
 
 /// What `/api/ranking` serves of one collective: its ranking as `/api/select` serves it (borg top.rs
@@ -224,8 +227,8 @@ fn series(buckets: &[stats::Bucket], first: &str, last: &str) -> Vec<Value> {
 /// Runs a handler's store work off the runtime's workers: reading the statistics, the facts or the judge
 /// lengths may save them under the store's write fence and so wait for an erase (stats.rs `backfill`,
 /// facts.rs `load`, `judge_length::counts`: borg fence.rs `WRITER_WAIT`), and the other requests go
-/// on meanwhile. `stats_of`, `feed`, `lessons`, `memory_of`, `queen`, `select_of`, `ranking_of` and
-/// `learning_of` run through it; `publish` runs its rounds the same way.
+/// on meanwhile. `stats_of`, `feed`, `lessons`, `memory_of`, `queen`, `select_of`, `ranking_of`,
+/// `learning_of` and `schedule::view` run through it; `publish` runs its rounds the same way.
 async fn off_workers(f: impl FnOnce() -> Response + Send + 'static) -> Response {
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("borg web: {e}")).into_response())
 }
@@ -892,19 +895,28 @@ fn stamps_of(home: &Path, view: &str) -> Stamps {
     watched(home).into_iter().find(|(v, _)| *v == view).map(|(_, paths)| paths.iter().map(|p| stamp(p)).collect()).unwrap_or_default()
 }
 
+/// What `/api/events` watches for a page of the collective at `home`: its views, and the machine's
+/// scheduler, whatever the collective.
+fn watch(app: &App, home: &Path) -> Fingerprint {
+    let mut all = fingerprint(home);
+    all.push((schedule::VIEW, app.schedule.files().iter().map(|p| stamp(p)).collect()));
+    all
+}
+
 async fn events(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response {
     let Some(m) = app.mind(p.c.as_deref()) else { return not_found(p.c.as_deref().unwrap_or_default()) };
     let home = m.home.clone();
-    let start = fingerprint(&home);
-    let stream = futures_util::stream::unfold((home, start), |(home, mut last)| async move {
+    let start = watch(&app, &home);
+    let mut stop = app.stop.clone();
+    let stream = futures_util::stream::unfold((app, home, start), |(app, home, mut last)| async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let now = fingerprint(&home);
+            let now = watch(&app, &home);
             let changed: Vec<&str> = now.iter().zip(&last).filter(|(a, b)| a != b).map(|(a, _)| a.0).collect();
             if !changed.is_empty() {
                 let ev = Event::default().event("change").data(json!({"changed": changed}).to_string());
                 last = now;
-                return Some((Ok::<Event, Infallible>(ev), (home, last)));
+                return Some((Ok::<Event, Infallible>(ev), (app, home, last)));
             }
             last = now;
         }
@@ -912,7 +924,6 @@ async fn events(State(app): State<Arc<App>>, Query(p): Query<Pick>) -> Response 
     // Firefox waits for body bytes before opening EventSource. A comment connects it even when the
     // store is quiet, without asking the client to refresh any views.
     let stream = futures_util::stream::once(async { Ok(Event::default().comment("connected")) }).chain(stream);
-    let mut stop = app.stop.clone();
     let stream = stream.take_until(async move {
         let _ = stop.wait_for(|s| *s).await;
     });
@@ -948,9 +959,19 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/ranking", get(ranking_of))
         .route("/api/update", get(update_of))
         .route("/api/mesh", get(mesh_of))
+        .route("/api/schedule", get(schedule::view))
         .route("/api/events", get(events))
+        .layer(axum::middleware::from_fn(kept_nowhere))
         .layer(axum::middleware::from_fn(loopback_only))
         .with_state(app)
+}
+
+/// No browser writes an answer to its disk: a command would stay there after its job, and a lesson after it was erased.
+/// The page's own files say otherwise ([`asset`]).
+async fn kept_nowhere(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    response.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    response
 }
 
 /// Answers only a request whose Host names this machine's loopback. The 127.0.0.1 bind keeps other
@@ -1016,6 +1037,7 @@ mod tests {
             cwd: String::new(),
             stop: stopping,
             ranking: RankingCache::default(),
+            schedule: borg::schedule::Monitor::new(None),
         });
         let request = Request::builder().uri("/api/events?c=quiet").header(header::HOST, "127.0.0.1").body(Body::empty()).unwrap();
         let response = router(app).oneshot(request).await.unwrap();

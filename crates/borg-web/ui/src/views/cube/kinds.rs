@@ -17,11 +17,12 @@ pub enum Cat {
     Syncs,
     Handoffs,
     Steering,
+    Jobs,
 }
 
 impl Cat {
     /// In legend order, which is also the timeline's stacking order, bottom up.
-    pub const ALL: [Self; 6] = [Self::Messages, Self::Received, Self::Lessons, Self::Syncs, Self::Handoffs, Self::Steering];
+    pub const ALL: [Self; 7] = [Self::Messages, Self::Received, Self::Lessons, Self::Syncs, Self::Handoffs, Self::Steering, Self::Jobs];
 
     pub const fn of(k: EvKind) -> Self {
         match k {
@@ -43,6 +44,7 @@ impl Cat {
             Self::Syncs => "syncs",
             Self::Handoffs => "handoffs",
             Self::Steering => "steering",
+            Self::Jobs => "jobs",
         }
     }
 
@@ -62,6 +64,7 @@ impl Cat {
             Self::Syncs => "mesh syncs with a peer, and the ones that failed",
             Self::Handoffs => "hand-offs offered, taken, taken back, declined, aborted or done",
             Self::Steering => "pause, resume and veto",
+            Self::Jobs => "local jobs of this machine: its ring of CPUs, and jobs queued, started, ended or failed",
         }
     }
 

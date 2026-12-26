@@ -1,5 +1,4 @@
-//! Per-user automation, independent of collective routing. An absent policy keeps old installations
-//! working. A policy that cannot be understood never grants permission to automate anything.
+//! Per-user automation, independent of collective routing. Without a policy every feature is on. A policy that cannot be understood never grants permission to automate anything.
 
 use std::fmt;
 use std::fs::{File, TryLockError};
@@ -22,7 +21,7 @@ pub struct Features {
 
 impl Default for Features {
     fn default() -> Self {
-        Self { messaging: true, learning: true, scheduling: false }
+        Self { messaging: true, learning: true, scheduling: true }
     }
 }
 
@@ -133,7 +132,12 @@ pub enum EvolutionError {
 
 pub(crate) fn path() -> Result<PathBuf, EvolutionError> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).ok_or(EvolutionError::NoHome)?;
-    Ok(PathBuf::from(home).join(".config/borg/evolution.json"))
+    Ok(path_in(Path::new(&home)))
+}
+
+/// The selection of the user whose home is `home`.
+pub(crate) fn path_in(home: &Path) -> PathBuf {
+    home.join(".config/borg/evolution.json")
 }
 
 /// Policy publication and effect dispatch contend for the same stable sibling, not the
@@ -203,7 +207,7 @@ pub(crate) fn parse(path: &Path, text: Option<&str>) -> Result<Policy, Evolution
 
 pub(crate) fn source(path: &Path) -> Result<Option<String>, EvolutionError> {
     let read = || -> io::Result<Option<String>> {
-        let mut file = match std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+        let mut file = match crate::live::open_quietly(File::options().read(true), libc::O_NONBLOCK, path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound && !broken_link(path) => return Ok(None),
             Err(e) => return Err(e),
@@ -233,6 +237,11 @@ fn snapshot() -> Result<(Policy, Option<String>), EvolutionError> {
     Ok((parse(&path, raw.as_deref())?, raw))
 }
 
+/// [`load`] of the selection at `path`.
+pub(crate) fn load_from(path: &Path) -> Result<Policy, EvolutionError> {
+    parse(path, source(path)?.as_deref())
+}
+
 /// The local policy after any HOME isolation.
 ///
 /// # Errors
@@ -241,7 +250,7 @@ pub fn load() -> Result<Policy, EvolutionError> {
     snapshot().map(|(policy, _)| policy)
 }
 
-/// A hook without HOME is unmanaged (legacy defaults); an invalid policy disables automation only.
+/// A hook without HOME is unmanaged (the defaults); an invalid policy disables automation only.
 #[must_use]
 pub fn automatic() -> Features {
     match load() {
@@ -279,9 +288,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_absence_selects_legacy_defaults() {
+    fn only_absence_selects_the_defaults() {
         let path = Path::new("policy");
-        assert_eq!(parse(path, None).unwrap(), Policy::default());
+        let all = Features { messaging: true, learning: true, scheduling: true };
+        assert_eq!(parse(path, None).unwrap(), Policy { features: all, max_cpu: None, max_memory_mib: None });
+        let chosen = Features { scheduling: false, ..all };
+        assert_eq!(parse(path, Some(r#"{"features":["messaging","learning"]}"#)).unwrap().features, chosen, "a saved selection stays");
         assert_eq!(parse(path, Some(r#"{"features":[]}"#)).unwrap().features, Features::NONE);
         for text in [
             "{}",

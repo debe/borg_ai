@@ -484,7 +484,7 @@ pub fn main(args: &[&str]) -> i32 {
         }
     };
     let collective::Route::Collective { home, .. } = &route else {
-        eprintln!("off: {cwd} belongs to no collective; borg records nothing here");
+        eprintln!("off: {cwd} belongs to no collective; hooks do nothing here");
         return 1;
     };
     if !learn::learning() {

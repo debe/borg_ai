@@ -82,8 +82,27 @@ fn main() {
     }
     measure(&mut r, "propose_20", bench::propose());
     run(&mut r, "control_20", bench::control());
+    measure(&mut r, "gauge_tick", bench::gauge());
+    if r.wants("schedule", "usage_full") {
+        run(&mut r, "usage_full", bench::usage().unwrap());
+    }
+    measure(&mut r, "sizing", bench::sizing().unwrap());
+    if ["usage_two_keys", "turn_full"].iter().any(|name| r.wants("schedule", name)) {
+        run(&mut r, "usage_two_keys", bench::evidence().unwrap());
+        run(&mut r, "turn_full", bench::turn().unwrap());
+    }
     for n in [1, 32] {
         measure(&mut r, &format!("io_{n}"), bench::io(n));
+    }
+    if ["journal_append", "journal_tail", "journal_unchanged"].iter().any(|name| r.wants("schedule", name)) {
+        run(&mut r, "journal_append", bench::journal_append().unwrap());
+        run(&mut r, "journal_tail", bench::journal_view(true).unwrap());
+        measure(&mut r, "journal_unchanged", bench::journal_view(false).unwrap());
+    }
+    for (name, jobs, first) in [("overview_14", 14, false), ("overview_256", 256, false), ("overview_first", 14, true)] {
+        if r.wants("schedule", name) {
+            run(&mut r, name, bench::overview(jobs, first).unwrap());
+        }
     }
     r.finish();
 }

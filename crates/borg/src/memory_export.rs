@@ -558,7 +558,7 @@ pub fn main(args: &[&str]) -> i32 {
         if sub == "export" {
             return 0;
         }
-        eprintln!("off: {cwd} belongs to no collective; borg records nothing here");
+        eprintln!("off: {cwd} belongs to no collective; hooks do nothing here");
         return 1;
     };
     match sub {

@@ -35,6 +35,14 @@ const fn rgb(t: Tone) -> (u8, u8, u8) {
         Tone::Cyan => (79, 216, 255),
         Tone::Dim => (63, 127, 94),
         Tone::Hull => (14, 47, 30),
+        // index.html `--d0` to `--d6` of the dark theme: the Cube is dark in both.
+        Tone::Job0 => (51, 140, 237),
+        Tone::Job1 => (231, 102, 36),
+        Tone::Job2 => (0, 168, 136),
+        Tone::Job3 => (210, 142, 5),
+        Tone::Job4 => (226, 77, 139),
+        Tone::Job5 => (10, 172, 35),
+        Tone::Job6 => (124, 135, 154),
     }
 }
 
@@ -227,5 +235,20 @@ impl Painter for Canvas {
         self.fill_ink(Ink::Tone(tone));
         self.alpha(alpha);
         let _ = self.ctx.fill_text(s, f64::from(x), f64::from(y));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drone has one colour in the Cube and in the Scheduling tab.
+    #[test]
+    fn the_jobs_colours_are_the_tabs() {
+        let (_, dark) = include_str!("../index.html").split_once("--d0: #338ced").unwrap();
+        for slot in 1..=6 {
+            assert!(dark.contains(&format!("--d{slot}: {}", hex(rgb(Tone::job(slot))))), "{slot}");
+        }
+        assert_eq!(hex(rgb(Tone::job(0))), "#338ced");
     }
 }

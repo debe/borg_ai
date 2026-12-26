@@ -61,7 +61,7 @@ pub const NOTES_REF: &str = "refs/notes/borg";
 /// many times (a scripted series) writes at most this many notes per run.
 const MAX_COMMITS: usize = 20;
 
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
 
 /// (pattern, replacement): applied in order. A redactor: `None` when any pattern fails to build, and
 /// then `redacted` blanks the whole text and `has_secret` says yes, so a secret is never passed through.
@@ -120,6 +120,15 @@ fn has_secret_by(secrets: Option<&[(Regex, &'static str)]>, text: &str, named: b
     let Some(secrets) = secrets else { return true };
     let n = if named { secrets.len() } else { secrets.len().saturating_sub(NAMED) };
     secrets.iter().take(n).any(|(re, _)| re.is_match(text))
+}
+
+/// Whether a value assigned to `name` is a secret by that name (the first of the `NAMED` patterns, so
+/// `--api-key` and `db_password`): for a value that does not follow a `=` or `:`, which `redact` misses.
+/// Without its pattern every name is a secret's.
+pub(crate) fn names_secret(name: &str) -> bool {
+    let Some(secrets) = SECRETS.as_deref() else { return true };
+    let whole = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    whole && secrets.len().checked_sub(NAMED).and_then(|i| secrets.get(i)).is_none_or(|(re, _)| re.is_match(&format!("{name}=x")))
 }
 
 /// Candidates for an unlabelled random token (checked by `looks_random`). A redactor, as `SECRETS`.

@@ -28,15 +28,26 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 | File | Name | Value | Meaning |
 |---|---|---|---|
-| `borg/src/schedule/store.rs` | `DRAINED`, `ACTIVE` | 1, 2 | An empty local queue remains downgradeable. Active ownership needs revision and dispatch state. |
+| `borg/src/schedule/store.rs` | `DRAINED`, `ACTIVE` | 1, 2 | An empty queue on the disk remains downgradeable; one in memory does once its pointer is deleted. Active ownership needs revision and dispatch state. |
 | `borg/src/schedule/history.rs` | `VERSION` | 1 | Local feedback is independent of the queue format; an unknown version is not a cold start. |
+| `borg/src/schedule/journal.rs` | `VERSION` | 1 | One finished job per line; a reader skips lines of another version and accepts unknown fields |
+| `borg/src/schedule/overview.rs` | `LATEST_MS` | 8.64 × 10¹⁵ | The last millisecond a JavaScript `Date` holds: no later time is asked for |
 | `borg/src/schedule/model.rs` | `KEY_DOMAIN` | `borg-schedule-v1` | Length-prefixed command identity, independent of the label |
+| `borg/src/schedule/usage.rs` | `VERSION` | 1 | What recent runs used; a file of another version is left alone |
+| `borg/src/schedule/turns.rs` | `VERSION` | 1 | Whose turn the full request is; a file of a later version is left alone and the request counts |
+| `borg/src/schedule/kind.rs` | `DOMAIN` | `borg-schedule-kind-v1` | Identity of a kind of command; another rule needs another word |
 | `borg/src/schedule/types.rs` | `MAX` | 1,024 bits | Width of the supported CPU mask; reject IDs that do not fit |
-| `borg/src/schedule/platform.rs` | `UUID_LEN` | 36 | Boot identity including the UUID separators |
+| `borg/src/schedule/platform.rs` | `UUID_LEN` | 36 | Boot identity including the UUID separators; `queue.json` holds it, as a queue or as a pointer to one, and so does its lock file from the first write of a boot on |
+| `borg/src/schedule/place/linux.rs` | `USERS`, `PROCESSES` | 4026531837, 4026531836 | The kernel's fixed numbers of a machine's first user and process namespace: only there may a queue move to memory. In another process namespace a job waits until its records are on the disk |
+| `borg/src/schedule/store.rs` | `POINTER_BYTES` | 1,024 bytes | A pointer to the queue in memory is shorter, so a longer `queue.json` is a queue |
 | `borg/src/schedule/run/child.rs` | `GO`, `READY` | 1, 1 | One-byte permit and pre-exec marker on separate pipes |
 | `borg/src/schedule/io/counters.rs` | `DISK_FIELDS_BETWEEN_READS_AND_WRITES` | 3 | Skip merges, sectors and time between read and write completions in diskstats |
 | `borg/src/schedule/leaf/linux/controls.rs` | `NONBLOCK_MEMORY_HIGH` | Linux 6.16 | First upstream kernel with nonblocking soft-threshold writes |
+| `borg/src/schedule/leaf/linux/members.rs` | `OWN_LINKS` | 2 | Links of a cgroup directory without groups in it; each group adds one |
 | `borg/src/schedule/leaf/linux/nest.rs` | `MANAGER_WAIT` | 2 s | How long systemd may take to confirm a dedicated service; without an answer the job keeps static placement |
+| `borg/src/schedule/leaf/linux/scope.rs` | `DEFAULT_WEIGHT` | 100 | `cpu.weight` of a group nobody gave one: what a borrower gets with its share |
+| `borg/src/schedule/leaf/linux/scope.rs` | `UNBOUND`, `BARELY` | `max 100000`, `1000 100000` | `cpu.max` of a group without a limit, and the least time the kernel takes, 1 ms, in its usual period of 100 ms: a borrower that is in the way of a job it cannot give way to gets 1% of a CPU, enough to see a stop signal |
+| `borg/src/schedule/leaf/linux/scope.rs` | `GROUPS`, `FREE` | 4026531835, 12 files | The kernel's fixed number of a machine's first cgroup namespace, and what a group says that is not held back, beside `max` in every `*.max` and `*.high`: CPUs are borrowed only where the scope escapes nothing |
 | `borg/src/schedule/leaf/linux/nest.rs` | `WANTED` | `memory`, `cpuset` | Delegated controllers Borg shares below `borg-origin` |
 | `borg/src/schedule/leaf/linux/delegation.rs` | `BPF_PROG_QUERY`, `BPF_F_QUERY_EFFECTIVE`, `CGROUP_HOOKS` | 16, 1, Linux 6.18 cgroup attach types | Kernel interface for verifying inherited policy before using a sibling group |
 
@@ -121,6 +132,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/vectors/unigram.rs` | `FNV` | `0xcbf29ce484222325` | The FNV-1a 64-bit offset basis |
 | `borg/src/notes/regress_diff.rs` | `BACKSLASH` | `0x5c` | git's escape in a quoted diff path |
 | `borg/src/install/change.rs` | `NEW_FILE_MODE` | `0o600` | Files borg creates are private: `settings.json` often holds secrets |
+| `borg-web/ui/src/views/board.rs` | `MOST_MS` | 30 days less a minute | The longest range `/api/schedule` takes is 30 days; the minute is for the time the request takes |
 | `borg-web/src/main.rs` | `PORT` | 7979 | The page's port unless `--port` says otherwise |
 
 ### Limits other programs set
@@ -143,16 +155,32 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 | File | Name | Value | Runaway it stops |
 |---|---|---|---|
-| `borg/src/schedule/store.rs` | `MAX_JOBS`, `ADMIN` | 256, 2 s | Bound the local queue, outstanding receipts and the wait on a writer for reports, history and jobs that hold nothing |
-| `borg/src/schedule/store.rs` | `HELD` | 60 s | A granted or finished job outwaits a busy queue lock instead of giving up its start or its release; a stop signal ends it |
+| `borg/src/schedule/store.rs` | `MAX_JOBS`, `ADMIN` | 256, 2 s | Bound the local queue, outstanding receipts and the wait on a writer for reports and jobs that hold nothing |
+| `borg/src/schedule/store.rs` | `HELD` | 60 s | A granted or finished job outwaits a busy queue lock instead of giving up its start or its release; a stop signal ends it. The process that writes for ended jobs waits as long for a busy file, and leaves the rest to the next one. A job whose writer would end with it waits as long for that, and so does one that finds older records than that and nobody at work (late/writer.rs) |
+| `borg/src/schedule/late.rs` | `MOST`, `BYTES` | 3,072, 4,096 bytes | The files that wait in memory for the disk, three per job, and the bytes of one: 12 MiB at most. Then the new record is not kept and the job says so |
+| `borg/src/schedule/late.rs` | `LOOKS` | 16 | Looks at a file that is replaced again and again; then what waits is left out for once |
+| `borg/src/schedule/claims.rs` | `QUESTIONS` | 2,048 | A search for the tickets of living owners ends in a file full of locks that no Borg made; it asks about twice per job |
+| `borg/src/schedule/place.rs` | `TRIES` | 16 | A folder in memory is made again when a cleanup takes its empty parent away in between |
 | `borg/src/schedule/store.rs` | `STATE_BYTES_LIMIT` | 16 MiB | Reject oversized state before allocating for a queue or history generation |
+| `borg/src/schedule/journal.rs` | `SESSION_BYTES` | 128 bytes | The longest session id recorded with a finished job; harnesses use UUIDs and short words |
+| `borg/src/schedule/journal/recent.rs` | `TAIL` | 128 KiB | The end of the finished jobs that `borg top` reads when the file changed: 100 lines of the longest kind. Also the longest line `/api/schedule` accepts (`journal/ledger.rs`): damage without a line end is not loaded whole |
+| `borg/src/schedule/journal/ledger.rs` | `RECORD` | 336 bytes | A new field making every kept finished job larger unnoticed: `borg web` holds thousands, and docs/statistics.md says how much that takes |
 | `borg/src/worktree.rs` | `POINTER_BYTES_LIMIT` | 8 KiB | Read a Git path and its framing, not an arbitrarily large marker |
+| `borg/src/schedule/overview.rs` | `LISTED` | 1,000 jobs | The finished jobs one `/api/schedule` answer lists, about 0.6 MB; its sums cover all, and it says how many it left out |
+| `borg/src/schedule/overview/answers.rs` | `KEPT` | 4 answers | Every range ever asked for staying in memory, up to about 1.2 MB each: the open tab asks in turns for its whole range and for what ended since, so two pages at once are served from what is kept |
+| `borg/src/schedule/overview/totals.rs` | `GROUPS` | 50 | The drones, repositories and labels summed by name; labels are free text, so there may be one per job. The others are one sum |
+| `borg/src/schedule/describe/command.rs` | `COMMAND_BYTES` | 4,096 bytes | Bound the command read for one line of a job; only whole arguments, since half a secret does not look like one |
 | `borg/src/schedule/cli.rs` | `DEFAULT_WAIT` | 900 s | Bounded admission wait, never a runtime limit |
 | `borg/src/schedule/queue.rs` | `MAX_BYPASSES`, `IO_HOLD_MS` | 2, 2,000 ms | No third overtake of a blocked job and no repeatedly extended storage delay |
 | `borg/src/schedule/store.rs` | `DEADLINE_MS` | 5,000 ms | Expire unclaimed requests and unread receipts; bound caller wait |
-| `borg/src/schedule/run.rs` | `STOP_GRACE` | 2 s | Escalate cancellation of a group that ignored the forwarded signal; then also say that processes outlived the command |
+| `borg/src/schedule/run.rs` | `STOP_GRACE` | 2 s | Time to end by themselves for processes that outlived the command, and again for all that were asked to end, before they are killed |
 | `borg/src/schedule/types.rs` | `PROFILES` | 256 | Bound recent command profiles and their decision cursors |
 | `borg/src/schedule/model.rs` | `SAMPLES` | 32 | Bound per-command observations and forecast work |
+| `borg/src/schedule/leaf/linux/scope.rs` | `MANAGER_WAIT` | 2 s | Without an answer from systemd in that time nothing is borrowed, and the job waits as usual |
+| `borg/src/schedule/leaf/linux.rs` | `PASSES` | 8 | Looks at the processes of a borrower that gets its share, until all are on its CPUs; one that starts them faster keeps borrowing |
+| `borg/src/schedule/leaf/linux/sweep.rs` | `AT_ONCE` | 64 groups | One launch removing every group that ended jobs left behind; the next one goes on |
+| `borg/src/schedule/usage.rs` | `KEYS` | 256 | Commands and kinds in usage.json, as many as `PROFILES` |
+| `borg/src/schedule/gauge.rs` | `LOOK` | 1 s | The memory of all processes of a job is summed no more often, nor are their names looked at |
 | `borg/src/schedule/io.rs` | `SUSTAINED` | 2 s | A burst of fast samples is not sustained I/O pressure |
 | `borg/src/schedule/io/counters.rs`, `borg/src/schedule/control/window.rs` | `MAX_GAP` | 1 s | A sampling gap longer than two ordinary intervals breaks continuity |
 | `borg/src/schedule/control.rs` | `MIN_MEMORY_SAVING_PCT`, `MEMORY_GROWTH_DIVISOR` | 10%, 4 | Avoid tiny idle returns and grow by at most a quarter per adjustment |
@@ -312,6 +340,13 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg-web/ui/src/views/cube.rs` | `GAP_S` | 1 s | A Cube tab hidden for a while replaying, on return, every event its clock passed at once: after a frame this late only the newest (as many as the ticker lists) play |
 | `borg-web/ui/src/scene.rs` | `MAX` | `u32::MAX` machines or drones | An index that no longer fits the scene's `u32`s (wasm32's `usize` is no wider, so in the browser it cuts nothing) |
 | `borg-web/ui/src/scene.rs` | `BAND_MIN` | 0.3 of the canvas's height | A dive frames the core in the band the text over the canvas leaves free, but never in less than this, however much the text covers |
+| `borg-web/ui/src/ring.rs` | `MOST` | 1,024 CPUs | A machine that reports more CPUs making the Cube draw segments thinner than a pixel; the answer comes from the server, so its length is not trusted |
+| `borg-web/ui/src/jobs/record.rs` | `MOST` | 10,000 jobs, about 6 MB | A page open for days keeping every finished job; the oldest go, which is a week of a machine that runs one a minute |
+| `borg-web/ui/src/jobs/pace.rs` | `EVENT_MS`, `RANGE_MS`, `LONG_RANGE_MS` | 2 s, 10 s, 60 s | The change stream naming the queue many times a second, and the lists of a range (about 0.6 MB for the most jobs listed, up to 1.2 MB over 30 days) read again for each job that ends; the long one is for ranges over a day |
+| `borg-web/ui/src/jobs/pace.rs` | `BACK_MS` | 500 ms | The pages of older jobs the Cube reads back to a week being asked for all at once |
+| `borg-web/ui/src/jobs/pace.rs` | `PATIENCE_MS` | 20 s | A request that never ends keeping the one loop waiting; the page then says that `borg web` does not answer |
+| `borg-web/ui/src/views/board.rs` | `OVERLAP_MS` | 10 s | A job missed because it was written a moment after the time it carries: each request reaches this far back again, and jobs already held are not added twice |
+| `borg-web/ui/src/jobs/replay.rs` | `LATE_MS` | 10 s | The same for the Cube: an event further before the last answer is not announced as news, and an event of the same job this near to the one told is the same one |
 | `borg-web/ui/src/interior.rs` | `MIN_SCALE` | 0.01 | An area too full for its lights shrinking them forever (`fit`): far below a pixel, so every lesson of any store finds a seat long before it |
 | `borg-web/ui/src/volume.rs` | `MIN_SIDE` | 0.12 | The thinnest half a cut of the core leaves where the box is twice as long (else it halves): a new, small area beside large ones gets a box its kind can be built in (at least 0.1 with the shaft taken off), not a slab; today's stores' cuts leave 0.37 and more |
 | `borg-web/ui/src/interior.rs` | `FINE_PT` | bit 31 | Marks a point only fine detail uses while the core's interior is built: the points of any store number far fewer |
@@ -331,7 +366,10 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 
 | File | Name | Value | Source |
 |---|---|---|---|
+| `borg/src/schedule/lend.rs` | `CPU` | 1,000 | Idle CPUs are counted in thousandths |
 | `borg/src/schedule/platform.rs` | `MIB` | 1,048,576 bytes | Convert byte-accurate kernel counters to the grant unit |
+| `borg/src/schedule/gauge.rs` | `POINTS` | 12 | The readings of one `WINDOW`, one per tick, and both ends |
+| `borg/src/schedule/usage.rs` | `RUNS` | 20 | The fewest runs of which the highest twentieth is one |
 | `borg/src/schedule/model.rs` | `CYCLE`, `ARMS`, `BASELINE` | 20, 3, 1 | Combined probe and refresh cadence; reference width between its two immediate neighbors |
 | `borg/src/schedule/io/counters.rs` | `NS_PER_SECOND`, `PERCENT` | 10⁹, 100 | Disk and pressure rate units |
 | `borg/src/schedule/control/window.rs` | `NS_PER_US` | 1,000 | Compare cumulative PSI microseconds with elapsed nanoseconds |
@@ -396,13 +434,19 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | File | Name | Value | Why it is enough, or its citation |
 |---|---|---|---|
 | `borg/src/schedule/run.rs` | `POLL`, `TICK` | 50 ms, 500 ms | Short cancellation and queue checks; one common live sampling interval, also the slowest retry of a waiting job when the queue did not change |
+| `borg/src/schedule/used.rs` | `LEAST` | 200 ms | The shortest time between two looks that says how busy a job is |
 | `borg/src/schedule/store.rs` | `LOCK_POLL` | 5 ms | Retry a busy queue lock often enough to catch the gap between other owners |
 | `borg/src/schedule/io.rs` | `INTERVAL` | 500 ms | Prepared storage benchmark uses the supervisor cadence |
+| `borg/src/schedule/journal/bench.rs` | `LINES` | 9,000 | The benchmark's 30-day file: 300 jobs a day |
 | `borg/src/schedule/model.rs` | `MEMORY_CLEAN`, `PEAK_PERCENTILE`, `PEAK_MARGIN`, `OOM_MARGIN` | 5, 95, 5/4, 3/2 | Keep a prior and pressure floor until five clean tree measurements; give the upper tail and event-time thresholds headroom |
 | `borg/src/schedule/model.rs` | `IO_SAMPLES`, `IO_STALLS` | 8, 2 | Classify from repeated stalls among recent measured jobs, not from transfer rate |
 | `borg/src/schedule/model.rs` | `BASELINE_CLEAN`, `ARM_CLEAN`, `PROBE_EVERY`, `REFRESH_EVERY` | 5, 3, 4, 5 | Require clean reference and neighbor samples, probe sparingly and refresh the reference |
 | `borg/src/schedule/model.rs` | `ARM_RECENT`, `ARM_COOLDOWN`, `SLOW_FACTOR` | 3, 8, 2 | Disqualify recent unsafe results, including over twice the reference median; wait eight eligible completions before probing again |
 | `borg/src/schedule/model.rs` | `WALL_WEIGHT`, `GAIN_BAR` | 4, 95% | Favor wall time while charging width; require a five percent cost improvement |
+| `borg/src/schedule/sizing.rs` | `ENOUGH` | 3 | Fewer usable runs say nothing about a need |
+| `borg/src/schedule/lend.rs` | `WINDOW` | 3 s | CPUs are lent after they were idle for so long on average, and the next borrower starts so long after the last: six samples, longer than the pause between two steps of a build |
+| `borg/src/schedule/leaf/linux/scope.rs` | `LOOK` | 5 ms | How often to look whether systemd has made the scope, which takes some 4 ms |
+| `borg/src/schedule/protocol/sizing.rs` | `TURNS` | 5 | Every fifth smaller share of memory is the full request |
 | `borg/src/select/policy.rs` | `ALPHA` | 0.10 | The share of the fixed rule's replayed quality (mistakes avoided) the learned policy may risk below it while it learns, at the gate and in the monitor; a quality bound, not a cost. The default of a collective's `risk` (collectives.json, select.rs `risk_of`), the engineer's tolerance: the gate's allowance in a decision is the ledger's (accrued at `ALPHA`) scaled by `risk` / `ALPHA`, for deviations on evidence and the question-count test alike; `risk` 0 turns the test off. The monitor keeps `ALPHA`. Kept by dated decision, 2026-10-31, with the allowance scaling with the fixed rule's modelled value: about one deviation in 9 to 10 checks in both main stores (a team store's allowance 0.076, spent by a ledger quantile of −0.102) |
 | `borg/src/judge_length.rs` | `HOLD` | 0.85 | A prompt-size step is within the judge's effective length while its answered share's lower bound is at least this share of the reference's: NoLiMa's effective-length threshold (Modarressi et al., ICML 2025, arXiv 2502.05167) |
 | `borg/src/judge_length.rs` | `STEP` | ×1.5 | The prompt-size steps the judge's answered share is measured in, edges `END_START_BUDGET` × 1.5^j: finer than NoLiMa's ×2, so the budget moves by at most half again per decision (0.7.6 pre-registration, 2026-11-01) |
@@ -473,7 +517,12 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | File | Name | Value | Reference rule |
 |---|---|---|---|
 | `borg/src/schedule/platform.rs` | `CPU_RESERVE`, `MEMORY_RESERVE_DIVISOR` | 1, 5 | Leave one lane and a fifth of RAM for other work unless explicit ceilings replace headroom |
+| `borg/src/schedule/journal.rs` | `KEEP_MS`, `PRUNE_EVERY` | 30 days, 1 day | How long a finished job is kept, and how often old ones are looked for: a rewrite costs the whole file. Age counts from the last job before this one |
+| `borg/src/top_live/keys.rs` | `ESC_WAIT` | 200 ms | The longest pause within one key's bytes on `borg top`; an Esc followed by nothing for this long is the Esc key |
 | `borg/src/schedule/model.rs` | `COLD_CPU`, `COLD_MIB` | 2, 1,024 MiB | Starting grant, bounded by effective capacity |
+| `borg/src/schedule/gauge.rs` | `WINDOW` | 5 s | The time over which a job counts as busy: longer than a burst, short beside a build |
+| `borg/src/schedule/lend.rs` | `WORTH`, `PRESSED_PCT` | 2, 50% | A job starts on idle CPUs when half of those it asks for are idle: fewer would hold its memory for long without getting anywhere, and jobs used a third of what they reserved. A job that waited for a CPU for half of the time already needs more than it has; a build with more threads than CPUs waits now and then without that |
+| `borg/src/schedule/gauge.rs` | `CLOSE_PCT`, `WAITING_PCT` | 85%, 10% | A job is held back by this much of its share in use, or a process waiting this much of the time; as `CPU_BUSY_PCT` and `CPU_STALL_PCT` |
 | `borg/src/schedule/io.rs` | `STREAK`, `STALL_PCT`, `RECOVER_PCT` | 4, 10%, 5% | Four active, stalled intervals to back off; four below the lower threshold to recover |
 
 The fixed selection rule, the default (and the learned policy's wherever it has no evidence to deviate and its gate admits no test).
@@ -518,7 +567,11 @@ later value would be compared against.
 
 | File | Name | Value | What is shown |
 |---|---|---|---|
-| `borg/src/schedule/mod.rs` | `TOP_JOBS` | 3 | First local tickets; summarize overflow to leave room for messages |
+| `borg/src/top_live/jobs.rs` | `ROWS_SHARE`, `ROWS_MIN` | a third, 3 lines | The part of the live screen the job lines get, and the fewest where the window has room for them: room stays for drones and messages. `j` and the printed screen show every job |
+| `borg/src/top_live/jobs.rs` | `BAR`, `BAR_MIN`, `GAP` | 15, 5, 4 columns | A resource bar at its widest, the narrowest before it is dropped, and the space between CPU and memory on one line |
+| `borg/src/schedule/journal/recent.rs` | `SHOWN`, `HELD_MS` | 100, 1 s | The finished jobs that `j` lists on `borg top`, and how long a share must outlive its command to be mentioned |
+| `borg/src/schedule/used.rs` | `LONGEST` | 60 s | An average over more is not what a job uses now |
+| `borg/src/top_live.rs` | `REFRESH` | 1 s | How old what the live screen shows may get before it gathers again |
 | `borg/src/presence.rs` | `IDLE_MS` | 30 min | A session without a hook this long shows as idle; nothing paces, prunes or decides by it |
 | `borg/src/presence.rs` | `FILES`, `PROMPT_CHARS` | 3 files, 100 chars | A presence record's recent files and prompt |
 | `borg/src/top.rs` | `RECENT` | 5 | Messages `borg top` lists |
@@ -528,7 +581,7 @@ later value would be compared against.
 | `borg-web/ui/src/views/ranking.rs` | `BLOCK_W`, `LABEL_ROOM`, `LABEL_BELOW`, `CHAR_W`, `LABEL_MIN` | 18, 26, 20, 6.2, 110 px | The one-check chart: a lesson block's width, a two-line label's room and its reach below its row, a character's width to cut a question, and the least room beside the chart before labels give way to the tooltip |
 | `borg-web/ui/src/views/ranking.rs` | `HOVER_PX`, `AXIS_GAP` | 7 px, 48 px | A hover takes the nearest line within this; date labels on a time axis keep this far apart |
 | `borg-web/ui/src/views/ranking.rs` | `TIP_W`, `TIP_GAP` | 360 px, 14 px | The ranking section's hover tip at its widest and its gap from the pointer |
-| `borg/src/top.rs` | `MESSAGE_CHARS` | 120 chars | One message line on `borg top`'s printed screen; `borg inbox --show` prints the whole text |
+| `borg/src/top.rs` | `MESSAGE_CHARS` | 120 chars | One message line on `borg top`'s printed screen, and a job's label and command wherever jobs are listed; `borg inbox --show` prints the whole text |
 | `borg/src/top.rs` | `LABEL_CHARS` | 36 chars | A drone's label (name, repo, harness) in `borg top`'s printed table: a name, a repo and a harness of common length |
 | `borg/src/top_live.rs` | `LABEL` | 34 chars | The same label in the live screen's table, two narrower for its columns |
 | `borg/src/top.rs` | `HOST_CHARS` | 14 chars | The machine a drone runs on, in both drone tables (top.rs and top_live.rs): a short hostname whole, a long one cut |
@@ -561,11 +614,27 @@ later value would be compared against.
 | `borg-web/ui/src/views/cube.rs` | `RATES` | 3600×, 600×, 60×, 1× | The Cube's replay rates, fastest first, as multiples of the real clock |
 | `borg-web/ui/src/views/cube.rs` | `CATCHUP_S` | 8 s | The replay at the fastest rate when the Cube tab opens (8 hours of history, `CATCHUP_MS`) |
 | `borg-web/ui/src/views/cube.rs` | `STAGGER`, `LAG_S` | 0.15 s, 1 s | Live events that arrive together play this far apart, closer when more wait, so live plays at most `LAG_S` behind the ticker |
+| `borg-web/ui/src/views/cube.rs` | `TELL_S` | 0.25 s | The running time of the job that is named is written at most this often, since a replay may pass hours in a second |
 | `borg-web/ui/src/views/cube.rs` | `TICKER`, `TOASTS`, `TOAST_MS`, `TOAST_GAP` | 7 lines, 3, 4 s, 1.5 s | The Cube's ticker lines, the toasts on screen and how long each stays, and how often a replay toasts a lesson |
 | `borg-web/ui/src/views/cube.rs` | `MIN_H`, `STEP_H` | 360 px, 40 px | The Cube's lowest height when its bottom edge is dragged (the counters, ticker and timeline still fit), and a key press's step |
 | `borg-web/ui/src/scene.rs` | `CORE`, `ORBIT`, `DISTANCE`, `RING`, `RING_STEP`, `SPIN` | 1, 3.4, 11, 0.34, 0.012, 0.06 rad/s | The Cube's geometry: the core's half edge, the machines' sphere, the camera, the drones' rings, the auto-rotation |
 | `borg-web/ui/src/scene.rs` | `BLINK`, `PX` | 4 per second, 1 px | An idle Cube redraws for the lights of a core without lessons at `BLINK`, and for motion only once something moved a pixel |
 | `borg-web/ui/src/scene.rs` | `DIVE_ZOOM`, `DIVE_RATE`, `DIVE_SPIN`, `DIVE_HIDE` | 2.65×, 1.5 per second, 0.8, 0.97 | The Cube's dive into its core: the lens's zoom (the core's bounding sphere then spans about 85% of the shorter side of the band the text over the canvas leaves free), its progress per second, the share of the auto-rotation it takes away, and how far in the machines, drones and their effects are no longer drawn |
+| `borg-web/ui/src/ring.rs` | `RADIUS`, `CLEAR` | 0.62, 0.12 | The inner edge of the ring of CPUs in world units, and its least distance from the drones, whose own ring widens with their number |
+| `borg-web/ui/src/ring.rs` | `HELD`, `FREE`, `DOTS`, `NUMBERS`, `NAMES` | 0.12, 0.07, 0.24, -0.07, 0.32 | How thick a held and a free CPU is, and how far from the inner edge the dots of waiting jobs, the CPU numbers and the names of the jobs are |
+| `borg-web/ui/src/ring.rs` | `GAP`, `SEAM` | (0.05, 0.2), (0.008, 0.06) | The gap between two jobs and between two CPUs of one, in radians, and at most this part of a CPU, so that 256 CPUs keep their width |
+| `borg-web/ui/src/ring.rs` | `PIECES`, `DOT_STEP` | 96, 0.1 rad | The straight pieces the ring is drawn from (or one per CPU if there are more), and the angle between two dots |
+| `borg-web/ui/src/ring.rs` | `FLOW_S` | 4 s | A light runs along the line from a drone to its job once in this time: about as fast as an idle view turns, so it asks for no more frames |
+| `borg-web/ui/src/scene.rs` | `NEAR_ZOOM`, `NEAR_PITCH`, `PITCH_MAX`, `JOB_S` | 3.6×, -0.6 rad, 1.35 rad, 1.1 s | The near view of the ring: how much closer it comes and the turn at which the ring faces the camera; how far a drag turns the camera up or down, short of the poles; how long the ring lasts where a job starts or ends |
+| `borg-web/ui/src/views/cube/local.rs` | `NAME` | 18 chars | A job's name on the canvas; its panel has all of it |
+| `borg-web/ui/src/views/board.rs` | `FIRST_MS`, `WEEK_MS` | 8 hours, 7 days | The finished jobs the Cube asks for first, which it plays when it opens, and then page by page: its timeline |
+| `borg-web/ui/src/jobs/replay.rs` | `QUEUED_MS` | 1 s | A job that waited less is not listed as queued |
+| `borg-web/ui/src/jobs/pace.rs` | `BUSY_MS`, `IDLE_MS`, `SECOND_MS`, `SLIDE_MS` | 5 s, 30 s, 1 s, 5 min | How often the page looks while a job is live and while none is, how soon it looks again after the first time (use needs two readings), and how often a range that ends now moves on |
+| `borg-web/ui/src/jobs/timeline.rs` | `LANE`, `BAR`, `LEAST`, `COLOURS` | 19 px, 16 px, 3 px, 6 | The jobs over time: a lane, the bar in it, the shortest bar, and the drones with a colour of their own; later ones share a grey |
+| `borg-web/ui/src/views/scheduling/now.rs` | `LIVE` | 20 jobs | The live jobs listed at first |
+| `borg-web/ui/src/views/scheduling/time.rs` | `ROWS`, `LANES`, `CPU_H` | 8, 6, 120 px | The groups of the timeline shown at first, the lanes of each, and the height of the CPU chart |
+| `borg-web/ui/src/views/scheduling/past.rs` | `GROUPS`, `FINISHED` | 8, 10 | The groups and the finished jobs listed at first |
+| `borg-web/ui/src/views/scheduling/details.rs` | `RUNS` | 8 runs | The earlier runs of a job listed at first |
 | `borg-web/ui/src/views/cube.rs` | `TIP_W`, `TIP_GAP` | 280 px, 14 px | The Cube's hover tip at its widest (index.html `.cube-tip`) and its gap from the pointer: it opens to the left only where it would not fit to the right and the left has more room |
 | `borg-web/ui/src/scene.rs` | `LESSON_MIN_PX`, `LESSON_MAX_PX`, `LESSON_DIVE_PX` | 0.8 px, 7 px, 12 px | A lesson's light's radius as a click and its glow reach it, at least and at most, out of a dive and in one |
 | `borg-web/ui/src/scene.rs` | `DEPTHS`, `FINE_PX` | 4,096 buckets, 120 px | The depth buckets the core's primitives are counted into, far to near (0.00085 world units each, about a fifth of `LIGHT_BIAS`); the core's half edge on screen below which its fine detail is not drawn (out of a dive about 83 px on a 900 px canvas, a dive about 220 px) |

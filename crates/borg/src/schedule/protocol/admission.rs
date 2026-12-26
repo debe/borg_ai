@@ -11,20 +11,20 @@ use crate::schedule::{Demand, Process, Row};
 #[cfg(test)]
 mod proofs;
 
-const TURN: Name = "Turn";
+pub(super) const TURN: Name = "Turn";
 /// The two consumable passes, as one token that moves down per payment.
-const BOTH: Name = "BothPasses";
-const LAST: Name = "LastPass";
-const SPENT: Name = "PassesSpent";
-const BLOCKED: Name = "Blocked";
+pub(super) const BOTH: Name = "BothPasses";
+pub(super) const LAST: Name = "LastPass";
+pub(super) const SPENT: Name = "PassesSpent";
+pub(super) const BLOCKED: Name = "Blocked";
 const STALLED: Name = "StorageStalled";
-const FITS: Name = "OwnFit";
+pub(super) const FITS: Name = "OwnFit";
 const UNCOVERED: Name = "OwnFitPeerEscaped";
-const FOREIGN: Name = "AnotherOwnersFit";
-const SKIPPED: Name = "Skipped";
-const GRANTED: Name = "Granted";
+pub(super) const FOREIGN: Name = "AnotherOwnersFit";
+pub(super) const SKIPPED: Name = "Skipped";
+pub(super) const GRANTED: Name = "Granted";
 const DEFERRED: Name = "Deferred";
-const STOPPED: Name = "Stopped";
+pub(super) const STOPPED: Name = "Stopped";
 
 const IN: Marks = &[POOL, BOTH, LAST, SPENT, BLOCKED, STALLED, FITS, UNCOVERED, FOREIGN];
 /// A grant turns the pool's one update token into the claim: no scan can grant twice.
@@ -94,7 +94,7 @@ pub(in crate::schedule) enum Turn {
     Stop,
 }
 
-fn definition_of() -> SubnetDef {
+pub(super) fn definition_of() -> SubnetDef {
     let to = |name, exit, passes, fact, give| route::<Waiter>(name, (TURN, exit), &[POOL, passes, fact], give);
     let arcs: [Transition; 15] = [
         to("SpendFirstPass", SKIPPED, BOTH, BLOCKED, &[POOL, LAST]),

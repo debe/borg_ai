@@ -25,8 +25,14 @@ pub const CHARS: usize = 64;
 /// `s` as a label may show it: no bidi characters (a peer's value cannot reorder the text around it),
 /// control characters as spaces, whitespace collapsed, at most `CHARS` characters.
 pub fn clean(s: &str) -> String {
+    plain(s).chars().take(CHARS).collect::<String>().trim_end().to_string()
+}
+
+/// `s` as one line that cannot draw on the terminal, at any length: no bidi or invisible characters,
+/// control characters (ESC, line ends, C1) as spaces, whitespace collapsed.
+pub(crate) fn plain(s: &str) -> String {
     let kept: String = s.chars().filter(|c| !bidi(*c) && !invisible(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
-    kept.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(CHARS).collect::<String>().trim_end().to_string()
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Characters that draw nothing (zero-width spaces and joiners, word joiner, soft hyphen, BOM, Hangul

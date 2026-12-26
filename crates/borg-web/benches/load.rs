@@ -13,7 +13,9 @@
 //! clock: heaptrack of `BORG_BENCH_ROUNDS=0` against `1` gives one round's allocations and heap peak.
 //! `BORG_BENCH_VIEWS` (a comma list, default every view) measures only those, so one view's cost can be
 //! told from another's. `mesh-since` is the Cube's refetch: `/api/mesh?since=<now>`, as a page asks
-//! when only presence changed (its events held, none new to send).
+//! when only presence changed (its events held, none new to send). `schedule` is the local jobs over a
+//! generated 9,000 finished ones: its warm-up request is the first look, which reads them all, and the
+//! rounds are the repeated one.
 //!
 //! `/api/events` (a stream that never ends) and `/api/messages/seen` (it writes) are left out.
 
@@ -27,6 +29,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use borg::collective::Share;
+use borg::schedule::Monitor;
+use borg::schedule::bench::fixture;
 use borg_web::{App, Mind, router};
 use tower::ServiceExt;
 
@@ -40,10 +44,14 @@ const ONLY: &str = "BORG_BENCH_VIEWS";
 /// Requests at once per view: the 8 parallel requests the live service was seen to hold 788 MB for.
 const CONCURRENT: usize = 8;
 /// Every view the page fetches.
-const VIEWS: [&str; 14] =
-    ["collectives", "stats", "lessons", "memory", "drones", "feed", "queen", "messages", "learning", "select", "ranking", "update", "mesh", REFETCH];
+const VIEWS: [&str; 15] =
+    ["collectives", "stats", "lessons", "memory", "drones", "feed", "queen", "messages", "learning", "select", "ranking", "update", "mesh", REFETCH, SCHEDULE];
 /// The Cube's refetch after its first fetch: `/api/mesh` with `since` now.
 const REFETCH: &str = "mesh-since";
+/// The local jobs with the sums of a month, the most one request can ask for.
+const SCHEDULE: &str = "schedule";
+/// The live jobs of the scheduler's fixture.
+const JOBS: usize = 14;
 
 fn main() {
     let rounds: usize = std::env::var(ROUNDS).map_or(20, |n| n.trim().parse().unwrap_or_else(|_| panic!("{ROUNDS} is a count of rounds, not {n:?}")));
@@ -66,10 +74,23 @@ fn main() {
         }
         None => eprintln!("bench store: {}", shape::fill(&home)),
     }
+    // Never the real scheduler: a machine of its own with a month of finished jobs.
+    let machine = scratch.0.join("machine");
+    fixture::month(&machine).expect("the finished jobs");
+    let pid = std::process::id();
+    let jobs: Vec<_> = (0..JOBS).map(|i| fixture::Job { pid, label: Some("integration"), running: i % 2 == 0 }).collect();
+    fixture::queue(&machine, &jobs).expect("the queue");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(CONCURRENT).enable_all().build().expect("a tokio runtime");
     let (_stopping, stop) = tokio::sync::watch::channel(false);
     let mind = Mind { name: "bench".into(), home: home.clone(), share: Share::Team };
-    let app = Arc::new(App { minds: vec![mind], first: "bench".into(), cwd: String::new(), stop, ranking: Default::default() });
+    let app = Arc::new(App {
+        minds: vec![mind],
+        first: "bench".into(),
+        cwd: String::new(),
+        stop,
+        ranking: Default::default(),
+        schedule: Monitor::new(Some(machine)),
+    });
     rt.block_on(async {
         for &view in &views {
             let body = get(app.clone(), view).await;
@@ -102,7 +123,12 @@ fn main() {
 
 /// The body of `/api/<view>` of the one collective; panics on any status but 200.
 async fn get(app: Arc<App>, view: &str) -> axum::body::Bytes {
-    let uri = if view == REFETCH { format!("/api/mesh?since={}", borg::learn::now_ms()) } else { format!("/api/{view}") };
+    let now = borg::learn::now_ms();
+    let uri = match view {
+        REFETCH => format!("/api/mesh?since={now}"),
+        SCHEDULE => format!("/api/schedule?from={}&to={now}", now - 30 * borg::clock::DAY_MS),
+        _ => format!("/api/{view}"),
+    };
     let req = Request::get(uri).header("host", "127.0.0.1:7979").body(Body::empty()).expect("a request");
     let res = router(app).oneshot(req).await.expect("the router answers");
     assert_eq!(res.status(), StatusCode::OK, "/api/{view}");

@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal as _, PipeReader, PipeWriter, Read as _, Write as
 use std::os::fd::{AsRawFd as _, FromRawFd as _, RawFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::{env, ptr};
 
@@ -21,8 +22,7 @@ pub(super) fn spawn(argv: &[OsString], ticket: u64, demand: Demand) -> io::Resul
     let (permit, gate) = io::pipe()?;
     let (errors, report) = io::pipe()?;
     let (permit_fd, report_fd) = (permit.as_raw_fd(), report.as_raw_fd());
-    let exe = if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { env::current_exe()? };
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(program()?);
     cmd.args(["schedule", "--launch", &permit_fd.to_string(), &report_fd.to_string(), "--"])
         .args(argv)
         .env("BORG_SCHEDULE_CPU", demand.cpu.to_string())
@@ -41,6 +41,11 @@ pub(super) fn spawn(argv: &[OsString], ticket: u64, demand: Demand) -> io::Resul
         });
     }
     Ok((cmd.spawn()?, gate, errors))
+}
+
+/// This very program, also if another version has been put in its place.
+pub(in crate::schedule) fn program() -> io::Result<PathBuf> {
+    if cfg!(target_os = "linux") { Ok("/proc/self/exe".into()) } else { env::current_exe() }
 }
 
 fn set_fd_flags(fd: RawFd, flags: libc::c_int) -> io::Result<()> {
@@ -116,7 +121,7 @@ pub(super) fn await_go(mut permit: File, report: &mut File) -> io::Result<bool> 
         return Ok(true);
     }
     if let Some(leaf) = leaf {
-        // Removal requires an empty, still-owned leaf. After placement the durable row
+        // Removal requires an empty, still-owned leaf. After placement the published row
         // handles recovery; before placement this descriptor is our only proof of ownership.
         let _ = leaf.remove();
     }

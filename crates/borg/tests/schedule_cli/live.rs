@@ -375,7 +375,7 @@ pub(super) fn delegated_live_resize() {
 fn a_memory_only_drain_protects_competing_admission_before_the_next_owner_tick() {
     let b = Boxed::new("private-drain");
     b.caps(2, LIVE_MEMORY_MIB);
-    let script = "exec 3<&0; /bin/sh -c 'echo $$ > drain.worker; read -r line || :' <&3 & exit 0";
+    let script = "exec 3<&0; /bin/sh -c 'trap \"\" TERM; echo $$ > drain.worker; read -r line || :' <&3 & exit 0";
     let mut job =
         LiveJob::spawn(&b, "drain", b.command(&["schedule", "run", "--label", "drain", "--cpu", "1", "--memory-mib", "128", "--", "/bin/sh", "-c", script]));
     let worker = marker_pid(&b, "drain.worker");
@@ -512,7 +512,7 @@ fn an_escaped_workers_affinity_stays_charged_after_the_leader_exits() {
     observe("leader's affinity violation", || row(&b, "wide")["control_drift"].as_bool().filter(|v| *v));
     fs::write(b.work().join("exit"), "").unwrap();
     observe("draining", || (row(&b, "wide")["phase"] == "draining").then_some(()));
-    contender(&b, "2", 125);
+    contender(&b, "1", 125);
     tree.check_worker(worker);
     tree.job.finish();
     contender(&b, "0", 0);

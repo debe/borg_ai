@@ -28,10 +28,12 @@
 )]
 
 use std::collections::HashMap;
+use std::f32::consts::{PI, TAU};
 
 use crate::interior::{Face, Gate, Interior, Line, Look, Rng};
 use crate::model::{EvKind, Model, Play, To};
 use crate::paint::{PLATES, plate_at};
+use crate::ring::{FLOW_S, Loads, Ring};
 use crate::volume::{Item, Volume};
 
 /// Display: world units, the core cube's half edge is 1.
@@ -57,6 +59,15 @@ pub const DIVE_ZOOM: f32 = 2.65;
 /// Guard: the least share of the canvas's height a dive frames the core in, however much of it the text
 /// over the canvas covers (`Camera::top`, `Camera::bottom`).
 const BAND_MIN: f32 = 0.3;
+/// Display: how much nearer the near view brings this machine: its ring of CPUs, about 2.2 world units wide with the
+/// names round it, then takes most of the band.
+pub const NEAR_ZOOM: f32 = 3.6;
+/// Display: the camera's turn in the near view: the ring's plane faces it.
+const NEAR_PITCH: f32 = -0.6;
+/// Display: how far the camera turns up or down, short of the poles, radians.
+const PITCH_MAX: f32 = 1.35;
+/// Display: a job's ring where it starts, ends or fails, seconds.
+const JOB_S: f32 = 1.1;
 /// Display: a dive's progress per second, in or out: about two thirds of a second end to end.
 const DIVE_RATE: f32 = 1.5;
 /// Display: the share of the auto-rotation a full dive takes away, so lessons hold still enough to point at.
@@ -135,10 +146,28 @@ pub enum Tone {
     Dim,
     /// The cubes' dark plating.
     Hull,
+    /// The colours of the drones' jobs, as in the Scheduling tab: the last is for all later drones.
+    Job0,
+    Job1,
+    Job2,
+    Job3,
+    Job4,
+    Job5,
+    Job6,
 }
 
 impl Tone {
-    pub const ALL: [Self; 7] = [Self::Green, Self::Bright, Self::Amber, Self::Red, Self::Cyan, Self::Dim, Self::Hull];
+    const JOBS: [Self; 7] = [Self::Job0, Self::Job1, Self::Job2, Self::Job3, Self::Job4, Self::Job5, Self::Job6];
+    pub const ALL: [Self; 14] = {
+        let [a, b, c, d, e, f, g] = Self::JOBS;
+        [Self::Green, Self::Bright, Self::Amber, Self::Red, Self::Cyan, Self::Dim, Self::Hull, a, b, c, d, e, f, g]
+    };
+
+    /// The colour of the drone in `slot` (jobs/timeline.rs `COLOURS`).
+    #[must_use]
+    pub fn job(slot: usize) -> Self {
+        Self::JOBS.get(slot).copied().unwrap_or(Self::Job6)
+    }
 
     /// Its place in `ALL`: the canvas's glow sprite, an effect's batch.
     #[must_use]
@@ -187,6 +216,10 @@ pub enum Anchor {
     /// A lesson an event named that the volume does not hold yet, by the model's string id of its id:
     /// at the core's centre until the lessons that hold it come (`Scene::lessons`), then that lesson.
     Awaited(u32),
+    /// A CPU's place on this machine's ring.
+    Seat(u32),
+    /// A job on it.
+    Job(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +243,10 @@ pub enum FxKind {
     Stream,
     /// A failed sync: the link between the first two anchors flickers.
     Flicker,
+    /// A ring that closes on a CPU: a job starts there.
+    Claim,
+    /// A ring that opens from one: a job ended or failed there.
+    Yield,
     /// Lifts the core's glow by `n` tenths when its start comes (a lesson arriving), and lights the
     /// lesson its anchor names, if it names one; never drawn.
     Lift,
@@ -247,7 +284,7 @@ impl Fx {
     /// paint draws each batch as one path per alpha level.
     #[must_use]
     pub const fn batch(&self) -> u8 {
-        self.kind as u8 * 8 + self.tone as u8
+        self.kind as u8 * 16 + self.tone as u8
     }
 
     /// Whether it runs to a lesson in the volume, or to one it waits for. O(`PATH`).
@@ -286,6 +323,10 @@ pub struct Camera {
     /// How far a dive has come, 0 to 1 (the scene sets it each frame): the focal length grows to
     /// `DIVE_ZOOM` times and the core moves to the middle of the band between `top` and `bottom`.
     pub lens: f32,
+    /// How near the view has come to this machine, 0 to 1 (`Scene::set_near`), and how far it is moved for it, world
+    /// units across and up the screen.
+    pub near: f32,
+    pub pan: [f32; 2],
     /// How far the text over the canvas reaches down from its top edge and up from its bottom one,
     /// pixels (the view measures it): a dive frames the core in the band between.
     pub top: f32,
@@ -294,7 +335,27 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { yaw: 0.6, pitch: 0.38, zoom: 1.0, w: 800.0, h: 520.0, lens: 0.0, top: 0.0, bottom: 0.0 }
+        Self { yaw: 0.6, pitch: 0.38, zoom: 1.0, w: 800.0, h: 520.0, lens: 0.0, near: 0.0, pan: [0.0; 2], top: 0.0, bottom: 0.0 }
+    }
+}
+
+/// A camera's part in a frame's projections, worked out once for its many points: the focal length, the middle on
+/// screen and how far the world is moved under it.
+#[derive(Clone, Copy)]
+struct Lens {
+    focal: f32,
+    x: f32,
+    y: f32,
+    pan: [f32; 2],
+}
+
+impl Lens {
+    fn project(&self, rot: &[f32; 9], at: [f32; 3]) -> P2 {
+        let x = rot[0] * at[0] + rot[1] * at[1] + rot[2] * at[2];
+        let y = rot[3] * at[0] + rot[4] * at[1] + rot[5] * at[2];
+        let z = rot[6] * at[0] + rot[7] * at[1] + rot[8] * at[2];
+        let scale = self.focal * DISTANCE / (DISTANCE - z).max(0.5) / DISTANCE;
+        P2 { x: self.x + (x - self.pan[0]) * scale, y: self.y - (y - self.pan[1]) * scale, s: scale, z }
     }
 }
 
@@ -317,38 +378,34 @@ impl Camera {
     #[must_use]
     pub fn focal(&self) -> f32 {
         let (all, band) = (self.w.min(self.h), self.w.min(self.band()));
-        (all + (band - all) * self.lens) * 1.02 * self.zoom * (1.0 + (DIVE_ZOOM - 1.0) * self.lens)
+        let nearer = (1.0 + (DIVE_ZOOM - 1.0) * self.lens) * (1.0 + (NEAR_ZOOM - 1.0) * self.near);
+        (all + (band - all) * self.lens.max(self.near)) * 1.02 * self.zoom * nearer
+    }
+
+    /// What every point of a frame is projected with.
+    fn lens(&self) -> Lens {
+        // A little below the middle, the counters take the top; in a dive, the band's middle.
+        let (over, dive) = (self.h * 0.54, 0.5 * (self.top + self.h - self.bottom));
+        Lens { focal: self.focal(), x: self.w * 0.5, y: over + (dive - over) * self.lens.max(self.near), pan: self.pan }
     }
 
     #[must_use]
     pub fn project(&self, rot: &[f32; 9], at: [f32; 3]) -> P2 {
-        self.project_at(rot, self.focal(), at)
-    }
-
-    /// `project` with the focal length (`focal`) worked out once, for many points.
-    #[must_use]
-    pub fn project_at(&self, rot: &[f32; 9], focal: f32, at: [f32; 3]) -> P2 {
-        let x = rot[0] * at[0] + rot[1] * at[1] + rot[2] * at[2];
-        let y = rot[3] * at[0] + rot[4] * at[1] + rot[5] * at[2];
-        let z = rot[6] * at[0] + rot[7] * at[1] + rot[8] * at[2];
-        let scale = focal * DISTANCE / (DISTANCE - z).max(0.5) / DISTANCE;
-        // A little below the middle, the counters take the top; in a dive, the band's middle.
-        let (over, dive) = (self.h * 0.54, 0.5 * (self.top + self.h - self.bottom));
-        P2 { x: self.w * 0.5 + x * scale, y: over + (dive - over) * self.lens - y * scale, s: scale, z }
+        self.lens().project(rot, at)
     }
 
     /// Keeps the pitch off the poles and the zoom sane. The user's zoom keeps its range in a dive too:
     /// zoomed out as far as it goes, a full dive shows the core about as large as the overview does.
     pub const fn clamp(&mut self) {
-        self.pitch = self.pitch.clamp(-1.35, 1.35);
+        self.pitch = self.pitch.clamp(-PITCH_MAX, PITCH_MAX);
         self.zoom = self.zoom.clamp(0.35, 4.0);
         self.lens = self.lens.clamp(0.0, 1.0);
     }
 
     /// Whether two cameras differ in anything but the yaw (which `needs_draw` weighs in pixels).
     fn same_but_yaw(&self, o: &Self) -> bool {
-        [self.pitch, self.zoom, self.w, self.h, self.lens, self.top, self.bottom].map(f32::to_bits)
-            == [o.pitch, o.zoom, o.w, o.h, o.lens, o.top, o.bottom].map(f32::to_bits)
+        [self.pitch, self.zoom, self.w, self.h, self.lens, self.near, self.top, self.bottom].map(f32::to_bits)
+            == [o.pitch, o.zoom, o.w, o.h, o.lens, o.near, o.top, o.bottom].map(f32::to_bits)
     }
 }
 
@@ -366,7 +423,7 @@ pub fn direction(key: &str) -> [f32; 3] {
     let high = (hash >> 32) as f32 / u32::MAX as f32;
     // y in [-0.8, 0.8], azimuth anywhere but within ±0.5 rad of the front (+z).
     let y = low * 1.6 - 0.8;
-    let az = high * (std::f32::consts::TAU - 1.0) + 0.5;
+    let az = high * (TAU - 1.0) + 0.5;
     let r = (1.0 - y * y).sqrt();
     [r * az.sin(), y, r * az.cos()]
 }
@@ -531,6 +588,7 @@ struct Projected<'a> {
     node: &'a [P2],
     drone: &'a [P2],
     lesson: &'a [P2],
+    ring: &'a Ring,
 }
 
 impl Projected<'_> {
@@ -541,6 +599,8 @@ impl Projected<'_> {
             Anchor::Node(i) => self.node.get(i as usize).copied().unwrap_or(self.center),
             Anchor::Drone(i) => self.drone.get(i as usize).copied().unwrap_or(self.center),
             Anchor::Lesson(i) => self.lesson.get(i as usize).copied().unwrap_or(self.center),
+            Anchor::Seat(i) => self.ring.seat(i).unwrap_or(self.center),
+            Anchor::Job(i) => self.ring.spots.get(i as usize).and_then(|spot| spot.at).map_or(self.center, |at| self.ring.at(at)),
         }
     }
 
@@ -584,6 +644,7 @@ pub struct Shown {
     t: f64,
     cam: Camera,
     hovered: Option<u32>,
+    hot: Option<u32>,
 }
 
 /// Everything `paint` draws, in world space and as last projected.
@@ -650,12 +711,23 @@ pub struct Scene {
     /// The dive's progress before easing, and whether it heads in.
     dive_k: f32,
     dive_on: bool,
+    /// This machine's CPUs and jobs, as projected for the last frame drawn.
+    pub ring: Ring,
+    /// The same for the near view of them, and the camera's turn to come back to.
+    near_k: f32,
+    near_on: bool,
+    turn: (f32, f32),
+    /// How much of its turn to the ring or back is ahead of the camera, 1 to 0.
+    turning: f32,
+    ring_reach: f32,
     /// Each lesson of the volume by the model's string id of its own id, for the events that name it.
     by_lesson: HashMap<u32, u32>,
     /// Pixels the outermost drawn point (a corner of the core, or a machine) moves per radian of yaw,
     /// and the fastest drone per second, as last projected: what `needs_draw` weighs motion by.
     spin_px: f32,
     orbit_px: f32,
+    /// Pixels the light on the longest line from a drone to its job moves per second.
+    flow_px: f32,
     by_session: HashMap<u32, u32>,
     by_key: HashMap<u32, u32>,
 }
@@ -702,13 +774,33 @@ impl Scene {
         let (by_key, by_session) = (&self.by_key, &self.by_session);
         follow(&mut self.fx, |a| match a {
             // The volume changes in `lessons`, not here.
-            Anchor::Core | Anchor::Lesson(_) | Anchor::Awaited(_) => Some(a),
+            Anchor::Core | Anchor::Lesson(_) | Anchor::Awaited(_) | Anchor::Seat(_) | Anchor::Job(_) => Some(a),
             Anchor::Node(i) => old_keys.get(i as usize).and_then(|k| by_key.get(k)).map(|n| Anchor::Node(*n)),
             Anchor::Drone(i) => old_sessions.get(i as usize).and_then(|s| by_session.get(s)).map(|d| Anchor::Drone(*d)),
         });
         self.trail.clear();
         self.bind(m);
+        self.ring.bind(&self.by_session);
         self.place();
+    }
+
+    /// This node's machine.
+    fn me(&self) -> Option<usize> {
+        self.node_me.iter().position(|me| *me)
+    }
+
+    /// Takes this machine's CPUs and jobs, or none. Allocates.
+    pub fn jobs(&mut self, loads: Option<Loads>) {
+        let me = self.me();
+        let drones = me.map_or(0, |me| self.drone_node.iter().filter(|n| **n as usize == me).count());
+        self.ring.set(loads.filter(|_| me.is_some()), Self::ring(ix(drones)));
+        self.ring.bind(&self.by_session);
+        self.ring_reach = self.ring.reach();
+        let seats = ix(self.ring.seats.len());
+        follow(&mut self.fx, |a| if matches!(a, Anchor::Seat(i) if i >= seats) { None } else { Some(a) });
+        self.trail.clear();
+        self.place();
+        self.place_ring();
     }
 
     /// Finds the volume's lessons among the model's strings: an event names its lesson by one.
@@ -783,7 +875,7 @@ impl Scene {
         let state = self.drone_state.get(i).copied().unwrap_or(DroneState::Ended);
         let turned = if self.still { 0.0 } else { (self.t as f32) * state.speed() };
         let phase = self.drone_phase.get(i).copied().unwrap_or(0.0);
-        let angle = std::f32::consts::TAU * slot as f32 / count.max(1) as f32 + phase * 0.15 + turned;
+        let angle = TAU * slot as f32 / count.max(1) as f32 + phase * 0.15 + turned;
         // Ended drones fall to an inner, lower ring.
         let (r, dy) = if state == DroneState::Ended { (Self::ring(count) * 0.6, -0.22) } else { (Self::ring(count), 0.0) };
         let (sin, cos) = angle.sin_cos();
@@ -810,12 +902,61 @@ impl Scene {
     }
 
     fn projected(&self) -> Projected<'_> {
-        Projected { center: self.p_center, node: &self.p_node, drone: &self.p_drone, lesson: &self.p_lesson }
+        Projected { center: self.p_center, node: &self.p_node, drone: &self.p_drone, lesson: &self.p_lesson, ring: &self.ring }
     }
 
     /// Heads into the core (`true`) or back out; `advance` moves `dive` there at `DIVE_RATE`.
-    pub const fn set_dive(&mut self, on: bool) {
+    pub fn set_dive(&mut self, on: bool) {
         self.dive_on = on;
+        if on {
+            self.set_near(false);
+        }
+    }
+
+    /// Heads to this machine's ring, which then faces the camera, or back to where the camera was.
+    pub fn set_near(&mut self, on: bool) {
+        if on == self.near_on {
+            return;
+        }
+        self.near_on = on;
+        self.dive_on &= !on;
+        // The nearest whole turn, so that the way there is short.
+        let to = self.heading().0;
+        self.cam.yaw = to + (self.cam.yaw - to + PI).rem_euclid(TAU) - PI;
+        // One still on its way back has the turn it started from.
+        if on && self.turning <= 0.0 {
+            self.turn = (self.cam.yaw, self.cam.pitch);
+        }
+        self.turning = 1.0;
+    }
+
+    /// The turn the camera has where the near view heads to.
+    fn heading(&self) -> (f32, f32) {
+        if self.near_on { (0.0, NEAR_PITCH) } else { self.turn }
+    }
+
+    /// Turns the camera by hand. On its way back from the ring it then comes to rest as much further.
+    pub fn turn_by(&mut self, yaw: f32, pitch: f32) {
+        self.cam.yaw += yaw;
+        self.cam.pitch += pitch;
+        self.cam.clamp();
+        if !self.near_on {
+            self.turn = (self.turn.0 + yaw, (self.turn.1 + pitch).clamp(-PITCH_MAX, PITCH_MAX));
+        }
+    }
+
+    /// The camera as it was at first, out of the near view.
+    pub fn home(&mut self) {
+        let Camera { w, h, top, bottom, near, pan, .. } = self.cam;
+        self.cam = Camera { w, h, top, bottom, near, pan, ..Camera::default() };
+        self.turn = (self.cam.yaw, self.cam.pitch);
+        (self.near_on, self.turning) = (false, 0.0);
+    }
+
+    /// Whether the view heads to the ring (`set_near`).
+    #[cfg(test)]
+    pub const fn nearing(&self) -> bool {
+        self.near_on
     }
 
     /// Whether the view heads into the core (`set_dive`), wherever the dive is now.
@@ -840,6 +981,17 @@ impl Scene {
         self.dive_k += (to - self.dive_k).clamp(-step, step);
         self.dive = ease(self.dive_k);
         self.cam.lens = self.dive;
+        let near = if self.near_on { 1.0 } else { 0.0 };
+        self.near_k += (near - self.near_k).clamp(-step, step);
+        self.cam.near = ease(self.near_k);
+        if self.turning > 0.0 {
+            // The part of the way that is left, from wherever the camera is: a drag may have turned it since.
+            let before = 1.0 - ease(1.0 - self.turning);
+            self.turning = (self.turning - step).max(0.0);
+            let left = if before > 0.0 { (1.0 - ease(1.0 - self.turning)) / before } else { 0.0 };
+            let (yaw, pitch) = self.heading();
+            (self.cam.yaw, self.cam.pitch) = (yaw + (self.cam.yaw - yaw) * left, pitch + (self.cam.pitch - pitch) * left);
+        }
     }
 
     /// Advances to the clock `t` and makes ready a frame to draw: `advance`, then `prepare`. For the
@@ -864,7 +1016,7 @@ impl Scene {
         self.t = t;
         self.glide(dt);
         if !self.still {
-            self.cam.yaw += SPIN * (1.0 - DIVE_SPIN * self.dive) * dt;
+            self.cam.yaw += SPIN * (1.0 - DIVE_SPIN * self.dive) * if self.near_k > 0.0 || self.turning > 0.0 { 0.0 } else { dt };
         }
         self.flash = (self.flash - dt * 0.8).max(0.0);
         self.vol.step(t);
@@ -882,10 +1034,11 @@ impl Scene {
     /// are sized. O(lessons + the interior's points and primitives + `BUCKETS` + effects).
     pub fn prepare(&mut self) {
         self.place_lessons();
+        self.place_ring();
         self.sort_prims();
         self.trail.resize(self.fx.len(), [P2::default(); TRAIL]);
         let out = self.outside() > 0.0;
-        let at = Projected { center: self.p_center, node: &self.p_node, drone: &self.p_drone, lesson: &self.p_lesson };
+        let at = Projected { center: self.p_center, node: &self.p_node, drone: &self.p_drone, lesson: &self.p_lesson, ring: &self.ring };
         for (pts, f) in self.trail.iter_mut().zip(&self.fx) {
             if f.kind == FxKind::Packet && (out || f.runs_to_lesson()) {
                 let (run, u) = (at.run(f), f.progress(self.t));
@@ -917,6 +1070,9 @@ impl Scene {
     /// that moves no corner a pixel moves no lesson one either. O(machines + drones).
     fn place(&mut self) {
         let m = self.cam.matrix();
+        let focus = self.me().and_then(|i| self.node_pos.get(i)).copied().unwrap_or_default();
+        let across = |row: usize| (m[row] * focus[0] + m[row + 1] * focus[1] + m[row + 2] * focus[2]) * self.cam.near;
+        self.cam.pan = [across(0), across(3)];
         for (p, c) in self.p_core.iter_mut().zip(CORNERS) {
             *p = self.cam.project(&m, c);
         }
@@ -938,15 +1094,15 @@ impl Scene {
     /// while the core is under `FINE_PX` on screen, since nothing drawn then uses the others.
     /// O(lessons + points).
     fn place_lessons(&mut self) {
-        let (m, focal) = (self.cam.matrix(), self.cam.focal());
+        let (m, lens) = (self.cam.matrix(), self.cam.lens());
         self.fine = self.p_center.s * CORE >= FINE_PX;
         for (p, seat) in self.p_lesson.iter_mut().zip(&self.vol.inner.seats) {
-            *p = self.cam.project_at(&m, focal, seat.at);
+            *p = lens.project(&m, seat.at);
         }
         let inner = &self.vol.inner;
         let points = if self.fine { &inner.points[..] } else { inner.points.get(..inner.coarse).unwrap_or_default() };
         for (p, w) in self.p_pts.iter_mut().zip(points) {
-            *p = self.cam.project_at(&m, focal, *w);
+            *p = lens.project(&m, *w);
         }
     }
 
@@ -954,12 +1110,27 @@ impl Scene {
     /// moves per radian of yaw.
     fn place_machines(&mut self, m: &[f32; 9]) -> f32 {
         let mut spin = 0.0f32;
+        let reach = (Self::ring(0) * 1.5).max(self.ring_reach);
         for (p, w) in self.p_node.iter_mut().zip(&self.node_pos) {
             *p = self.cam.project(m, *w);
             // A point turns about the vertical axis at its distance from it; its drones a ring further.
-            spin = spin.max((w[0].hypot(w[2]) + Self::ring(0) * 1.5) * p.s);
+            // The near view turns about this machine, so everything else moves by its distance too.
+            spin = spin.max((w[0].hypot(w[2]) + reach + ORBIT * self.cam.near) * p.s);
         }
         spin
+    }
+
+    /// Projects the ring, and measures how fast the lights on its lines move. O(its points + jobs).
+    fn place_ring(&mut self) {
+        let Some(centre) = self.me().and_then(|i| self.node_pos.get(i)).copied() else { return };
+        let (m, lens) = (self.cam.matrix(), self.cam.lens());
+        self.ring.place(centre, |at| lens.project(&m, at));
+        let lines = self.ring.spots.iter().filter_map(|spot| {
+            let (drone, at) = spot.line()?;
+            let (from, to) = (self.p_drone.get(drone as usize)?, self.ring.at(at));
+            Some((from.x - to.x).hypot(from.y - to.y))
+        });
+        self.flow_px = if self.still { 0.0 } else { lines.fold(0.0, f32::max) / FLOW_S };
     }
 
     /// Projects the drones; returns the pixels the fastest moves per second on its ring.
@@ -998,7 +1169,7 @@ impl Scene {
     /// What this frame shows; keep it when the frame is drawn, for `needs_draw`.
     #[must_use]
     pub const fn shown(&self) -> Shown {
-        Shown { drawn: true, t: self.t, cam: self.cam, hovered: self.hovered }
+        Shown { drawn: true, t: self.t, cam: self.cam, hovered: self.hovered, hot: self.ring.hot }
     }
 
     /// Whether a frame drawn now would look different from `last` (a `shown` of the last drawn frame;
@@ -1014,7 +1185,13 @@ impl Scene {
 
     /// Whether anything but the motion `moved` weighs changed since `last`.
     fn changed(&self, last: &Shown) -> bool {
-        !last.drawn || self.fx_shown || self.flash > 0.0 || self.vol.busy() || self.hovered != last.hovered || !self.cam.same_but_yaw(&last.cam)
+        !last.drawn
+            || self.fx_shown
+            || self.flash > 0.0
+            || self.vol.busy()
+            || self.hovered != last.hovered
+            || self.ring.hot != last.hot
+            || !self.cam.same_but_yaw(&last.cam)
     }
 
     /// Whether the yaw or an orbit moved something a pixel since `last`, or the empty core's lights
@@ -1024,6 +1201,7 @@ impl Scene {
         let blinks = !self.still && self.outside() > 0.0 && self.vol.is_empty();
         (self.cam.yaw - last.cam.yaw).abs() * self.spin_px >= PX
             || self.orbit_px * dt >= PX
+            || (self.outside() > 0.0 && self.flow_px * dt >= PX)
             || (blinks && (self.t * BLINK).floor().to_bits() != (last.t * BLINK).floor().to_bits())
     }
 
@@ -1056,7 +1234,7 @@ impl Scene {
 
     fn machine(&self, a: Anchor) -> Option<u32> {
         match a {
-            Anchor::Core | Anchor::Lesson(_) | Anchor::Awaited(_) => None,
+            Anchor::Core | Anchor::Lesson(_) | Anchor::Awaited(_) | Anchor::Seat(_) | Anchor::Job(_) => None,
             Anchor::Node(n) => Some(n),
             Anchor::Drone(d) => self.drone_node.get(d as usize).copied(),
         }
@@ -1236,6 +1414,13 @@ impl Scene {
         }
     }
 
+    /// A job starts on the CPU at place `seat` (`starts`), or ends there; at this machine when the place is not known.
+    pub fn job(&mut self, starts: bool, tone: Tone, seat: Option<u32>) {
+        let seat = seat.filter(|i| (*i as usize) < self.ring.seats.len()).map(Anchor::Seat);
+        let Some(at) = seat.or_else(|| self.me().map(|me| Anchor::Node(ix(me)))) else { return };
+        self.push(if starts { FxKind::Claim } else { FxKind::Yield }, tone, &[at], JOB_S);
+    }
+
     /// What is under the screen point. Past halfway into a dive, only lessons: the one whose light is
     /// drawn there on top, else the nearest on screen of the lights that look at the camera within their
     /// drawn radius and 4 pixels (8 at least) and that no plating covers there (`lesson_at`), else nothing (the space between them is not the collective's,
@@ -1254,7 +1439,8 @@ impl Scene {
         let drone = self.p_drone.iter().enumerate().filter_map(|(i, p)| near(p, (p.s * 0.07).max(7.0)).map(|d| (d, Anchor::Drone(ix(i)))));
         let node = self.p_node.iter().enumerate().filter_map(|(i, p)| near(p, (p.s * 0.2).max(12.0)).map(|d| (d, Anchor::Node(ix(i)))));
         let core = || self.in_core(x, y).then_some(Anchor::Core);
-        drone.chain(node).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, a)| a).or_else(core)
+        let ring = self.ring.hit(x, y).map(|(d, what)| (d, what.map_or_else(Anchor::Seat, Anchor::Job)));
+        drone.chain(node).chain(ring).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, a)| a).or_else(core)
     }
 
     /// Whether the screen point lies within the core's projected half-diagonal. O(1).
@@ -1270,7 +1456,7 @@ impl Scene {
     pub fn toggles_dive(&self, x: f32, y: f32) -> bool {
         match self.hit(x, y) {
             Some(Anchor::Core) => true,
-            Some(Anchor::Lesson(_) | Anchor::Awaited(_) | Anchor::Node(_) | Anchor::Drone(_)) => false,
+            Some(Anchor::Lesson(_) | Anchor::Awaited(_) | Anchor::Node(_) | Anchor::Drone(_) | Anchor::Seat(_) | Anchor::Job(_)) => false,
             None => self.dive > 0.5 && self.in_core(x, y),
         }
     }
@@ -1599,6 +1785,7 @@ pub mod tests {
                 Anchor::Node(i) => (*i as usize) < s.node_pos.len(),
                 Anchor::Drone(i) => (*i as usize) < s.drone_node.len(),
                 Anchor::Lesson(i) => (*i as usize) < s.vol.len(),
+                Anchor::Seat(i) | Anchor::Job(i) => (*i as usize) < s.ring.seats.len(),
             })
         })
     }
@@ -1878,6 +2065,141 @@ pub mod tests {
         s.frame(0.5);
         assert!(s.needs_draw(&last));
     }
+    /// The machine `me` with a job of the drone in the model's first session on two of eight CPUs, and one that waits.
+    fn with_jobs(drones: usize) -> (Model, Scene) {
+        let (m, mut s) = scene(2, drones);
+        let mut runs = crate::ring::tests::load(crate::ring::Stand::Holds, &[2, 3], Some(1.0));
+        runs.session = m.drones.first().map(|d| d.session);
+        let waits = crate::ring::tests::load(crate::ring::Stand::Waits, &[], None);
+        s.jobs(Some(crate::ring::tests::loads(8, 1, vec![runs, waits])));
+        s.frame(0.0);
+        (m, s)
+    }
+
+    #[test]
+    fn a_job_is_hit_on_its_cpus_and_follows_its_drone() {
+        let (m, mut s) = with_jobs(2);
+        let at = |s: &Scene, i: u32| s.ring.seat(i).unwrap();
+        let (held, free) = (at(&s, 2), at(&s, 6));
+        assert_eq!((s.hit(held.x, held.y), s.hit(free.x, free.y)), (Some(Anchor::Job(0)), Some(Anchor::Seat(6))));
+        assert!(!s.toggles_dive(held.x, held.y));
+        assert_eq!(s.ring.spots[0].drone, Some(0));
+        s.sync(&Model::default());
+        assert_eq!(s.ring.spots[0].drone, None, "no line to a drone that is gone");
+        s.sync(&m);
+        assert_eq!(s.ring.spots[0].drone, Some(0));
+    }
+
+    /// Nothing of the ring moves by itself but the lights on the lines, and they only while motion is not reduced.
+    #[test]
+    fn a_ring_asks_for_frames_only_while_a_light_runs() {
+        let (_, mut s) = with_jobs(2);
+        s.orbit_px = 0.0;
+        let last = s.shown();
+        let later = |s: &Scene, dt: f64| s.needs_draw(&Shown { t: s.t - dt, ..last });
+        assert!(s.flow_px > 1.0 && later(&s, 1.0) && !later(&s, 0.0), "{}", s.flow_px);
+        s.still = true;
+        s.frame(0.0);
+        assert!(!later(&s, 9.0), "motion is reduced");
+        s.ring.hot = Some(0);
+        assert!(later(&s, 0.0), "the hovered job shows");
+        s.still = false;
+        s.jobs(None);
+        assert!(s.ring.is_empty() && s.flow_px <= 0.0);
+    }
+
+    /// Each stand by itself: a job that waits has a dot and no line, so it asks for no frame.
+    #[test]
+    fn a_light_is_counted_only_where_one_is_drawn() {
+        use crate::ring::Stand;
+        for (stand, lit) in [(Stand::Waits, false), (Stand::Holds, true), (Stand::LeftOver, true), (Stand::Borrows, true)] {
+            let (m, mut s) = scene(2, 1);
+            let seats: &[u32] = if matches!(stand, Stand::Holds | Stand::LeftOver) { &[2] } else { &[] };
+            let mut job = crate::ring::tests::load(stand, seats, None);
+            job.session = m.drones.first().map(|d| d.session);
+            s.jobs(Some(crate::ring::tests::loads(8, 1, vec![job])));
+            s.frame(0.0);
+            assert_eq!((s.ring.spots[0].drone, s.flow_px > 0.0), (Some(0), lit), "{stand:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_plays_on_its_cpu_or_on_the_machine() {
+        let (_, mut s) = with_jobs(0);
+        s.job(true, Tone::Job0, Some(3));
+        s.job(false, Tone::Red, Some(99));
+        let at = |kind: FxKind| s.fx.iter().find(|f| f.kind == kind).map(|f| (f.path[0], f.tone));
+        assert_eq!((at(FxKind::Claim), at(FxKind::Yield)), (Some((Anchor::Seat(3), Tone::Job0)), Some((Anchor::Node(0), Tone::Red))));
+        s.jobs(None);
+        assert_eq!(s.fx.len(), 1, "the place is gone");
+        assert!(FxKind::Lift as usize * 16 + Tone::ALL.len() <= 256, "every kind and tone has a batch of its own");
+    }
+
+    /// The near view turns the ring to the camera, holds still and goes back to where it was.
+    #[test]
+    fn the_near_view_frames_the_ring_and_comes_back() {
+        let (_, mut s) = with_jobs(2);
+        (s.cam.w, s.cam.h, s.cam.top, s.cam.bottom, s.cam.yaw) = (1000.0, 700.0, 100.0, 120.0, 7.0);
+        s.set_dive(true);
+        s.set_near(true);
+        assert!(!s.diving() && s.nearing());
+        for i in 0..90 {
+            s.frame(f64::from(i) / 60.0);
+        }
+        assert!((s.cam.near - 1.0).abs() < 1e-6 && s.cam.yaw.abs() < 1e-3, "{} {}", s.cam.near, s.cam.yaw);
+        for p in &s.ring.p {
+            assert!((0.0..=1000.0).contains(&p.x) && (100.0..=580.0).contains(&p.y), "{p:?} is outside the band");
+        }
+        let turned = s.cam.yaw;
+        s.frame(3.0);
+        assert_eq!(s.cam.yaw.to_bits(), turned.to_bits(), "it does not turn away");
+        s.set_near(false);
+        for i in 0..90 {
+            s.frame(3.0 + f64::from(i) / 60.0);
+        }
+        assert!(s.cam.near.abs() < 1e-6 && s.cam.pan == [0.0; 2] && (s.cam.pitch - 0.38).abs() < 1e-3);
+    }
+
+    /// Whatever turned the camera meanwhile, and whenever it is called, the near view never jumps.
+    #[test]
+    fn the_near_view_glides_from_where_the_camera_is_and_keeps_the_way_back() {
+        let (_, mut s) = with_jobs(2);
+        (s.cam.w, s.cam.h, s.cam.yaw, s.cam.pitch) = (1000.0, 700.0, 1.5, 0.38);
+        let mut t = 0.0;
+        let mut run = |s: &mut Scene, frames: u32| {
+            for _ in 0..frames {
+                let was = (s.cam.yaw, s.cam.pitch);
+                t += 1.0 / 60.0;
+                s.frame(t);
+                let moved = (s.cam.yaw - was.0).abs().max((s.cam.pitch - was.1).abs());
+                assert!(moved < 0.15, "{was:?} to {} {}", s.cam.yaw, s.cam.pitch);
+            }
+            (s.cam.yaw, s.cam.pitch)
+        };
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02;
+        s.set_near(true);
+        assert!(near(run(&mut s, 41), (0.0, NEAR_PITCH)));
+        // Left after a drag, over more than a whole turn.
+        s.turn_by(1.0 + TAU, 1.0);
+        let dragged = (s.cam.yaw, s.cam.pitch);
+        s.set_near(false);
+        assert!((s.cam.yaw - (dragged.0 - TAU)).abs() < 1e-3, "the same view, the short way: {}", s.cam.yaw);
+        run(&mut s, 5);
+        s.set_near(true);
+        run(&mut s, 5);
+        s.set_near(false);
+        let back = run(&mut s, 41);
+        assert!(near(back, (1.5, 0.38)), "{back:?}");
+        // Dragged on the way back, it rests where the drag puts it.
+        s.set_near(true);
+        run(&mut s, 41);
+        s.set_near(false);
+        run(&mut s, 5);
+        s.turn_by(0.3, 0.1);
+        let back = run(&mut s, 41);
+        assert!(near(back, (1.8, 0.48)), "{back:?}");
+    }
+
     #[test]
     fn a_lesson_event_ends_at_its_point_and_lights_it() {
         let (m, mut s) = with_lessons(3, 20);

@@ -33,16 +33,39 @@ const RETIRED: &[(&str, &[&str])] = &[
             "98e82d72dea5412f4a3732f251032dd69e3b7732fd515cc26c99defbb7cc13fc",
             "25e5f44d3e1d8b4244fda23422d40b0fd2024f66bede051749686caed7047b6e",
             "20635ee9cff4f9ed735612c8d6f54e7aea845e5b63cb11a4a634982373df00eb",
+            // 0.17.1, for the selections with scheduling.
+            "adfb6e72daad9578f9d9dee5aae2f5551b670771f7df9e880d086c4e103d73fa",
+            "d09c66595f93c83d24bce052a75a3e77af4d124a953fada0c64af2defac5b84a",
+            "d25988cd83bd2bd73e6886bec937b83d16d3cf8773d2a542b27beb4e696ea2eb",
+            "f423daed5d0b9aff440a412ddde29381aa34d6e42d982484f1f67f4f23655bf1",
         ],
     ),
-    ("references/collectives.md", &["ad5a994e3f17d6439c7e6e95f6aa0ce4b45a0f0a58227e8e1e44a95a2e7dcf9a"]),
+    (
+        "references/collectives.md",
+        &[
+            "ad5a994e3f17d6439c7e6e95f6aa0ce4b45a0f0a58227e8e1e44a95a2e7dcf9a",
+            // 0.17.0 and 0.17.1, one per text that a selection gives.
+            "01c72ea7a7a77705392dffbc9f5feb103eedddd4250997e99c274d62272051a3",
+            "08cc01dcccffa219cf8f1178e956392b7d189a00a302f8d5563342f1310c4e8a",
+        ],
+    ),
     (
         "references/handoff.md",
         &["f6f66d76baa661fe99d1c48eb2770b799105f8b5245caa1257fc8ff01514ba75", "8204315f5d621e2576767e94d273453ee7d684425f7b6b41a40bfe29c7c91b6b"],
     ),
     ("references/team.md", &["dff8a4c8e998716f4b63eac869fb5b59b8f9c55abe5f5dc327c795746827c1bf"]),
     ("references/vectors.md", &["43a13ef68771fde0c5222e55caa61be3b29ee40ee00979ea69717a3cafd833fc"]),
-    ("references/troubleshooting.md", &["94264c99371d9c6dcf80e29990822e8832d49d58b532b9106c82fa9ae1a217ae"]),
+    (
+        "references/troubleshooting.md",
+        &[
+            "94264c99371d9c6dcf80e29990822e8832d49d58b532b9106c82fa9ae1a217ae",
+            // 0.17.0 and 0.17.1, one per text that a selection gives.
+            "269e90bb47fba018acdf736ae12b6df3a3f97dbc1df98dc761f2994078b812df",
+            "9231cc82285794c11d781ce80a13c22e2e59a5a05ad652f485eaef2eb9874103",
+            "b8f45038ef05c979ec1e4cd2e937636a5f0e62a5959e7a7040da23a59a8d0b81",
+            "c224056bb5be91b4b1a19a9ce43220b13eb12c1363f2d805ac101ab9b03b2f7f",
+        ],
+    ),
     (
         "references/hive.md",
         &[
@@ -89,7 +112,7 @@ fn kept_lines(text: &str, features: Features) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(super) fn render(text: &'static str, features: Features) -> Cow<'static, str> {
+pub(super) fn render(text: &str, features: Features) -> Cow<'_, str> {
     if !text.contains(MARKER) {
         return Cow::Borrowed(text);
     }
@@ -114,7 +137,7 @@ fn matches_lines(text: &str, installed: &str, features: Features) -> bool {
     kept_lines(text, features).eq(installed.split_inclusive('\n'))
 }
 
-fn variants() -> impl Iterator<Item = Features> {
+pub(super) fn variants() -> impl Iterator<Item = Features> {
     [false, true].into_iter().flat_map(|messaging| {
         [false, true].into_iter().flat_map(move |learning| [false, true].into_iter().map(move |scheduling| Features { messaging, learning, scheduling }))
     })

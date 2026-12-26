@@ -42,7 +42,7 @@ impl Tick<'_> {
     }
 
     fn owned<'a>(&self, q: &'a mut Queue, grant: &Grant) -> io::Result<&'a mut Row> {
-        let row = q.owned(self.lease.ticket, self.lease.owner)?;
+        let row = q.owned(self.lease.ticket(), self.lease.owner())?;
         if row.phase != Phase::Running || row.child != Some(self.child) || row.grant != *grant {
             return Err(invalid("lost running grant"));
         }
@@ -127,7 +127,7 @@ impl Controller {
     fn evidence(&mut self, coverage: Coverage) -> Coverage {
         self.escaped |= coverage == Coverage::Escaped;
         self.gap |= coverage.drift();
-        if coverage != Coverage::Exact || self.escaped {
+        if !matches!(coverage, Coverage::Exact | Coverage::Ended) || self.escaped {
             self.uncertain = true;
             self.window.discard();
         }
@@ -173,7 +173,7 @@ impl Controller {
         // Nobody certifies after the exit. The larger charge stays, but others may plan beside it.
         let step = self.unsettled.then_some(if self.sent { Step::Unresolved } else { Step::NotSent });
         if step.is_some() || new_escape || self.published.coverage.drift() != coverage.drift() || self.published.stalled != stalled {
-            tick.lease.store.submit(Wait::Admission(0), DrainSample { lease: tick.lease, coverage, stalled, step })?;
+            tick.lease.submit(Wait::Admission(0), DrainSample { lease: tick.lease, coverage, stalled, step })?;
             self.unsettled = false;
             self.published.coverage = coverage;
             self.published.stalled = stalled;
@@ -199,7 +199,7 @@ impl Controller {
     // same queue inode, a change to the live limits can require recalling a loan.
     fn mail_or_recall(&mut self, lease: &Lease<'_>, capacity: impl FnOnce() -> io::Result<Limits>) -> io::Result<bool> {
         let q = self.cache.poll(lease.store)?;
-        let row = q.rows.iter().find(|r| r.ticket == lease.ticket).ok_or_else(|| invalid("running ticket no longer present"))?;
+        let row = q.rows.iter().find(|r| r.ticket == lease.ticket()).ok_or_else(|| invalid("running ticket no longer present"))?;
         if row.mailbox.is_some() {
             return Ok(true);
         }
@@ -226,7 +226,7 @@ impl Controller {
         }
         #[cfg(all(borg_scheduler_test, target_os = "linux"))]
         super::barriers::at("deciding")?;
-        let (guard, locked) = tick.lease.store.fenced(Wait::Admission(0))?;
+        let (guard, locked) = tick.lease.fenced(Wait::Admission(0))?;
         let guard = &*fence.insert(guard);
         let issued = locked.submit(Observe { owner: self, tick, guard, leaf, flags: &mut flags, verify, capacity })?;
         self.published = flags;
@@ -243,7 +243,7 @@ impl Controller {
         let leaf = leaf.ok_or_else(|| invalid("lost delegated control"))?;
         #[cfg(all(borg_scheduler_test, target_os = "linux"))]
         super::barriers::at("certifying")?;
-        let (guard, locked) = tick.lease.store.fenced(Wait::Admission(0))?;
+        let (guard, locked) = tick.lease.fenced(Wait::Admission(0))?;
         let result = locked.submit(Certify { owner: self, guard: &guard, claim: &claim, tick, leaf })?;
         Ok(self.finish(tick, &claim, result))
     }
@@ -271,7 +271,7 @@ impl Controller {
             bracket(before, leaf.sample());
         }
         if let Err(e) = result {
-            report(format_args!("J{} revision {} write refused: {e}", tick.lease.ticket, pending.revision));
+            report(format_args!("J{} revision {} write refused: {e}", tick.lease.ticket(), pending.revision));
         }
         Ok(())
     }
@@ -308,7 +308,7 @@ impl Controller {
         let dirty = flags.publish(row);
         let mail = row.mailbox.take();
         let allowed = row.allowed;
-        let mut pool = pool(&mut q.rows);
+        let mut pool = pool(&mut q.rows).held(q.absent.is_some());
         pool.free_ids = pool.free_ids.intersection(&allowed);
         let row = tick.owned(q, &self.grant)?;
         let (from, revision) = (row.grant.current, row.revision);
@@ -325,7 +325,7 @@ impl Controller {
         };
         let answered = issued.as_ref().is_some_and(|(write, _)| write.claim().pending.reason == Reason::Operator);
         if let Some(mail) = mail.filter(|_| !answered) {
-            refusal(&mail, why, now, tick.lease.ticket, from).deliver(&mut q.receipts, now);
+            refusal(&mail, why, now, tick.lease.ticket(), from).deliver(&mut q.receipts, now);
         }
         let dirty = dirty || mail.is_some() || issued.is_some();
         Ok((issued, dirty))
@@ -464,7 +464,7 @@ impl Event for DrainSample<'_> {
     type Output = ();
 
     fn react(self, q: &mut Queue) -> io::Result<((), bool)> {
-        let row = q.owned(self.lease.ticket, self.lease.owner)?;
+        let row = q.owned(self.lease.ticket(), self.lease.owner())?;
         let mut dirty = row.record_coverage(self.coverage) || row.io_stalled != self.stalled;
         if self.step.is_some() && row.step == Some(Step::Issued) {
             row.step = self.step;
@@ -484,10 +484,10 @@ impl Event for Stop<'_> {
     type Output = ();
 
     fn react(self, q: &mut Queue) -> io::Result<((), bool)> {
-        q.stop(self.lease.ticket, self.lease.owner, self.escaped).map(|dirty| ((), dirty))
+        q.stop(self.lease.ticket(), self.lease.owner(), self.escaped).map(|dirty| ((), dirty))
     }
 }
 
 pub(super) fn draining(lease: &Lease<'_>, escaped: bool) -> io::Result<()> {
-    lease.store.submit(Wait::Admin, Stop { lease, escaped })
+    lease.submit(Wait::Admin, Stop { lease, escaped })
 }

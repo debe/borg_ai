@@ -3,7 +3,8 @@
 //! each advanced, played and painted into a counting painter. The lessons lie in eight areas, so the
 //! core builds each of its eight kinds of area once. Prints the canvas calls per frame (and the fill
 //! colour changes among them), the core's primitives drawn per frame and the allocations of the
-//! measured frames, and fails when there are any. `LESSONS=<n>` sets the lessons (0 for none), `DIVE=1` measures at the bottom of a dive.
+//! measured frames, and fails when there are any. `LESSONS=<n>` sets the lessons (0 for none), `JOBS=<n>` puts
+//! that many local jobs on a ring of 64 CPUs (none if not set), `DIVE=1` measures at the bottom of a dive.
 //! For instruction counts run it under callgrind, collecting `measure` only:
 //!
 //! ```text
@@ -20,6 +21,8 @@ mod interior;
 mod model;
 #[path = "../src/paint.rs"]
 mod paint;
+#[path = "../src/ring.rs"]
+mod ring;
 #[path = "../src/scene.rs"]
 mod scene;
 #[path = "../src/volume.rs"]
@@ -60,7 +63,8 @@ fn main() {
     let (lessons, dive) = (env("LESSONS", LESSONS), env("DIVE", 0) > 0);
     let kinds = interior::kinds(&support::AREAS);
     assert!(interior::Kind::ALL.iter().all(|k| kinds.contains(k)), "the bench builds every kind of area");
-    let mut w = World::new(MACHINES, DRONES, LIVE).with_lessons(lessons);
+    let jobs = env("JOBS", 0);
+    let mut w = World::new(MACHINES, DRONES, LIVE).with_lessons(lessons).with_jobs(jobs);
     w.scene.set_dive(dive);
     // Warm: the plating made, the effect pool at its high-water mark, the dive at its bottom.
     for _ in 0..WARM {
@@ -73,7 +77,7 @@ fn main() {
     let allocated = allocs() - before;
     let per = |n: usize| n as f64 / FRAMES as f64;
     println!(
-        "scene: {MACHINES} machines, {DRONES} drones, {lessons} lessons{}, {:.0} effects live on average, {:.1} events played per frame, {FRAMES} frames",
+        "scene: {MACHINES} machines, {DRONES} drones, {lessons} lessons, {jobs} jobs{}, {:.0} effects live on average, {:.1} events played per frame, {FRAMES} frames",
         if dive { " (in a dive)" } else { "" },
         per(live),
         per(w.played - played)

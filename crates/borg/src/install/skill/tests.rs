@@ -95,6 +95,33 @@ fn an_older_borgs_retired_file_goes_and_an_edited_one_stays() {
     assert_eq!(std::fs::read_to_string(&old).unwrap(), "my notes");
 }
 
+/// Else an update leaves the old guidance and an uninstall leaves files. The hashes of what a release installs go into
+/// `RETIRED` with the first change after it.
+#[test]
+fn what_the_last_release_installed_is_known_for_every_selection() {
+    const SKILL: &str = "crates/borg/assets/skills/borg/";
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).output().ok()?;
+        out.status.success().then(|| String::from_utf8(out.stdout).unwrap())
+    };
+    let Some(tag) = git(&["describe", "--tags", "--abbrev=0", "--match", "v*"]) else {
+        eprintln!("skipped: no release in this copy of the repository");
+        return;
+    };
+    let tag = tag.trim();
+    let mut unknown = std::collections::BTreeSet::new();
+    for path in git(&["ls-tree", "-r", "--name-only", tag, SKILL]).unwrap().lines() {
+        let (rel, text) = (path.strip_prefix(SKILL).unwrap(), git(&["show", &format!("{tag}:{path}")]).unwrap());
+        for features in assets::variants() {
+            let installed = assets::render(&text, features);
+            if !assets::entries().any(|asset| asset.0 == rel && assets::owned(asset, &installed)) {
+                unknown.insert(format!("{rel} {}", blake3::hash(installed.as_bytes()).to_hex()));
+            }
+        }
+    }
+    assert!(unknown.is_empty(), "{tag}: {unknown:#?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_a_linked_file_is_replaced_and_a_linked_directory_left_alone() {

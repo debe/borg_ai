@@ -1,6 +1,6 @@
 //! Four lanes, two of them held by an older job. The oldest waiter needs all four, so only later
 //! narrow arrivals can use the spare pair, one at a time. The production cell judges both the head
-//! and the arrival; the steps around it model the host: queue lock, durable passes, polling.
+//! and the arrival; the steps around it model the host: queue lock, published passes, polling.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +36,7 @@ fn young(name: &str) -> String {
     format!("young/{name}")
 }
 
-fn durable(passes: &str) -> String {
+fn published(passes: &str) -> String {
     format!("saved.{passes}")
 }
 
@@ -61,7 +61,7 @@ impl Steps {
     /// Either an arrival polls past the head, or the head polls for itself once everything drained.
     fn polls(&mut self) {
         for p in PASSES {
-            let (saved, before, projected) = (durable(p), was(p), head(p));
+            let (saved, before, projected) = (published(p), was(p), head(p));
             for job in JOBS {
                 let (idle, scan) = (format!("{job}.waits"), format!("{job}.scans"));
                 let take = [LOCK, &saved, &idle];
@@ -94,10 +94,10 @@ impl Steps {
     /// A commit saves the head's payment; anything else puts back what was there before.
     fn settle(&mut self) {
         for p in PASSES {
-            self.add(format!("SavePayment.{p}"), &[COMMIT, &head(p)], &[], &[&durable(p), SAVED]);
+            self.add(format!("SavePayment.{p}"), &[COMMIT, &head(p)], &[], &[&published(p), SAVED]);
             self.add(format!("ForgetBefore.{p}"), &[SAVED, &was(p)], &[], &[COUNT]);
             self.add(format!("DropPayment.{p}"), &[RESTORE, &head(p)], &[], &[DROPPED]);
-            self.add(format!("KeepPasses.{p}"), &[DROPPED, &was(p)], &[], &[&durable(p), LOCK]);
+            self.add(format!("KeepPasses.{p}"), &[DROPPED, &was(p)], &[], &[&published(p), LOCK]);
         }
         for pair in OVERTAKES.windows(2) {
             self.add(pair[1].replace("Overtaken", "Overtake"), &[COUNT, pair[0]], &[], &[pair[1], LOCK]);
@@ -128,7 +128,7 @@ impl World {
         lint_boundaries(&net, &ports);
         let own = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
         let mut seed = own(&[POOL, LOCK, LANE, PEER, OVERTAKES[0]]);
-        seed.push(durable(BOTH));
+        seed.push(published(BOTH));
         seed.extend(JOBS.map(|job| format!("{job}.waits")));
         let mut sinks = own(&[POOL, LOCK, GONE, HEAD_RUNS]);
         sinks.extend(own(&OVERTAKES));
@@ -142,7 +142,7 @@ impl World {
 
     /// Passes and overtakes as both stand in the queue, between two transactions.
     fn at_rest(passes: Name, overtakes: Name) -> [String; 3] {
-        [LOCK.to_owned(), durable(passes), overtakes.to_owned()]
+        [LOCK.to_owned(), published(passes), overtakes.to_owned()]
     }
 }
 
@@ -183,7 +183,7 @@ fn reading_a_pass_ignoring_the_barrier_or_charging_a_refusal_breaks_the_bound() 
     world.proof_of(&mutant).witness(thrice, &["head/SpendLastPass", "OvertakeTwice", "head/SpendLastPass", "OvertakeThrice"]);
     let mutant = rewrite_output(&world.net, "head/DrainForWaiter", &head(STOPPED), &[&head(SKIPPED)]);
     world.proof_of(&mutant).witness(thrice, &["OvertakeTwice", "head/DrainForWaiter", "OvertakeThrice"]);
-    let mutant = rewrite_output(&world.net, "KeepPasses.BothPasses", &durable(BOTH), &[&durable(LAST)]);
+    let mutant = rewrite_output(&world.net, "KeepPasses.BothPasses", &published(BOTH), &[&published(LAST)]);
     world.proof_of(&mutant).witness(&World::at_rest(LAST, OVERTAKES[0]), &["KeepPasses.BothPasses"]);
 }
 

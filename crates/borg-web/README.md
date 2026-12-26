@@ -1,8 +1,7 @@
 # borg-web
 
 [Borg](https://github.com/debe/borg_ai)'s live page on 127.0.0.1: lessons and what came of them, checks,
-messages, hand-offs, drones and cost, and the collective as a live Borg cube. It doesn't show local jobs;
-`borg top` does. `borg web` forwards to this binary. The page is built in, so installing it needs no wasm
+messages, hand-offs, drones and cost, this machine's local jobs, and the collective as a live Borg cube. `borg web` forwards to this binary. The page is built in, so installing it needs no wasm
 toolchain.
 
 ```sh

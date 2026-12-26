@@ -21,7 +21,7 @@ name = "borg-web"
 path = "src/main.rs"
 
 [dependencies]
-borg = { package = "borg-ai", path = "../borg", version = "=0.17.1", default-features = false }
+borg = { package = "borg-ai", path = "../borg", version = "=0.18.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
@@ -33,6 +33,8 @@ futures-util = { version = "0.3", default-features = false }
 libc = "0.2"
 
 [dev-dependencies]
+# tests/schedule_api.rs waits for the change stream on a clock of its own.
+tokio = { version = "1", features = ["test-util"] }
 # tests/drones_api.rs drives the router in process (ServiceExt::oneshot).
 tower = { version = "0.5", default-features = false, features = ["util"] }
 # The generated bench store (borg's benches/shape/mod.rs) hashes its lines.

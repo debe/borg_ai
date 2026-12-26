@@ -21,6 +21,7 @@
 )]
 
 use crate::interior::{self, Stroke};
+use crate::ring::{FLOW_S, Spot, Stand};
 use crate::scene::{
     Anchor, CORE, CORNERS, DroneState, EDGES, FACES, Fx, FxKind, ORBIT, P2, Prim, Scene, TRAIL, TRAIL_STEP, Tone, ease, face_axis, facing, lesson_px, on_face,
 };
@@ -215,6 +216,7 @@ pub fn paint<P: Painter>(s: &Scene, pen: &mut P) {
     if out > 0.0 {
         wiring(s, pen, out);
         machines(s, pen, &rot, out);
+        ring(s, pen, out);
         drones(s, pen, out);
     }
     let mut start = 0;
@@ -681,6 +683,93 @@ fn machine<P: Painter>(s: &Scene, pen: &mut P, i: usize, shape: &Shape, fade: f3
     }
 }
 
+/// A segment's outline as a closed subpath.
+fn outline<P: Painter>(pen: &mut P, points: &[P2]) {
+    if let [first, rest @ ..] = points {
+        pen.move_to(first.x, first.y);
+        for p in rest {
+            pen.line_to(p.x, p.y);
+        }
+        pen.line_to(first.x, first.y);
+    }
+}
+
+/// This machine's CPUs (ring.rs), a path for each look and colour; then the lines from the drones to their jobs, the
+/// dots of the jobs beside the ring, and from near the numbers and names.
+fn ring<P: Painter>(s: &Scene, pen: &mut P, fade: f32) {
+    if s.ring.is_empty() {
+        return;
+    }
+    for run in s.ring.segs.chunk_by(|a, b| (a.look, a.tone) == (b.look, b.tone)) {
+        let (fill, line) = run[0].look.ink();
+        pen.begin();
+        run.iter().for_each(|seg| outline(pen, s.ring.outline(seg)));
+        if fill > 0.0 {
+            pen.style(run[0].tone, fill * fade, 1.0);
+            pen.fill();
+        }
+        if line > 0.0 {
+            pen.style(run[0].tone, line * fade, 1.0);
+            pen.stroke();
+        }
+    }
+    if s.ring.hot.is_some() {
+        pen.style(Tone::Bright, fade, 1.6);
+        pen.begin();
+        s.ring.segs.iter().filter(|seg| seg.job == s.ring.hot && seg.look != crate::ring::Look::Used).for_each(|seg| outline(pen, s.ring.outline(seg)));
+        pen.stroke();
+    }
+    for (j, spot) in s.ring.spots.iter().enumerate() {
+        job(s, pen, spot, s.ring.hot == u32::try_from(j).ok(), fade);
+    }
+    if s.cam.near > 0.5 {
+        names(s, pen, (s.cam.near - 0.5) * 2.0 * fade);
+    }
+}
+
+/// A job's line from its drone with a light that runs along it, and its dot if it holds no CPU: an open one waits.
+fn job<P: Painter>(s: &Scene, pen: &mut P, spot: &Spot, hot: bool, fade: f32) {
+    let Some(at) = spot.at.map(|at| s.ring.at(at)) else { return };
+    let outside = matches!(spot.stand, Stand::Waits | Stand::Borrows);
+    if let Some(from) = spot.line().and_then(|(drone, _)| s.p_drone.get(drone as usize)) {
+        let alpha = if spot.stand == Stand::Holds { 0.75 } else { 0.3 };
+        pen.style(spot.tone, alpha * fade, 1.4);
+        pen.begin();
+        seg(pen, *from, at);
+        pen.stroke();
+        if !s.still {
+            // A whole number of rounds, plus the way through this one.
+            let u = (s.t / f64::from(FLOW_S)).fract() as f32;
+            let light = from.lerp(at, u);
+            glow(pen, s, spot.tone, light, (light.s * 0.07).clamp(4.0, 9.0), 0.9 * fade);
+        }
+    }
+    if outside {
+        pen.style(if hot { Tone::Bright } else { spot.tone }, 0.95 * fade, 1.4);
+        pen.begin();
+        pen.circle(at.x, at.y, (at.s * 0.022).clamp(2.0, 6.0));
+        if spot.stand == Stand::Waits { pen.stroke() } else { pen.fill() }
+    }
+}
+
+/// The numbers of the CPUs and the names of the jobs, those that would cover an earlier one left out. O(texts · `LABELS`).
+fn names<P: Painter>(s: &Scene, pen: &mut P, alpha: f32) {
+    let mut taken = [(0.0f32, 0.0f32, 0.0f32); LABELS];
+    let mut n = 0;
+    // The jobs' names come last and matter most.
+    for text in s.ring.texts.iter().rev() {
+        let p = s.ring.at(text.at);
+        let half = 0.5 * text.text.chars().count() as f32 * LABEL_CHAR_PX + 1.0;
+        let covers = |(x, y, w): &(f32, f32, f32)| (p.x - x).abs() < half + w && (p.y - y).abs() < LABEL_LINE_PX;
+        if n == LABELS || taken[..n].iter().any(covers) {
+            continue;
+        }
+        taken[n] = (p.x, p.y, half);
+        n += 1;
+        pen.text(&text.text, p.x, p.y - 0.5 * LABEL_LINE_PX, text.tone, alpha);
+    }
+}
+
 /// Drones, one path per state, at `fade`; the working ones glow.
 fn drones<P: Painter>(s: &Scene, pen: &mut P, fade: f32) {
     for (state, tone, alpha) in [
@@ -816,6 +905,28 @@ fn effects<P: Painter>(s: &Scene, pen: &mut P, run: &[Fx], start: usize, look: L
             |pen, f, u| {
                 let at = s.anchor_p(f.path[0]);
                 pen.circle(at.x, at.y, at.s * (0.08 + 0.9 * u));
+            },
+        ),
+        FxKind::Claim => levelled(
+            pen,
+            s,
+            run,
+            (tone, 1.8, Ink::Stroke, look),
+            |_, u| 1.0 - 0.6 * u,
+            |pen, f, u| {
+                let at = s.anchor_p(f.path[0]);
+                pen.circle(at.x, at.y, at.s * (0.5 - 0.42 * ease(u)));
+            },
+        ),
+        FxKind::Yield => levelled(
+            pen,
+            s,
+            run,
+            (tone, 1.8, Ink::Stroke, look),
+            |_, u| 1.0 - u,
+            |pen, f, u| {
+                let at = s.anchor_p(f.path[0]);
+                pen.circle(at.x, at.y, at.s * (0.08 + 0.42 * ease(u)));
             },
         ),
         FxKind::Flash => flashes(s, pen, run, look),
@@ -995,6 +1106,20 @@ mod tests {
         let probe = super::record::allocs();
         drop(std::hint::black_box(vec![1u8; 8]));
         assert_eq!(super::record::allocs(), probe + 1);
+    }
+
+    /// With jobs too, from afar, on the way to the ring and near it.
+    #[test]
+    fn a_warm_frame_with_jobs_allocates_nothing() {
+        let mut w = super::record::World::new(20, 120, 400).with_jobs(40);
+        let _ = allocs_in(&mut w, 240);
+        assert_eq!(allocs_in(&mut w, 120), 0);
+        let texts = w.pen.texts;
+        w.scene.set_near(true);
+        assert_eq!(allocs_in(&mut w, 120), 0);
+        assert!(w.scene.cam.near > 0.99 && w.pen.texts - texts > 40 * 60, "the numbers and names show: {}", w.pen.texts - texts);
+        w.scene.jobs(None);
+        assert_eq!(allocs_in(&mut w, 1), 0);
     }
 
     #[test]

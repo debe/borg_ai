@@ -93,6 +93,8 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        super::end_jobs(&self.0);
+        super::forget_memory(&self.path(".local/state/borg/schedule"));
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -214,8 +216,9 @@ fn live(pid: u32) -> bool {
     unsafe { libc::proc_pidinfo(libc::c_int::try_from(pid).unwrap(), libc::PROC_PIDTBSDINFO, 0, (&raw mut state).cast(), size) == size }
 }
 
+/// Nobody releases the descendant, and it ignores the request to end.
 #[test]
-fn descendant_holds_reservation_after_normal_leader_exit() {
+fn a_descendant_holds_the_share_after_the_leader_only_until_it_is_ended() {
     let home = Home::new();
     let mut cmd = home.shell("drain", &[], TREE);
     cmd.arg("drain");
@@ -223,13 +226,51 @@ fn descendant_holds_reservation_after_normal_leader_exit() {
     let leader = home.pid("leader");
     let descendant = home.pid("descendant");
     until("leader gone with descendant still blocked", || (!live(leader) && live(descendant)).then_some(()));
-    until("notice", || fs::read_to_string(home.path("drain.stderr")).unwrap().contains("waiting for processes it left behind").then_some(()));
     home.job("contender", home.shell("contender", &["--wait-seconds", "0"], "touch overlapped")).exit(125);
     assert!(!home.path("overlapped").exists());
-    owner.release();
-    owner.exit(37);
+    let output = owner.exit(37);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stopping the processes it left behind"), "{output:?}");
     assert!(!live(descendant));
     home.free();
+}
+
+/// A worker in a session of its own, and one in the command's group. Each notes every request to end and
+/// then goes, so a worker that was not asked would be killed without a note.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_in_another_session_is_asked_to_end_before_it_is_killed() {
+    let script = r#"
+        exec 3<&0
+        worker='trap "echo asked >>$0.asked" TERM; echo "$$" >"$0"; IFS= read -r line; sleep 0.2; echo left >>"$0.asked"'
+        setsid /bin/sh -c "$worker" detached <&3 &
+        /bin/sh -c "$worker" grouped <&3 &
+        while [ ! -s detached ] || [ ! -s grouped ]; do sleep 0.01; done
+        trap 'exit 43' TERM
+        echo "$$" >leader
+        if [ "$0" = leave ]; then exit 37; fi
+        wait
+    "#;
+    for (name, expected) in [("leave", 37), ("stop", 43)] {
+        let home = Home::new();
+        let mut cmd = home.shell(name, &[], script);
+        cmd.arg(name);
+        let mut owner = home.job(name, cmd);
+        home.pid("leader");
+        let worker = home.pid("detached");
+        let of = |pid: &str| fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        if of(&worker.to_string()) == of("self") {
+            eprintln!("not checked: jobs have no cgroup of their own here, so such a worker holds no share");
+            return;
+        }
+        if name == "stop" {
+            owner.signal(libc::SIGTERM);
+        }
+        owner.exit(expected);
+        for worker in ["grouped.asked", "detached.asked"] {
+            assert_eq!(fs::read_to_string(home.path(worker)).unwrap_or_default(), "asked\nleft\n", "{name}: {worker}");
+        }
+        home.free();
+    }
 }
 
 #[test]
@@ -472,6 +513,17 @@ fn a_finished_job_outwaits_a_busy_queue_until_it_is_told_to_stop() {
         drop(held);
         let log = String::from_utf8_lossy(&output.stderr);
         assert_eq!(log.contains("release unconfirmed"), stop, "{log}");
+        let state = home.path(".local/state/borg/schedule");
+        until("the line", || super::waiting(&state).is_empty().then_some(()));
+        let jobs = fs::read_to_string(state.join("jobs.jsonl")).unwrap();
+        let line: Value = serde_json::from_str(jobs.trim_end()).unwrap();
+        // The signal came after the command had ended by itself, so it did not cancel it.
+        assert_eq!((&line["outcome"], &line["exit"]), (&"finished".into(), &7.into()), "{line}");
+        assert_eq!(line.get("released_ms").is_none(), stop, "a share not confirmed free is not recorded as free: {line}");
+        if !stop {
+            let held = line["released_ms"].as_u64().unwrap() - line["ended_ms"].as_u64().unwrap();
+            assert!(held >= 2_500, "{line}");
+        }
         assert_eq!(log.matches("waiting for the scheduler queue").count(), 1, "{log}");
         home.free();
     }

@@ -65,6 +65,16 @@ impl CpuSet {
         new
     }
 
+    /// Whether it was in there.
+    #[cfg(target_os = "linux")]
+    pub fn remove(&mut self, id: u32) -> bool {
+        let Some(word) = self.0.get_mut((id / 64) as usize) else { return false };
+        let bit = 1_u64 << (id % 64);
+        let had = *word & bit != 0;
+        *word &= !bit;
+        had
+    }
+
     pub fn len(&self) -> u32 {
         self.0.iter().map(|w| w.count_ones()).sum()
     }
@@ -263,7 +273,7 @@ pub(super) struct Pool {
     pub drift: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Hints {
     pub cpu: Option<u32>,
     pub memory_mib: Option<u64>,
@@ -390,6 +400,11 @@ impl Grant {
         pending.map_or(self.cpu_ids, |p| self.cpu_ids.union(&p.cpu_ids))
     }
 
+    /// Whether its CPUs can change while it runs.
+    pub fn live_cpu(&self) -> bool {
+        self.backend.live_cpu() && !self.fixed_cpu
+    }
+
     /// Persistence and actuation enforce the same transition. A loan cannot move base IDs or
     /// hide a change in the other dimension.
     pub fn permits(&self, pending: &Pending) -> bool {
@@ -406,7 +421,7 @@ impl Grant {
     fn permits_cpu(&self, pending: &Pending) -> bool {
         let ids = &pending.cpu_ids;
         let keeps = if pending.to.cpu > self.current.cpu { self.cpu_ids.difference(ids) } else { ids.difference(&self.cpu_ids) };
-        self.backend.live_cpu() && !self.fixed_cpu && ids.len() == pending.to.cpu && self.base_ids.difference(ids).is_empty() && keeps.is_empty()
+        self.live_cpu() && ids.len() == pending.to.cpu && self.base_ids.difference(ids).is_empty() && keeps.is_empty()
     }
 }
 
@@ -488,9 +503,33 @@ pub(super) struct Readiness {
     pub cpu_blocked: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// How a job stands to the CPUs that others have reserved and leave idle (lend.rs). Only in a queue in memory:
+/// Borg 0.17.1 reads a queue on the disk too, and refuses what it does not know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Lend {
+    #[default]
+    No,
+    /// It waits and may start on them.
+    May,
+    /// It runs on them and is in line for a share of its own.
+    Borrows,
+    /// It runs on them to its end: it could not take the share it was offered.
+    Stays,
+}
+
+impl Lend {
+    fn is_no(&self) -> bool {
+        *self == Self::No
+    }
+
+    pub fn borrows(self) -> bool {
+        matches!(self, Self::Borrows | Self::Stays)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(test, derive(Clone))]
 pub(super) struct Row {
     pub ticket: u64,
     pub owner: Process,
@@ -521,6 +560,14 @@ pub(super) struct Row {
     pub io_heavy: Option<bool>,
     pub io_stalled: bool,
     pub io_hold_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Lend::is_no")]
+    pub lend: Lend,
+    /// What was asked for, before sizing (sizing.rs). Only in a queue in memory, like [`Lend`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Demand>,
+    /// How long it ran on idle CPUs until it got a share of its own. Only in a queue in memory, like [`Lend`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrowed_ms: Option<u64>,
 }
 
 impl Row {
@@ -531,8 +578,26 @@ impl Row {
         self.grant.cpu_ids = ids;
     }
 
+    /// Starts without a CPU of its own.
+    pub fn borrow(&mut self) {
+        self.grant(CpuSet::default());
+        self.lend = Lend::Borrows;
+    }
+
+    /// Whether it waits for a share: to start, or as a borrower for CPUs of its own.
+    pub fn in_line(&self) -> bool {
+        self.phase == Phase::Waiting || self.lend == Lend::Borrows && self.phase != Phase::Draining
+    }
+
+    /// What it still waits for. A borrower has its memory.
+    pub fn lacks(&self) -> Demand {
+        Demand { memory_mib: if self.phase == Phase::Waiting { self.request.memory_mib } else { 0 }, ..self.request }
+    }
+
+    /// A borrower has reserved its memory and no CPU.
     pub fn charged(&self) -> Demand {
-        self.grant.charged(self.pending.as_ref())
+        let charged = self.grant.charged(self.pending.as_ref());
+        if self.lend.borrows() { Demand { cpu: 0, ..charged } } else { charged }
     }
 
     pub fn charged_ids(&self) -> CpuSet {

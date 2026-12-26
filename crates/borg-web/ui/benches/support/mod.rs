@@ -8,6 +8,7 @@ use std::cell::Cell;
 
 use crate::model::{Ev, Model};
 use crate::paint::{Painter, paint};
+use crate::ring::{Load, Loads, Stand};
 use crate::scene::{Handed, Scene, Tone};
 use crate::volume::Item;
 
@@ -251,6 +252,26 @@ pub fn items(ids: &[String]) -> Vec<Item<'_>> {
         .collect()
 }
 
+/// Jobs on a machine of 64 CPUs: they hold two each while there are any, half of them used, and the rest wait.
+pub fn loads(jobs: usize, m: &Model) -> Loads {
+    const CPUS: u32 = 64;
+    let mut next = 0u32;
+    let jobs = (0..jobs).map(|i| {
+        let seats: Vec<u32> = (next..CPUS - 1).take(2).collect();
+        next += u32::try_from(seats.len()).unwrap_or(0);
+        let session = m.drones.iter().filter(|d| d.node == 0).nth(i % 6).map(|d| d.session);
+        Load {
+            stand: if seats.is_empty() { Stand::Waits } else { Stand::Holds },
+            tone: Tone::job(i % 7),
+            session,
+            seats,
+            used: Some(1.0),
+            name: format!("job {i}"),
+        }
+    });
+    Loads { jobs: jobs.collect(), cpus: (0..CPUS).map(Some).collect(), taken: Vec::new(), spare: 1, unsure: false }
+}
+
 /// How a hand-off event went, as the view reads it.
 fn handed(e: &Ev) -> Handed {
     e.why.as_deref().map_or(Handed::Moves, Handed::parse)
@@ -280,6 +301,15 @@ impl World {
     pub fn with_lessons(mut self, n: usize) -> Self {
         let ids = lesson_ids(n);
         self.scene.lessons(&items(&ids), &self.model);
+        self
+    }
+
+    /// The same world with `n` local jobs on this machine (`loads`).
+    #[must_use]
+    pub fn with_jobs(mut self, n: usize) -> Self {
+        if n > 0 {
+            self.scene.jobs(Some(loads(n, &self.model)));
+        }
         self
     }
 

@@ -3,9 +3,9 @@
 [← README](../README.md)
 
 Borg counts what its features do: for knowledge and learning, the checks, questions, outcomes, corrections and
-model costs; for messaging, the messages, pauses and hand-offs. `borg web` shows the numbers, the lessons and
-the sessions on a local page. **The page does not show scheduling:** for local jobs use `borg top` or
-`borg schedule status` ([Local jobs](commands.md#local-jobs)).
+model costs; for messaging, the messages, pauses and hand-offs. `borg web` shows the numbers, the lessons, the sessions and
+this machine's local jobs on a local page. In the terminal, `borg top` and `borg schedule status` show the jobs
+([Local jobs](commands.md#local-jobs)).
 
 - [The page](#the-page)
 - [The Cube](#the-cube)
@@ -14,6 +14,7 @@ the sessions on a local page. **The page does not show scheduling:** for local j
 - [How counting works](#how-counting-works)
 - [What is counted](#what-is-counted)
 - [The page's API](#the-pages-api)
+- [Local jobs in the API](#local-jobs-in-the-api)
 - [Privacy](#privacy)
 
 ## The page
@@ -33,7 +34,8 @@ other Host gets a 403, so a web page whose name re-resolves to your machine (DNS
 | Tab | Shows |
 |---|---|
 | Overview | The day's activity and a live feed |
-| Cube | The collective live, and a replay of the last 7 days ([below](#the-cube)) |
+| Cube | The collective and this machine's local jobs live, and a replay of the last 7 days ([below](#the-cube)) |
+| Scheduling | This machine's local jobs: what they hold and use now, who waits, and who used the machine in the last 15 minutes to 30 days. Click a job for its details |
 | Knowledge | Every lesson, its state and what came of it |
 | Conscience | The checks, what the agents did with the questions, and how lessons are picked ([below](#the-conscience-tab)) |
 | Learning | Week by week, whether learning works |
@@ -80,6 +82,24 @@ first. Dive in with the knowledge button, `k` or a double-click; leave with Esc 
   outside store (`borg memory absorb`) and no longer delivered.
 - Hover a light for its question; click it to open the lesson.
 
+**The ring around your machine** is its CPUs, one segment each, with the local jobs on them. They are of every
+collective on this machine.
+
+| You see | It means |
+|---|---|
+| A coloured segment | A CPU a job has reserved, in the colour of its drone. The bright part is what the job uses, if that is known |
+| An outlined segment | A free CPU. The faint one is the CPU Borg leaves free |
+| A line from a drone | It leads to that drone's job |
+| A circle below the ring | A waiting job. A filled dot is a job on [borrowed CPUs](commands.md#borrowed-cpus), which reserves no CPU |
+| A circle closing on or opening from a CPU | A job starts, or ends. Red: it failed |
+
+Hover or click a segment or a dot for the job, its drone and how long it runs. The CPUs button, `r` or
+a double-click on the ring brings it near, with CPU numbers and job names. With scheduling off there is no ring; if
+the queue cannot be read, a counter says so. In a replay each job has the CPUs it had reserved, but not their
+numbers, which are not on record. If its share changed while it ran, the ring shows the most it held and the counters say
+"or more", because when it changed is not on record either. Of a job that still runs, the most it held may not be on record
+after a third change. Then its share is the first one "or more", and segments that it may have held have no fill.
+
 **Controls.** Opening the tab replays the last 8 hours in 8 seconds, then plays live. Click or drag the 7-day
 strip to play from there at 3600×, 600×, 60× or 1×, or go back to LIVE. The chips choose which kinds play and
 are listed. Drag to turn, scroll or `+`/`-` to zoom, double-click or `0` to reset. Click a machine, a drone or
@@ -118,7 +138,43 @@ row for what it means and its lifetime value.
   low).
 - `ranking`: `baseline order`, and any historical fit or why its archive was refused.
 
-`borg top` shows the running sessions, and the first three local jobs.
+`borg top` shows the running sessions and the local jobs, under what those jobs reserve:
+
+```
+LOCAL JOBS  2 running  1 waiting  1 left over
+CPU ███████░░░░░░░░  7 of 15 reserved · 4.1 used · load 7.7
+MEM █░░░░░░░░░░░░░░  4.0 GB of 50.1 GB reserved · 1.2 GB used · 29.3 GB available
+```
+
+- **Reserved** is what the scheduler has granted, out of what it may hand out: the same numbers as in
+  `borg schedule status`. A job that is `left over` keeps its share for the
+  few seconds in which Borg stops what its ended command left behind.
+- **Used** is what these jobs use now, in total and in each job's line (`2 CPU, uses 1.4  1.0 GB, uses 300 MB`). The
+  CPU use is the average since the screen before; `--once` looks twice, up to 0.2 seconds apart. Memory that
+  processes share counts for each of them unless the job's cgroup has a memory controller. On macOS it is `-`.
+- **Load** is the whole machine's over the last minute. **Available** is the memory free right now, less the part
+  Borg leaves to other programs. With a ceiling (`borg evolution --max-memory-mib`) nothing is left aside, and it is
+  never more than that ceiling. Reservations are not taken off: a job may have reserved memory it doesn't use yet.
+- `-` means Borg can't tell. The bars shrink with the window and go when there is no room for them.
+
+The jobs take up to a third of the window. `j` shows them alone, with all of them to scroll through;
+`borg top --once` prints every job.
+
+Below them, `j` lists the last 100 finished jobs, dimmed and newest first. Only `j` shows them, and the counts and
+bars above leave them out:
+
+```
+J27 failed (3) 12s ago  1m02s  2 CPU  1.0 GB  widgets · claude  api: gradlew
+```
+
+- **The outcome** is `finished`, `failed` with the exit code, `cancelled`, `refused`, `timed out` (no capacity in
+  time), `not started` (the program could not be executed) or `lost` (it ran, but Borg could not follow it to its end).
+- **The time** is how long the command itself ran, and the share is the largest it had. `-` means there was none, or
+  Borg can't tell.
+- `[share held 5s longer]` means that processes the command left behind kept its share. With `[share not confirmed
+  free]`, Borg could not tell whether they were gone.
+
+[What is stored of a finished job](commands.md#linux-and-macos), and which jobs are missing.
 
 ## How counting works
 
@@ -185,7 +241,8 @@ session and repo hashed.
 
 ## The page's API
 
-Local, for the page itself; its fields can change between releases. `?c=` names the collective.
+Local, for the page itself; its fields can change between releases. `?c=` names the collective, except for
+`/api/schedule`, which is about the machine.
 
 | Path | Returns |
 |---|---|
@@ -204,7 +261,71 @@ Local, for the page itself; its fields can change between releases. `?c=` names 
 | `/api/ranking` | The historical comparison of lesson orders; `ranking_refused` says why an archive could not be read |
 | `/api/mesh?since=` | The Cube: machines, links, drones and the events of the last 7 days |
 | `/api/update` | This Borg's version, the last release check and each member's version and protocol |
+| `/api/schedule?from=&to=` | This machine's local jobs, live and finished ([below](#local-jobs-in-the-api)). The Scheduling tab and the Cube show them |
 | `/api/events` | A server-sent event stream naming the views that changed |
+
+### Local jobs in the API
+
+`/api/schedule` takes no collective: it names the drones of every collective `borg web` shows. `from` (included)
+and `to` (excluded) are Unix milliseconds, at most 30 days apart. Without `to` it is now, without `from` a day
+before `to`. A bad value or another parameter gets a 400 that says why.
+
+**What is not known is absent, never 0.** Each part has a state of its own, so one that fails hides no other:
+
+| Field | Holds |
+|---|---|
+| `scheduling` | `on`, `off`, or `unreadable` settings. Jobs started by hand show either way |
+| `capacity`, `load` | What jobs may use: `cpu`, `memory_mib` and `available_mib`, as in `borg schedule status`, and `cpu_ids`, the CPUs jobs are placed on. By default that is one more than `cpu`, because one stays free. No `capacity` when the settings are unreadable |
+| `queue` | `state` is `ok` or `unreadable`, then with a `reason` if it is known: `unreachable` (`borg web` runs in a sandbox that does not see the queue or as another user than the owner of the state folder, or this home is a copy and jobs of the original still run) or `damaged`. `reserved` is what all jobs hold, `lent` how many CPUs [borrowers](commands.md#borrowed-cpus) were told to use on top of that, whichever are idle; `jobs` are the live ones. `missing` is the ticket of a running job that has not yet entered a lost queue again: until it has, no job starts |
+| `history` | `state` is `ok`, `empty` (no finished job Borg can read) or `unreadable`. `since_ms` is the end of the oldest job kept, `skipped` the lines Borg could not read |
+
+**A live job** has its ticket, phase, drone, session, harness, repository, directory name, label and command.
+The command is the text `borg top` shows, with recognized secrets hidden as a best effort; its arguments can
+hold paths. `queued_ms` and `started_ms` are Unix times. `asked` is what it asked for, `cpu` and `memory_mib` are its share, `reserved` is
+what it is charged for, which is more while its share changes. `smallest` and `largest` are the least and the most it has held so far. A number is
+left out of `largest` when Borg does not know it: the queue keeps only the first share and the last change. If it `borrows`, it runs on idle CPUs and reserves none. `borrowed_ms` is how long it did before it got a share of its own.
+`in_line` means that it waits for a share: to start, or for CPUs of its own while it borrows. `held_after_end` means that its command ended and
+what it left behind keeps the share; when it ended is not recorded. `expected_ms` is how long the command took
+before with the CPUs this job was queued for, as `borg schedule estimate` says. If its share has changed
+since, that is not the time for the `cpu` shown. `used` is what the job uses now, `cpu_milli` in thousandths of
+a CPU and `memory_mib`, and `queue.used` the same for all jobs. The CPU use is the average since the request
+before. A request less than 0.2 seconds after the last reading gets its value again. Without a reading in the
+last 60 seconds it is absent. One job that Borg cannot read leaves the sum absent.
+
+**A finished job** has the fields of its line in [`jobs.jsonl`](commands.md#linux-and-macos), and `drone` when its session
+still shows in `borg top`. It belongs to the time `ms`, just after its share was given
+back, so a job that left processes behind counts later than its command ended. At most the newest 1,000 of the range
+are listed, newest first; `truncated` and `omitted` say whether and how many are missing. `busiest_milli` and
+`peak_mib` say how much it needed at most; with `measured: partial`, and for the memory with `peak_by: largest`, it may have
+been more. `asked` is what it asked for and `share` what it got, which
+[may be less](commands.md#what-a-job-gets). `largest` is the most CPUs and memory it held at any time; `smallest` the least, if
+that was less than `share`.
+
+A job shows as soon as it ended, also while its line still [waits for the disk](commands.md#linux-and-macos).
+
+**The sums** cover every job of the range, listed or not: `totals`, `days`, and `by_drone`, `by_repo` and `by_job` (the
+label, or the program without one), each with its own `totals` and `days`.
+
+- Days are this machine's local days, also when the clocks change, in the time zone `borg web` started with. A
+  day without jobs is left out, and the first and last day hold only what is in the range.
+- `failed` counts commands that ended with an exit code other than 0, not jobs that were cancelled or never ran.
+- `waited` is the time until the command started, or until a job without a share gave up. Its `jobs` says of how many
+  jobs that is known.
+- `cpu` compares CPU time used with CPU time reserved: the share, from the command's start until it was given back. Its
+  `jobs` says over how many. Left out are jobs without both numbers, those whose CPUs changed while they ran, because
+  when is not recorded, and those that ran on [borrowed CPUs](commands.md#borrowed-cpus).
+- `top` lists the 50 groups with the most jobs, `rest` the sum of the others and how many they are. A group without
+  a name holds the jobs that have none. A drone's group has its `session`; drones that no longer show are
+  grouped by repository and harness.
+
+`/api/events` names the view `schedule`, on the stream of any collective, when the queue, the finished jobs or the
+settings change. A job whose `borg` was killed leaves `queue` with the next request, but without an event until
+another job changes the queue.
+
+`borg web` keeps the finished jobs in memory: about 5.5 MB for 9,000 of them and 44 MB for 90,000, plus each different name once. It also keeps
+its last 4 answers about them: about 0.6 MB each for 1,000 listed jobs, and up to about 1.2 MB with a month of sums for 50 groups of each kind. After the
+first request it reads only what was appended, unless the file was pruned or replaced. A line over 128 KiB is damage: it
+is counted in `skipped` and not kept.
 
 ## Privacy
 

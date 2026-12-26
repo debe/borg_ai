@@ -1,13 +1,13 @@
 //! Parse the manager's options, never the wrapped program's arguments. The slice after `--` stays in
 //! its original OS representation through both launches.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::str::FromStr;
 
 use super::{Hints, Target};
 
 pub(super) const HELP: &str = "usage: borg schedule estimate [--cpu N] [--memory-mib N] [--json] -- PROGRAM [ARG...]
-       borg schedule run [--label NAME] [--cpu N] [--memory-mib N] [--wait-seconds N] -- PROGRAM [ARG...]
+       borg schedule run [--label NAME] [--cpu N] [--memory-mib N] [--wait-seconds N] [--no-borrow] -- PROGRAM [ARG...]
        borg schedule status [--json]
        borg schedule resize TICKET (--cpu N | --memory-mib N) [--json]";
 
@@ -26,6 +26,8 @@ pub(super) struct Spec<'a> {
     pub argv: &'a [OsString],
     pub label: Option<&'a str>,
     pub hints: Hints,
+    /// It must not start on CPUs that others may want back.
+    pub no_borrow: bool,
 }
 
 #[derive(Default)]
@@ -35,6 +37,7 @@ struct Flags<'a> {
     memory: Option<u64>,
     wait: Option<u64>,
     json: bool,
+    no_borrow: bool,
 }
 
 fn number<T: FromStr>(s: &str) -> Option<T> {
@@ -64,19 +67,20 @@ impl<'a> Flags<'a> {
         let mut opts = Self::default();
         let mut iter = args.iter();
         while let Some(option) = iter.next() {
-            if option == "--json" && !running && !opts.json {
-                opts.json = true;
-            } else {
-                opts.value(option.to_str()?, iter.next()?.to_str()?, running)?;
+            let switch = match option.to_str()? {
+                "--json" if !running => &mut opts.json,
+                "--no-borrow" if running => &mut opts.no_borrow,
+                name => {
+                    opts.value(name, iter.next()?.to_str()?, running)?;
+                    continue;
+                }
+            };
+            if std::mem::replace(switch, true) {
+                return None;
             }
         }
         Some(opts)
     }
-}
-
-fn shared_daemon(argv: &[OsString]) -> bool {
-    let Some(program) = argv.first().and_then(|s| std::path::Path::new(s).file_name()).and_then(OsStr::to_str) else { return false };
-    matches!(program, "gradle" | "gradlew") && !argv.iter().take_while(|a| *a != "--").any(|a| a == "--no-daemon")
 }
 
 pub(super) fn parse(args: &[OsString]) -> Option<Command<'_>> {
@@ -116,8 +120,13 @@ fn ready<'a>(run: bool, flags: &'a [OsString], argv: &'a [OsString]) -> Option<C
         return None;
     }
     let flags = Flags::parse(flags, run)?;
-    let hints =
-        Hints { cpu: flags.cpu, memory_mib: flags.memory, shared_daemon: shared_daemon(argv), placement: cfg!(target_os = "linux"), ..Hints::default() };
-    let spec = Spec { argv, label: flags.label, hints };
+    let hints = Hints {
+        cpu: flags.cpu,
+        memory_mib: flags.memory,
+        shared_daemon: super::daemon::starts_client(argv),
+        placement: cfg!(target_os = "linux"),
+        ..Hints::default()
+    };
+    let spec = Spec { argv, label: flags.label, hints, no_borrow: flags.no_borrow };
     Some(if run { Command::Run(spec, flags.wait.unwrap_or(DEFAULT_WAIT)) } else { Command::Estimate(spec, flags.json) })
 }

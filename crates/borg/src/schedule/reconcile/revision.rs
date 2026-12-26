@@ -88,7 +88,7 @@ impl Event for Certify<'_> {
         let row = tick.owned(q, &owner.grant)?;
         let escaped = owner.escaped || row.escaped;
         let mut observed = false;
-        let peers = leaf::peers_hold(&mut q.rows, Some(tick.lease.ticket), None, &mut observed);
+        let peers = leaf::peers_hold(&mut q.rows, Some(tick.lease.ticket()), None, &mut observed);
         let limits = limits_for(0, Some(leaf)).ok();
         let seen = if escaped { Readback::Held(Coverage::Escaped) } else { Readback::observe(leaf, claim) };
         // The in-memory witness must survive a failed publication. It cannot grant anything.
@@ -118,7 +118,7 @@ impl Event for Review<'_> {
     type Output = Completion;
 
     fn react(mut self, q: &mut Queue) -> io::Result<(Completion, bool)> {
-        let index = q.rows.binary_search_by_key(&self.tick.lease.ticket, |r| r.ticket).map_err(|_| invalid("lost revision"))?;
+        let index = q.rows.binary_search_by_key(&self.tick.lease.ticket(), |r| r.ticket).map_err(|_| invalid("lost revision"))?;
         let row = &q.rows[index];
         self.validate(q, row)?;
         if row.escaped {
@@ -132,7 +132,7 @@ impl Event for Review<'_> {
 
 impl Review<'_> {
     fn validate(&self, q: &Queue, row: &Row) -> io::Result<()> {
-        if self.tick.child != row.child.ok_or_else(|| invalid("lost child"))? || self.tick.lease.owner != row.owner || !self.claim.matches(q, row) {
+        if self.tick.child != row.child.ok_or_else(|| invalid("lost child"))? || self.tick.lease.owner() != row.owner || !self.claim.matches(q, row) {
             return Err(invalid("stale revision identity"));
         }
         if !matches!(row.step, Some(Step::Issued | Step::Unresolved | Step::NotSent)) {

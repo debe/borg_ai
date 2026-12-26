@@ -3,6 +3,41 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.18.0 (unreleased)
+
+Scheduling is on by default, and you can see every local job and what it really uses.
+
+### Upgrading
+
+- Reload running harnesses after the update, so that agents learn to queue their builds and tests.
+- A selection you saved earlier stays as it is. To add scheduling:
+  `borg evolution --features messaging,learning,scheduling --apply`. To turn it off:
+  `borg evolution --features messaging,learning --apply`.
+  [Features](https://github.com/debe/borg_ai/blob/main/docs/configuration.md#features-on-and-off)
+- On Linux the queue is now in memory. While it is, Borg 0.17 refuses to start jobs, so update every copy of `borg`.
+  [Going back](https://github.com/debe/borg_ai/blob/main/docs/commands.md#linux-and-macos)
+
+### Added
+
+- `borg top` and a **Scheduling** tab in `borg web` show who runs which job, for how long, and what it uses of its
+  share. `j` in `borg top` shows the jobs alone, with the finished ones. The **Cube** has them on a ring of your CPUs.
+- `~/.local/state/borg/schedule/jobs.jsonl` keeps the finished jobs for about 30 days.
+- On Linux a job that waits for CPUs starts on idle ones that others reserved, which can slow those somewhat.
+  `--no-borrow` keeps a job from borrowing, `BORG_LEND=off` all of them. [Borrowed CPUs](https://github.com/debe/borg_ai/blob/main/docs/commands.md#borrowed-cpus)
+
+### Changed
+
+- A job ends with its command: Borg stops what the command leaves running. A build daemon started inside a job ends
+  with it.
+- After three measured runs a job reserves the memory it needed before, instead of what it asked for.
+  [What a job gets](https://github.com/debe/borg_ai/blob/main/docs/commands.md#what-a-job-gets)
+
+### Fixed
+
+- A busy disk no longer holds up the start and the end of jobs on Linux.
+- Empty cgroups of a killed `borg` are removed by a later job.
+- In a sandbox where it cannot write, Borg names the folder and says what to do.
+
 ## 0.17.1 (2026-12-23)
 
 Borg can be installed as a plugin from Claude Code, opencode, omp and Antigravity. Nothing to do if you

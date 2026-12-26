@@ -175,7 +175,7 @@ async fn the_cube_shows_both_machines_and_everything_that_moved_between_them() {
 
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let mind = Mind { name: "corp".into(), home: home.clone(), share: Share::Team };
-    let app = Arc::new(App { minds: vec![mind], first: "corp".into(), cwd: String::new(), stop, ranking: Default::default() });
+    let app = Arc::new(App { minds: vec![mind], first: "corp".into(), cwd: String::new(), stop, ranking: Default::default(), schedule: Default::default() });
 
     let (status, _) = get(app.clone(), "/api/mesh?c=nope").await;
     assert_eq!(status, StatusCode::NOT_FOUND);

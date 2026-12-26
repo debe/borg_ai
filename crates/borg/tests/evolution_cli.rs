@@ -70,10 +70,10 @@ fn text(out: &Output) -> String {
 }
 
 #[test]
-fn legacy_preview_and_bad_options_never_write() {
+fn a_preview_without_a_file_and_bad_options_never_write() {
     let home = Home::new("preview");
     let shown = home.run(&["evolution"], 0);
-    assert!(shown.contains("messaging,learning") && shown.contains("absent") && shown.contains("auto"));
+    assert!(shown.contains("messaging,learning,scheduling") && shown.contains("absent") && shown.contains("auto"));
     assert!(home.run(&["evolution", "--features", "none"], 0).contains("dry run"));
     assert!(home.run(&["install", "claude", "--features", "messaging"], 0).contains("dry run"));
     for flags in [
@@ -341,14 +341,14 @@ fn setup_retries_and_decline_precedes_the_first_write() {
 }
 
 #[test]
-fn every_selection_refreshes_a_real_install_and_reapplying_legacy_restores_the_original_bytes() {
+fn every_selection_refreshes_a_real_install_and_reapplying_the_default_restores_the_original_bytes() {
     let h = Home::new("all-features");
     let home = h.0.to_str().unwrap();
     h.run(&["install", "claude", "--home", home, "--apply"], 0);
     let skill = h.path(SKILL).join("SKILL.md");
-    let legacy = fs::read(&skill).unwrap();
+    let original = fs::read(&skill).unwrap();
     let hooks = fs::read(h.path(".claude/settings.json")).unwrap();
-    for bits in [0, 1, 2, 4, 5, 6, 7, 3] {
+    for bits in [0, 1, 2, 3, 4, 5, 6, 7] {
         let names: Vec<_> =
             ["messaging", "learning", "scheduling"].into_iter().enumerate().filter_map(|(i, name)| (bits & (1 << i) != 0).then_some(name)).collect();
         let list = if names.is_empty() { "none".into() } else { names.join(",") };
@@ -363,7 +363,7 @@ fn every_selection_refreshes_a_real_install_and_reapplying_legacy_restores_the_o
         assert!(!h.run(&["status", "--home", home], 0).contains("STALE"));
         assert_eq!(fs::read(h.path(".claude/settings.json")).unwrap(), hooks);
     }
-    assert_eq!(fs::read(skill).unwrap(), legacy);
+    assert_eq!(fs::read(skill).unwrap(), original);
 }
 
 #[test]
@@ -375,8 +375,30 @@ fn scheduling_can_be_selected_interactively_before_detection_without_selecting_a
     assert_eq!(h.policy()["features"], json!(["scheduling"]));
     assert!(!h.path(".config/borg/collectives.json").exists() && !h.path(".local").exists());
     let guide = fs::read_to_string(h.path(SKILL).join("SKILL.md")).unwrap();
-    assert!(guide.contains("borg schedule run -- cargo build"));
+    assert!(guide.contains("borg schedule run --label build -- cargo build"));
     assert!(!guide.contains("borg tell") && !guide.contains("borg learn"));
+}
+
+/// What a user who only presses Enter gets, one who saved a selection before scheduling was on, and a broken file.
+#[test]
+fn scheduling_is_on_unless_a_selection_says_otherwise() {
+    let guide = |h: &Home| fs::read_to_string(h.path(SKILL).join("SKILL.md")).unwrap();
+    let new = Home::new("default-on");
+    let (code, text) = dialog(&new, &[], |_| "");
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Features (messaging,learning,scheduling or none) [messaging,learning,scheduling]: "), "{text}");
+    assert!(!new.path(FILE).exists() && guide(&new).contains("borg schedule run"));
+
+    let old = Home::new("saved-off");
+    let saved = r#"{"features":["messaging","learning"],"max_cpu":3}"#;
+    fs::create_dir_all(old.path(".config/borg")).unwrap();
+    fs::write(old.path(FILE), saved).unwrap();
+    let home = old.0.to_str().unwrap();
+    old.run(&["setup", "--yes", "--no-vectors", "--harness", "claude", "--home", home], 0);
+    old.run(&["install", "claude", "--apply", "--home", home], 0);
+    assert!(old.run(&["evolution"], 0).contains("features: messaging,learning  "));
+    assert_eq!(fs::read_to_string(old.path(FILE)).unwrap(), saved);
+    assert!(!guide(&old).contains("borg schedule run"));
 }
 
 #[test]
@@ -393,7 +415,7 @@ fn setup_conflict_preserves_the_newer_selection_and_skips_every_dependent_write(
     });
     assert_eq!(code, 1, "{output}");
     assert_eq!(h.policy()["max_cpu"], 4);
-    assert_eq!(h.policy()["features"], json!(["messaging", "learning"]));
+    assert_eq!(h.policy()["features"], json!(["messaging", "learning", "scheduling"]));
     assert!(!h.path(".config/borg/collectives.json").exists());
     assert!(!h.path(".claude").exists());
 }

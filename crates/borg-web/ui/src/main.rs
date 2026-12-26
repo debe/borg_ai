@@ -11,8 +11,10 @@ mod charts;
 mod drawer;
 mod feed;
 mod interior;
+mod jobs;
 mod model;
 mod paint;
+mod ring;
 mod scene;
 mod treemap;
 mod util;
@@ -24,13 +26,14 @@ use leptos::prelude::*;
 use crate::banner::Banner;
 use crate::drawer::Drawer;
 use crate::views::{
-    conscience::Conscience, cost::Cost, cube::Cube, drones::Drones, handoffs::HandOffs, knowledge::Knowledge, learning::Learning, messages::Messages,
-    overview::Overview, queen::Queen, steering::Steering,
+    board::Board, conscience::Conscience, cost::Cost, cube::Cube, drones::Drones, handoffs::HandOffs, knowledge::Knowledge, learning::Learning,
+    messages::Messages, overview::Overview, queen::Queen, scheduling::Scheduling, steering::Steering,
 };
 
-const TABS: [(&str, &str); 11] = [
+const TABS: [(&str, &str); 12] = [
     ("overview", "Overview"),
     ("cube", "Cube"),
+    ("scheduling", "Scheduling"),
     ("knowledge", "Knowledge"),
     ("conscience", "Conscience"),
     ("learning", "Learning"),
@@ -66,6 +69,7 @@ fn show_section(section: Option<String>) {
 #[component]
 fn App() -> impl IntoView {
     let d = api::provide();
+    provide_context(Board::new());
     let (first, section) = route();
     let tab = RwSignal::new(first);
     show_section(section);
@@ -110,6 +114,7 @@ fn App() -> impl IntoView {
         <main>
             {move || match tab.get().as_str() {
                 "cube" => view! { <Cube /> }.into_any(),
+                "scheduling" => view! { <Scheduling /> }.into_any(),
                 "knowledge" => view! { <Knowledge /> }.into_any(),
                 "conscience" => view! { <Conscience /> }.into_any(),
                 "learning" => view! { <Learning /> }.into_any(),

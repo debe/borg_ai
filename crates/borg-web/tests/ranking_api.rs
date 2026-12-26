@@ -24,7 +24,7 @@ async fn get(app: Arc<App>, url: &str) -> (StatusCode, Value) {
 fn app(minds: &[(&str, &Path)]) -> Arc<App> {
     let (_tx, stop) = tokio::sync::watch::channel(false);
     let minds = minds.iter().map(|(name, home)| Mind { name: (*name).into(), home: home.to_path_buf(), share: Share::Local }).collect();
-    Arc::new(App { minds, first: "corp".into(), cwd: String::new(), stop, ranking: Default::default() })
+    Arc::new(App { minds, first: "corp".into(), cwd: String::new(), stop, ranking: Default::default(), schedule: Default::default() })
 }
 
 fn tmp(tag: &str) -> PathBuf {

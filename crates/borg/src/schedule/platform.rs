@@ -158,7 +158,8 @@ fn inherited_affinity(pid: u32) -> io::Result<CpuSet> {
         if !affinity_unavailable(&error) {
             return Err(error);
         }
-        let status = if pid == 0 { std::fs::read_to_string("/proc/thread-self/status") } else { std::fs::read_to_string(format!("/proc/{pid}/status")) }?;
+        let status = if pid == 0 { std::fs::read("/proc/thread-self/status") } else { std::fs::read(format!("/proc/{pid}/status")) }?;
+        let status = String::from_utf8_lossy(&status);
         let list = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).ok_or(error)?;
         parse_ids(list)
     })
@@ -211,6 +212,56 @@ fn set_and_verify_affinity(pid: u32, ids: &CpuSet, before: &CpuSet) -> io::Resul
     Ok(Backend::Affinity)
 }
 
+/// Gives one thread the CPUs `ids`. True if it had just those before.
+#[cfg(target_os = "linux")]
+pub(super) fn confine(thread: u32, ids: &CpuSet) -> io::Result<bool> {
+    let before = affinity(thread)?;
+    if before == *ids {
+        return Ok(true);
+    }
+    match set_and_verify_affinity(thread, ids, &before)? {
+        Backend::Affinity => Ok(false),
+        _ => Err(ErrorKind::PermissionDenied.into()),
+    }
+}
+
+/// How long the CPUs `ids` have been idle since boot, added up, in microseconds. Whoever used them otherwise.
+#[cfg(target_os = "linux")]
+pub(super) fn idle_us(ids: &CpuSet) -> io::Result<u64> {
+    let ticks = idle_ticks(&std::fs::read_to_string("/proc/stat")?, ids).ok_or_else(|| invalid("invalid CPU times in /proc/stat"))?;
+    Ok(ticks.saturating_mul(1_000_000) / clock_ticks()?)
+}
+
+/// Nobody can be lent anything here (leaf.rs `Manager`).
+#[cfg(target_os = "macos")]
+pub(super) fn idle_us(_ids: &CpuSet) -> io::Result<u64> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+/// None unless every one of `ids` is there. A CPU that waits for the disk is idle too.
+#[cfg(target_os = "linux")]
+fn idle_ticks(stat: &str, ids: &CpuSet) -> Option<u64> {
+    let (mut idle, mut missing) = (0_u64, *ids);
+    for line in stat.lines().take_while(|line| line.starts_with("cpu")) {
+        let mut fields = line.strip_prefix("cpu")?.split(' ');
+        // The first line sums up all of them, and has no number.
+        if !fields.next()?.parse().is_ok_and(|id| missing.remove(id)) {
+            continue;
+        }
+        // user, nice, system, idle, iowait
+        let mut times = fields.skip(3).map_while(|n| n.parse::<u64>().ok());
+        idle = idle.checked_add(times.next()?)?.checked_add(times.next()?)?;
+    }
+    missing.is_empty().then_some(idle)
+}
+
+#[cfg(target_os = "linux")]
+fn clock_ticks() -> io::Result<u64> {
+    // SAFETY: sysconf only reads a constant of the system.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks).ok().filter(|&n| n > 0).ok_or_else(|| invalid("invalid kernel clock tick"))
+}
+
 /// Boot identity used to distinguish persisted leases from records left by a previous boot.
 pub(super) fn boot_id() -> io::Result<String> {
     #[cfg(target_os = "linux")]
@@ -237,7 +288,7 @@ fn sysctl<'a>(name: &std::ffi::CStr, bytes: &'a mut [u8]) -> io::Result<&'a [u8]
 }
 
 /// Protocol: boot UUIDs are canonical 36-character hex strings, including hyphens.
-const UUID_LEN: usize = 36;
+pub(super) const UUID_LEN: usize = 36;
 
 fn valid_boot_uuid(text: &str) -> bool {
     let valid_char = |(i, b): (usize, u8)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() };
@@ -272,6 +323,12 @@ pub(super) fn now_ms() -> io::Result<u64> {
     stamp_ms(stamp)
 }
 
+/// When this boot began, by the wall clock as it is set now.
+pub(super) fn booted() -> io::Result<std::time::SystemTime> {
+    let up = std::time::Duration::from_millis(now_ms()?);
+    std::time::SystemTime::now().checked_sub(up).ok_or_else(|| invalid("the clock is before this boot"))
+}
+
 fn stamp_ms(stamp: libc::timespec) -> io::Result<u64> {
     let error = || invalid("invalid kernel boot clock value");
     let seconds = u64::try_from(stamp.tv_sec).map_err(|_| error())?;
@@ -283,9 +340,76 @@ fn stamp_ms(stamp: libc::timespec) -> io::Result<u64> {
     u64::try_from(std::time::Duration::new(seconds, nanos).as_millis()).map_err(|_| error())
 }
 
+/// The machine's load over the last minute; None where the system does not say.
+pub(super) fn load() -> Option<f64> {
+    let mut loads = [0.0; 1];
+    // SAFETY: `loads` is writable for the one sample asked for.
+    let samples = unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) };
+    (samples == 1).then_some(loads[0])
+}
+
+/// The clock a process's start time (procs.rs `stat`) counts on, read once per view: Linux counts
+/// scheduler ticks since boot, Darwin microseconds since the epoch.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BirthClock {
+    now_ms: u64,
+    per_second: u64,
+}
+
+impl BirthClock {
+    #[cfg(target_os = "linux")]
+    pub fn read() -> io::Result<Self> {
+        Ok(Self { now_ms: now_ms()?, per_second: clock_ticks()? })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn read() -> io::Result<Self> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+        // Derived: procs.rs `stat` joins the kernel's seconds and microseconds.
+        Ok(Self { now_ms: u64::try_from(now.as_millis()).map_err(io::Error::other)?, per_second: 1_000_000 })
+    }
+
+    /// Milliseconds since `birth`; zero for one ahead of a wall clock that was set back.
+    pub fn since_ms(self, birth: u64) -> u64 {
+        let born = u128::from(birth) * 1000 / u128::from(self.per_second.max(1));
+        self.now_ms.saturating_sub(u64::try_from(born).unwrap_or(u64::MAX))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn idle_time_is_that_of_every_cpu_asked_for_or_unknown() {
+        let stat = "cpu  9 9 9 999 9 0 0\ncpu0 1 0 1 100 7 0 0\ncpu1 1 0 1 40 2 0 0\ncpu3 1 0 1 8 0 0 0\nintr 5\n";
+        let idle = |ids: &[u32]| idle_ticks(stat, &ids.iter().copied().collect());
+        assert_eq!((idle(&[0]), idle(&[0, 3]), idle(&[1, 3])), (Some(107), Some(115), Some(50)));
+        assert_eq!(idle(&[0, 2]), None, "a CPU that is not there");
+        assert_eq!(idle_ticks("cpu0 1 0 1 x 7\n", &[0].into_iter().collect()), None);
+    }
+
+    #[test]
+    fn a_start_time_becomes_a_duration_in_either_unit() {
+        let linux = BirthClock { now_ms: 3_600_000, per_second: 100 };
+        assert_eq!(linux.since_ms(334_800), 252_000);
+        assert_eq!(BirthClock { per_second: 1000, ..linux }.since_ms(3_348_000), 252_000);
+        let darwin = BirthClock { now_ms: 1_798_000_252_000, per_second: 1_000_000 };
+        assert_eq!(darwin.since_ms(1_798_000_000_000_000), 252_000);
+        assert_eq!((darwin.since_ms(u64::MAX), linux.since_ms(u64::MAX)), (0, 0));
+    }
+
+    #[test]
+    fn this_machines_clock_and_start_times_share_an_origin() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let birth = crate::procs::stat(child.id()).unwrap().2;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let age = BirthClock::read().unwrap().since_ms(birth);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!((250..10_000).contains(&age), "{age} ms");
+    }
 
     #[test]
     fn another_submitters_affinity_is_not_charged_against_a_private_mask() {

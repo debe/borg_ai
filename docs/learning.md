@@ -438,9 +438,9 @@ lesson](configuration.md#who-hears-a-lesson).
 
 Each repo path belongs to one collective: a **team** one syncs to its members over the [peer
 mesh](team-sync.md), a **private** one (`"share": "local"`) never leaves the machine, and in an **off** repo
-Borg reads and writes nothing. A session reads only its own collective's lessons, and collectives never mix on
-their own. If a repo changes collectives, its unlearned corrections wait until you move them; `borg doctor`
-names the command.
+Borg's hooks do nothing; [queued jobs](commands.md#local-jobs) are still recorded, on this machine only. A
+session reads only its own collective's lessons, and collectives never mix on their own. If a repo changes
+collectives, its unlearned corrections wait until you move them; `borg doctor` names the command.
 
 **Move a misplaced lesson** with `borg move <id> --to <collective>`, a dry run until `--apply`. The source
 keeps a tombstone. A lesson another engineer is on is copied, never hidden from their team.

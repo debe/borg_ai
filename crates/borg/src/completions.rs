@@ -120,7 +120,12 @@ pub const GROUPS: &[(&str, &[Command])] = &[
     (
         "Watching",
         &[
-            cmd("top", &[("[--once] [--json] [--dir DIR]", "the drones running across the team, live (q quits)")], &[], &["--once", "--json", "--dir"]),
+            cmd(
+                "top",
+                &[("[--once] [--json] [--dir DIR]", "the drones running across the team and this machine's jobs, live (j all jobs, q quits)")],
+                &[],
+                &["--once", "--json", "--dir"],
+            ),
             cmd("web", &[("[--port PORT] [--dir DIR]", "a live page of knowledge and stats on 127.0.0.1")], &[], &["--port", "--dir"]),
         ],
     ),

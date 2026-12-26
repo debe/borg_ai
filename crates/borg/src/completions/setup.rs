@@ -33,7 +33,7 @@ pub(super) const COMMANDS: &[Command] = &[
             ("resize TICKET (--cpu N | --memory-mib N) [--json]", "request one verified change to a running job"),
         ],
         &["estimate", "run", "status", "resize"],
-        &["--cpu", "--memory-mib", "--wait-seconds", "--label", "--json"],
+        &["--cpu", "--memory-mib", "--wait-seconds", "--label", "--no-borrow", "--json"],
     ),
     cmd("status", &[("", "each collective's lessons, outcomes and wiring")], &[], &["--home"]),
     cmd("doctor", &[("", "what is broken: config, hooks, adapters, the model CLI")], &[], &["--home"]),

@@ -1,6 +1,7 @@
 //! Force interleavings at the actual queue transaction boundaries. Only the OS readback is supplied
 //! by the fixture; promotion, claims, death filtering, atomic replacement and receipts are real.
 
+use crate::schedule::seat::Seat;
 use std::fs;
 
 #[cfg(target_os = "linux")]
@@ -60,7 +61,7 @@ impl Jobs {
     }
 
     fn owner(&self, ticket: u64) -> Lease<'_> {
-        Lease::new(&self.store, self.process, ticket)
+        Lease::new(&self.store, Seat::new(ticket, self.process, None, None))
     }
 
     fn edit<T>(&self, f: impl FnOnce(&mut Queue) -> io::Result<(T, bool)>) -> T {
@@ -91,7 +92,7 @@ impl Jobs {
 
     fn claim(&self, lease: &Lease<'_>) -> Option<Arc<Claim>> {
         self.decide(|q, e| {
-            let control = Controller::new(&q.owned(lease.ticket, lease.owner)?.grant);
+            let control = Controller::new(&q.owned(lease.ticket(), lease.owner())?.grant);
             control.decide(q, &tick(lease), e, Signals::default(), simulated)
         })
     }
@@ -99,7 +100,7 @@ impl Jobs {
     /// Supply only kernel facts. Certification reacquires both real locks and decodes the
     /// bytes the decision published.
     fn review(&self, sample: &Tick<'_>, claim: &Arc<Claim>, facts: Facts) -> io::Result<Completion> {
-        let (guard, locked) = self.store.fenced(Wait::Admin)?;
+        let (guard, locked) = self.store.fenced(None, Wait::Admin)?;
         locked.submit(Review { tick: sample, guard: &guard, claim, facts })
     }
 
@@ -112,8 +113,8 @@ impl Jobs {
     }
 
     /// The owner cannot give back a live group's lanes. A later owner can once the group is gone.
-    fn drain(&self, mut owner: Lease<'_>) -> bool {
-        let ticket = owner.ticket;
+    fn drain(&self, owner: Lease<'_>) -> bool {
+        let ticket = owner.ticket();
         let held = |rows: &[Row]| rows.iter().find(|r| r.ticket == ticket).map(|r| (r.phase, r.charged_ids()));
         let before = held(&self.store.visible().unwrap()).unwrap().1;
         assert!(!owner.release());
@@ -158,7 +159,19 @@ fn facts(seen: Readback, limits: Limits) -> Facts {
 }
 
 fn tick<'a>(lease: &'a Lease<'a>) -> Tick<'a> {
-    Tick { lease, child: lease.owner, elapsed: Duration::from_secs(2), sampled: Instant::now(), counters: Counters::default(), stalled: Some(false) }
+    Tick { lease, child: lease.owner(), elapsed: Duration::from_secs(2), sampled: Instant::now(), counters: Counters::default(), stalled: Some(false) }
+}
+
+/// A tick that meets the exit of the command is no gap in what was measured.
+#[test]
+fn a_command_that_ends_during_a_check_leaves_its_measurement_whole() {
+    for (coverage, whole) in [(Coverage::Ended, true), (Coverage::Drift, false)] {
+        let jobs = Jobs::new(&format!("ends-{coverage:?}"));
+        let owner = jobs.owner(1);
+        let mut controller = Controller::new(&owner.update(|row| Ok(row.grant)).unwrap());
+        assert!(controller.propose(&tick(&owner), None, &mut None, |_| coverage, || Ok(caps())).unwrap().is_none(), "and it changes nothing");
+        assert_eq!(controller.whole(), whole, "{coverage:?}");
+    }
 }
 
 #[test]
@@ -486,6 +499,27 @@ fn unchanged_needs_a_readback_inside_the_posted_revision() {
     assert!(queue::pool(&j.store.visible().unwrap(), &caps()).drift);
 }
 
+/// The queue was lost, and a job with a share has not come back yet.
+#[test]
+fn a_missing_job_stops_growth_at_the_request_and_at_the_owner() {
+    let j = Jobs::new("absent");
+    let owner = j.owner(1);
+    let mail = j.request(1, Target::Cpu(2));
+    let issued = j.decide(|q, e| {
+        q.absent = Some(3);
+        let control = Controller::new(&q.owned(1, j.process)?.grant);
+        control.decide(q, &tick(&owner), e, Signals::default(), simulated)
+    });
+    assert!(issued.is_none());
+    assert_eq!(j.reply(1, mail).unwrap().reason, "busy");
+    let posted = j.edit(|q| {
+        q.absent = Some(3);
+        post(q, 1, Target::Cpu(2), u64::MAX, |rows, _| Ok(pool(rows)))
+    });
+    assert!(matches!(posted, Submission::Rejected(reply) if reply.reason == "busy"));
+    j.request(1, Target::Cpu(2));
+}
+
 #[test]
 fn simultaneous_growth_reserves_the_last_sparse_lane_once_even_before_readback() {
     let j = Jobs::new("growth");
@@ -493,10 +527,13 @@ fn simultaneous_growth_reserves_the_last_sparse_lane_once_even_before_readback()
     let mails = [j.request(1, Target::Cpu(2)), j.request(2, Target::Cpu(2))];
     let barrier = std::sync::Barrier::new(2);
     let pending = std::thread::scope(|scope| {
-        let workers = owners.each_ref().map(|owner| {
-            scope.spawn(|| {
+        // An owner's lease stays in its own thread.
+        let workers = [1, 2].map(|ticket| {
+            let (j, barrier) = (&j, &barrier);
+            scope.spawn(move || {
                 barrier.wait();
-                j.claim(owner)
+                let owner = std::mem::ManuallyDrop::new(j.owner(ticket));
+                j.claim(&owner)
             })
         });
         workers.map(|worker| worker.join().unwrap())
@@ -507,31 +544,31 @@ fn simultaneous_growth_reserves_the_last_sparse_lane_once_even_before_readback()
     assert_eq!(proposal.pending.cpu_ids.difference(&j.store.visible().unwrap()[winner].grant.cpu_ids), [9].into_iter().collect());
     assert!(pending[loser].is_none());
     // The winner may still be writing. Until it certifies, no peer can grow at all.
-    assert_eq!(j.reply(owners[loser].ticket, mails[loser]).unwrap().reason, "busy");
+    assert_eq!(j.reply(owners[loser].ticket(), mails[loser]).unwrap().reason, "busy");
     j.assert_occupied();
     let owner = &owners[winner];
-    assert!(j.reply(owner.ticket, mails[winner]).is_none());
+    assert!(j.reply(owner.ticket(), mails[winner]).is_none());
     j.readback(owner, proposal, Readback::Held(Coverage::Drift));
     assert!(queue::pool(&j.store.visible().unwrap(), &caps()).drift);
     j.assert_occupied();
-    j.refused(owner.ticket, Target::Cpu(1), "busy");
-    assert!(j.reply(owner.ticket, mails[winner]).is_none());
+    j.refused(owner.ticket(), Target::Cpu(1), "busy");
+    assert!(j.reply(owner.ticket(), mails[winner]).is_none());
     let changed = j.readback(owner, proposal, Readback::Target).unwrap();
     assert_eq!(changed.revision, mails[winner].revision);
     j.assert_occupied();
     assert!(!queue::pool(&j.store.visible().unwrap(), &caps()).drift);
-    assert_eq!(j.reply(owner.ticket, mails[winner]).unwrap().result, Outcome::Applied);
-    assert!(j.reply(owner.ticket, mails[winner]).is_none(), "receipt consumed exactly once");
-    j.refused(owners[loser].ticket, Target::Cpu(2), "capacity");
-    let returning = j.request(owner.ticket, Target::Cpu(1));
+    assert_eq!(j.reply(owner.ticket(), mails[winner]).unwrap().result, Outcome::Applied);
+    assert!(j.reply(owner.ticket(), mails[winner]).is_none(), "receipt consumed exactly once");
+    j.refused(owners[loser].ticket(), Target::Cpu(2), "capacity");
+    let returning = j.request(owner.ticket(), Target::Cpu(1));
     let release = j.claim(owner).unwrap();
     j.assert_occupied();
-    j.refused(owners[loser].ticket, Target::Cpu(2), "busy");
+    j.refused(owners[loser].ticket(), Target::Cpu(2), "busy");
     let stale = j.review(&tick(owner), proposal, facts(Readback::Target, caps()));
     assert!(stale.is_err(), "stale original revision cannot confirm the return");
     j.assert_occupied();
     j.readback(owner, &release, Readback::Target);
-    assert_eq!(j.reply(owner.ticket, returning).unwrap().grant.cpu, 1);
+    assert_eq!(j.reply(owner.ticket(), returning).unwrap().grant.cpu, 1);
     assert_eq!(queue::pool(&j.store.visible().unwrap(), &caps()).free_ids, [9].into_iter().collect());
 }
 
@@ -777,7 +814,7 @@ fn an_unsent_write_reports_lost_room_and_a_sent_one_reports_denial() {
 fn immediate_exit_settles_mail_even_without_a_separate_draining_pass() {
     for boundary in 0..=1 {
         let j = Jobs::new(&format!("exit-{boundary}"));
-        let mut owner = j.owner(1);
+        let owner = j.owner(1);
         let request = j.request(1, Target::Cpu(2));
         if boundary > 0 {
             j.claim(&owner).unwrap();

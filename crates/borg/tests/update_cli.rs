@@ -431,6 +431,35 @@ fn update_revalidates_automation_after_harness_refresh_before_provisioning() {
     }
 }
 
+/// The skill of an install without a selection has no scheduling yet: an older borg wrote it.
+#[test]
+fn update_brings_scheduling_to_an_install_without_a_selection_only() {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return;
+    }
+    for (name, saved) in [("default-on", false), ("saved-off", true)] {
+        let root = service_update(name, &["messaging", "learning"]);
+        script(&root.join("bin/claude"), "echo 2.1.350");
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::write(root.join("store/services.json"), REMOVED_SERVICES).unwrap();
+        let home = root.join("home");
+        let wired = borg(&root, &["install", "claude", "--apply", "--home", home.to_str().unwrap()], &root.join("cargo/bin/borg"), &[]);
+        assert!(wired.status.success(), "{}", text(&wired));
+        let skill = || std::fs::read_to_string(home.join(".claude/skills/borg/SKILL.md")).unwrap();
+        assert!(!skill().contains("borg schedule run"));
+        let policy = home.join(".config/borg/evolution.json");
+        let before = std::fs::read(&policy).unwrap();
+        if !saved {
+            std::fs::remove_file(&policy).unwrap();
+        }
+        let out = update_with_services(&root, &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        assert_eq!(skill().contains("borg schedule run"), !saved, "{}", text(&out));
+        assert_eq!(std::fs::read(&policy).ok(), saved.then_some(before));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 #[test]
 fn update_reports_restart_failure_even_when_doctor_passes() {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {

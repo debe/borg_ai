@@ -58,7 +58,7 @@ impl Sample {
         self.capture(Source::Host, catalog, scratch);
     }
 
-    /// Empty-leaf counts are the baseline, but the time spent waiting for placement and durable
+    /// Empty-leaf counts are the baseline, but the time spent waiting for placement and
     /// admission is not part of either rate. Do not turn an absent interface into a reading.
     fn at_gate(&mut self, started: Instant) {
         self.at = self.at.map(|_| started);

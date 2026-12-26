@@ -102,7 +102,7 @@ impl Review {
     }
 
     pub fn show(&self) -> bool {
-        let source = if self.file.before.is_none() { " (absent: legacy defaults)" } else { "" };
+        let source = if self.file.before.is_none() { " (absent: defaults)" } else { "" };
         let p = self.policy;
         let cpu = p.max_cpu.map_or_else(|| "auto".into(), |n| n.to_string());
         let memory = p.max_memory_mib.map_or_else(|| "auto".into(), |n| n.to_string());

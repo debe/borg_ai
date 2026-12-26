@@ -58,7 +58,7 @@ fn flags(words: &[String]) -> Vec<String> {
 }
 
 fn all_mentions() -> Vec<(String, Vec<String>)> {
-    let skill = rendered(Features { scheduling: true, ..Features::default() });
+    let skill = rendered(Features::default());
     // The plugins' setup skill (tests/plugins.rs) teaches the same CLI.
     let setup = std::fs::read_to_string(root().join("plugins/borg/skills/setup/SKILL.md")).unwrap();
     skill.iter().flat_map(|(_, md)| code(md)).chain(code(&setup)).flat_map(|s| mentions(&s)).collect()
@@ -166,10 +166,22 @@ const ANTIGRAVITY_BODY: usize = 24_000;
 
 #[test]
 fn antigravity_loads_the_whole_skill() {
-    let all = rendered(Features { scheduling: true, ..Features::default() });
+    let all = rendered(Features::default());
     let (_, skill) = all.iter().find(|(rel, _)| *rel == "SKILL.md").unwrap();
     let (_, body) = skill.split_once("\n---\n").expect("frontmatter first");
     assert!(body.len() <= ANTIGRAVITY_BODY, "SKILL.md's body is {} bytes: move a section into references/", body.len());
+}
+
+/// `borg top` and `borg web` name a job by its label. A synopsis such as `borg schedule run` alone is no example.
+#[test]
+fn every_example_of_a_job_has_a_label() {
+    let page = |file: &str| std::fs::read_to_string(root().join(file)).unwrap();
+    let mut texts: Vec<String> = ["README.md", "docs/commands.md", "docs/configuration.md", "docs/harnesses.md"].into_iter().map(page).collect();
+    texts.extend(rendered(Features::default()).into_iter().map(|(_, text)| text.into_owned()));
+    let examples: Vec<String> = texts.iter().flat_map(|text| code(text)).filter(|line| line.contains("schedule run ") && line.contains(" -- ")).collect();
+    assert!(examples.len() >= 8, "{examples:?}");
+    let bare: Vec<&String> = examples.iter().filter(|line| !line.contains("--label ")).collect();
+    assert!(bare.is_empty(), "{bare:?}");
 }
 
 #[test]
@@ -186,7 +198,7 @@ fn every_markdown_file_of_the_skill_is_installed() {
             }
         }
     }
-    let shipped: BTreeSet<String> = rendered(Features { scheduling: true, ..Features::default() }).into_iter().map(|(f, _)| f.to_string()).collect();
+    let shipped: BTreeSet<String> = rendered(Features::default()).into_iter().map(|(f, _)| f.to_string()).collect();
     assert_eq!(on_disk.into_iter().collect::<BTreeSet<_>>(), shipped, "install/skill.rs FILES lists every file under assets/skills/borg");
 }
 

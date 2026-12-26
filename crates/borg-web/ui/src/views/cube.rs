@@ -10,6 +10,11 @@
 //! live region), the toasts, the legend chips that filter, the timeline that scrubs, the hover and
 //! the selected machine, drone or lesson. What it names and counts is kinds.rs and tally.rs, pure.
 //!
+//! Round this machine's cube lies a ring of its CPUs with the local jobs that hold them (ring.rs), and their events
+//! play with the others. What it knows of them it shares with the Scheduling tab (board.rs); which jobs there were
+//! at the time the clock shows is jobs/replay.rs, what is said of them local.rs. The CPUs button or the R key
+//! brings the ring near (`Scene::set_near`).
+//!
 //! The core holds the collective's lessons (volume.rs). The Knowledge button, the K key or a
 //! double-click on the core dives into it (`Scene::set_dive`): the outside fades, a key line says how
 //! the lessons are drawn, a hover names a lesson and a click opens it in the drawer.
@@ -24,9 +29,11 @@
 )]
 
 mod kinds;
+mod local;
 mod tally;
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use leptos::prelude::*;
@@ -36,14 +43,19 @@ use wasm_bindgen::closure::Closure;
 
 use crate::api::{self, Data, data};
 use crate::canvas::Canvas;
+use crate::jobs::record::Record;
+use crate::jobs::replay::{Act, Event, Heard, Key, Look, Moment, Replay, Sums, key};
+use crate::jobs::{Job, Machine};
 use crate::model::{Ev, EvKind, Model, Node, Play};
 use crate::paint::paint;
-use crate::scene::{Anchor, Camera, Handed, Scene, Shown};
+use crate::scene::{Anchor, Handed, Scene, Shown, Tone, ix};
 use crate::util::{DAY_MS, ago, clock, day_label, keep, kept, local_midnight, now_ms, num, weekday};
+use crate::views::board::{Looks, board, follow};
 use crate::volume::{Item, Volume};
 
 use kinds::{Cat, Filter};
-use tally::{HOUR_MS, HOURS, Hud, TL_H, WEEK_MS};
+use local::Line;
+use tally::{Bin, HOUR_MS, HOURS, Hud, TL_H, WEEK_MS};
 
 /// Display: the replay rates the timeline offers, fastest first: how many times the real clock (600×: ten
 /// minutes of the store's time pass in each real second).
@@ -59,6 +71,8 @@ const GAP_S: f64 = 1.0;
 /// `LAG_S` holds, so live plays at most this far behind what the ticker lists.
 const STAGGER: f64 = 0.15;
 const LAG_S: f64 = 1.0;
+/// Display: how long a job runs is written anew no more often than this, seconds, however fast a replay is.
+const TELL_S: f64 = 0.25;
 /// Display: ticker lines shown, and toasts on screen at once and how long each stays.
 const TICKER: usize = 7;
 const TOASTS: usize = 3;
@@ -143,6 +157,9 @@ enum Sel {
     Node(u32),
     Drone(u32),
     Lesson(String),
+    /// This machine's CPUs, and a job on them.
+    Cpus,
+    Job(Key),
 }
 
 /// The hover's tip: what it names. Where it is (`Ui::tip_at`) changes on every move, this only
@@ -164,7 +181,7 @@ impl Pick {
 }
 
 /// What the panel shows of a selection.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Detail {
     title: String,
     facts: Vec<(&'static str, String)>,
@@ -173,6 +190,45 @@ struct Detail {
     /// A machine's drones, to select one.
     drones: Vec<(u32, String)>,
     messages: bool,
+    /// The machine's jobs, to select one.
+    jobs: Vec<(Key, String)>,
+    /// A job, to open it in the Scheduling tab.
+    job: Option<Arc<Job>>,
+}
+
+/// What a panel is made of: it is built anew only when this changes. The facts' values change in it, so that a click or
+/// the focus in a panel that tells a running time is not lost.
+#[derive(Clone, Debug, PartialEq)]
+struct Shape {
+    title: String,
+    facts: Vec<&'static str>,
+    machine: Option<(u32, String)>,
+    drones: Vec<(u32, String)>,
+    messages: bool,
+    jobs: Vec<(Key, String)>,
+    job: bool,
+}
+
+impl Detail {
+    fn shape(&self) -> Shape {
+        Shape {
+            title: self.title.clone(),
+            facts: self.facts.iter().map(|(name, _)| *name).collect(),
+            machine: self.machine.clone(),
+            drones: self.drones.clone(),
+            messages: self.messages,
+            jobs: self.jobs.clone(),
+            job: self.job.is_some(),
+        }
+    }
+}
+
+/// What of the ring is under the pointer, so that it is found again on the next ring.
+#[derive(Clone, Debug, PartialEq)]
+enum Under {
+    Job(Key),
+    /// A place without a job, and the number of its CPU where that is known.
+    Seat(u32, Option<u32>),
 }
 
 /// The playback clock: the store's time the view shows and how fast it runs; speed 0 is live, where
@@ -210,6 +266,24 @@ struct Out {
     ticks: Vec<Tick>,
     toasts: Vec<(&'static str, String)>,
     hud: Option<Hud>,
+    /// The jobs' counters, when the jobs shown changed.
+    jobs: Option<Line>,
+}
+
+/// A live event that waits its turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Due {
+    Event(Play, Handed),
+    Job { starts: bool, tone: Tone, seat: Option<u32> },
+}
+
+impl Due {
+    const fn cat(self) -> Cat {
+        match self {
+            Self::Event(play, _) => Cat::of(play.kind),
+            Self::Job { .. } => Cat::Jobs,
+        }
+    }
 }
 
 /// How far the full fetch got: until a full response is taken, the events from a `since` on would
@@ -228,8 +302,8 @@ struct Live {
     scene: Scene,
     canvas: Option<Canvas>,
     clock: Clock,
-    /// Live events waiting their turn, with how a hand-off went, and how far apart they play.
-    pending: VecDeque<(Play, Handed)>,
+    /// Live events waiting their turn, and how far apart they play.
+    pending: VecDeque<Due>,
     next_pop: f64,
     gap: f64,
     got: Got,
@@ -249,16 +323,36 @@ struct Live {
     last_t: f64,
     /// The wall clock's minute at the last frame: the ticker's "ago" reads anew on each.
     minute: f64,
+    /// The second of the playback clock that was told last, and the frame time then (`tells`).
+    told: (f64, f64),
     shown: Shown,
     dirty: bool,
     drag: Option<(f32, f32, f32)>,
     hover: Option<Anchor>,
+    /// This machine's jobs on the clock, and those of the time shown, if they are known.
+    jobs: Replay,
+    moment: Option<Moment>,
+    /// The job events known at the last answer; None before the first.
+    heard: Option<Heard>,
+    /// The times of all events, for the pulse.
+    times: Vec<f64>,
 }
 
 fn tick(m: &Model, total: usize, e: &Ev, id: u64) -> Tick {
     let k = e.play.kind;
     let lesson = if Cat::of(k) == Cat::Lessons { e.lesson.map(|l| m.str(l).to_owned()) } else { None };
     Tick { id, ms: e.ms, kind: k.label(), tone: kinds::tone(k), line: kinds::line(m, total, e), lesson }
+}
+
+fn job_tick(e: &Event, id: u64) -> Tick {
+    let (kind, tone) = local::badge(e);
+    Tick { id, ms: e.ms, kind, tone, line: local::line(e), lesson: None }
+}
+
+/// The newest `TICKER` of two lists of lines, the oldest first.
+fn newest(mut ticks: Vec<Tick>) -> Vec<Tick> {
+    ticks.sort_by(|a, b| a.ms.total_cmp(&b.ms));
+    ticks.split_off(ticks.len().saturating_sub(TICKER))
 }
 
 /// How an event plays: a hand-off by how it went.
@@ -300,7 +394,7 @@ impl Live {
         }
         let speed = (!self.clock.live()).then_some(self.clock.speed);
         let head = (self.clock.sim / HEAD_STEP).round() * HEAD_STEP;
-        (out, Now { speed, head, pulse: tally::pulse(&self.model.events, self.clock.sim), minute })
+        (out, Now { speed, head, pulse: tally::pulse(&self.times, self.clock.sim), minute })
     }
 
     /// Live, the clock is the store's present; replaying, it runs on (a gap longer than `GAP_S` plays
@@ -313,10 +407,25 @@ impl Live {
             let from = self.clock.sim;
             self.clock.run(t, edge);
             self.replay(from, f, t, gap > GAP_S, out);
+            self.replay_jobs(from, f, out);
             if self.clock.sim >= edge {
                 self.clock.speed = 0.0;
             }
+            if self.clock.live() || self.jobs.turned(from, self.clock.sim) {
+                self.show_jobs(f, out);
+            }
         }
+    }
+
+    /// Whether a time that runs reads differently on the playback clock by now: each second, and not more often than
+    /// every `TELL_S`.
+    fn tells(&mut self, t: f64) -> bool {
+        let second = (self.clock.sim / 1000.0).floor();
+        let due = second.to_bits() != self.told.0.to_bits() && t - self.told.1 >= TELL_S;
+        if due {
+            self.told = (second, t);
+        }
+        due
     }
 
     /// Each waiting event on its turn, more than one a frame when they play close; no burst for the
@@ -324,9 +433,12 @@ impl Live {
     fn play_due(&mut self, t: f64, dt: f64) {
         let mut due = self.next_pop.max(t - dt);
         while due <= t
-            && let Some((p, how)) = self.pending.pop_front()
+            && let Some(next) = self.pending.pop_front()
         {
-            self.scene.play_handed(p, how);
+            match next {
+                Due::Event(p, how) => self.scene.play_handed(p, how),
+                Due::Job { starts, tone, seat } => self.scene.job(starts, tone, seat),
+            }
             due += self.gap;
         }
         self.next_pop = due;
@@ -364,6 +476,12 @@ impl Live {
         self.model.now - WEEK_MS
     }
 
+    /// Where the timeline starts, and its hours by chip.
+    fn hours(&self) -> (f64, Vec<Bin>) {
+        let start = self.start();
+        (start, tally::hours(&self.model.events, self.jobs.events(), start))
+    }
+
     /// Counts from the viewer's local midnight anew.
     fn new_day(&mut self) -> Hud {
         self.midnight = local_midnight(now_ms());
@@ -381,6 +499,107 @@ impl Live {
             self.ids += 1;
             out.push(tick(&self.model, total, e, self.ids));
         }
+        if f.has(Cat::Jobs) {
+            for e in self.jobs.between(f64::NEG_INFINITY, self.clock.sim).iter().rev().take(TICKER) {
+                self.ids += 1;
+                out.push(job_tick(e, self.ids));
+            }
+        }
+        out = newest(out);
+        out.reverse();
+        out
+    }
+
+    /// Plays the jobs' events the clock passed since `from`, the newest at least, and lists them.
+    fn replay_jobs(&mut self, from: f64, f: Filter, out: &mut Out) {
+        let events = self.jobs.between(from, self.clock.sim);
+        if events.is_empty() || !f.has(Cat::Jobs) {
+            return;
+        }
+        for e in &events[events.len().saturating_sub(TICKER)..] {
+            if e.act != Act::Queued {
+                self.scene.job(e.act == Act::Started, local::tone(e), e.seat.map(u32::from));
+            }
+            self.ids += 1;
+            out.ticks.push(job_tick(e, self.ids));
+        }
+        out.ticks = newest(std::mem::take(&mut out.ticks));
+    }
+
+    fn under(&self) -> Option<Under> {
+        match self.hover? {
+            Anchor::Job(i) => self.job_key(i).map(Under::Job),
+            Anchor::Seat(i) => self.scene.ring.seats.get(i as usize).map(|seat| Under::Seat(i, seat.cpu)),
+            _ => None,
+        }
+    }
+
+    /// Where on the ring as it is now that lies: a CPU that was free may have a job by now.
+    fn found(&self, under: &Under) -> Option<Anchor> {
+        let ring = &self.scene.ring;
+        match under {
+            Under::Job(wanted) => {
+                let at = self.moment.as_ref()?.jobs.iter().position(|placed| key(&placed.job) == *wanted)?;
+                (at < ring.spots.len()).then(|| Anchor::Job(ix(at)))
+            }
+            Under::Seat(i, cpu) => {
+                let seat = ring.seats.get(*i as usize).filter(|seat| seat.cpu == *cpu)?;
+                Some(seat.job.map_or(Anchor::Seat(*i), Anchor::Job))
+            }
+        }
+    }
+
+    /// Shows the jobs of the clock's time on the ring, what is under the pointer still there if it is.
+    fn show_jobs(&mut self, f: Filter, out: &mut Out) {
+        let under = self.under();
+        let look = self.jobs.look((!self.clock.live()).then_some(self.clock.sim));
+        out.jobs = Some(Line::of(&look));
+        self.moment = if let Look::Known(moment) = look { Some(moment) } else { None };
+        let model = &self.model;
+        let loads = self.moment.as_ref().filter(|_| f.has(Cat::Jobs)).map(|moment| local::loads(moment, |s| model.id(s)));
+        self.scene.jobs(loads);
+        self.dirty = true;
+        if matches!(self.hover, Some(Anchor::Job(_) | Anchor::Seat(_))) {
+            self.hover = under.and_then(|under| self.found(&under));
+            self.scene.ring.hot = job_of(self.hover);
+        }
+    }
+
+    fn job_key(&self, i: u32) -> Option<Key> {
+        self.moment.as_ref()?.jobs.get(i as usize).map(|placed| key(&placed.job))
+    }
+
+    /// Where a job sits on the ring, by the first of its CPUs.
+    fn seat_of(&self, ticket: Option<u64>) -> Option<u32> {
+        let at = self.moment.as_ref()?.jobs.iter().position(|placed| placed.job.ticket == ticket)?;
+        self.scene.ring.seats.iter().position(|seat| seat.job == Some(ix(at))).map(ix)
+    }
+
+    /// Takes the newest answer about this machine's jobs. Live, what happened since the last one plays; in a replay
+    /// the clock reaches it.
+    fn take_jobs(&mut self, machine: Option<Arc<Machine>>, record: &Record, slot: impl Fn(&Job) -> usize, f: Filter) -> Out {
+        let (mut out, live) = (Out::default(), self.clock.live());
+        let since = self.jobs.machine().and_then(|machine| machine.now);
+        self.jobs.take(machine, record, slot);
+        self.times = tally::times(&self.model.events, self.jobs.events());
+        let events = self.jobs.events();
+        let new: Vec<Event> = match (&self.heard, since) {
+            (Some(heard), Some(since)) if live && f.has(Cat::Jobs) => events.iter().filter(|e| heard.is_new(e, since)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        self.heard = Some(Heard::of(events));
+        // A job that ended is on the ring only until the new answer is shown.
+        let was: Vec<_> = new.iter().map(|e| self.seat_of(e.job.ticket)).collect();
+        self.show_jobs(f, &mut out);
+        for (e, was) in new.iter().zip(was).skip(new.len().saturating_sub(TICKER)) {
+            if e.act != Act::Queued {
+                let seat = self.seat_of(e.job.ticket).or(was);
+                self.pending.push_back(Due::Job { starts: e.act == Act::Started, tone: local::tone(e), seat });
+            }
+            self.ids += 1;
+            out.ticks.push(job_tick(e, self.ids));
+        }
+        self.gap = STAGGER.min(LAG_S / self.pending.len().max(1) as f64);
         out
     }
 
@@ -424,16 +643,31 @@ impl Live {
         self.skew = self.model.now - now_ms();
         self.scene.sync(&self.model);
         self.dirty = true;
+        self.times = tally::times(&self.model.events, self.jobs.events());
         let mut out = Out { hud: Some(self.new_day()), ..Out::default() };
         if full {
-            self.synced = self.model.events.iter().filter(|e| e.play.kind == EvKind::Sync).filter_map(|e| e.play.to_n).collect();
-            self.pending.clear();
-            let edge = self.edge();
-            self.clock = if still { Clock::at(edge, 0.0) } else { Clock::at(edge - CATCHUP_MS, RATES[0]) };
-            out.ticks = self.recent(f);
-            out.ticks.reverse();
-            return Some(out);
+            self.open(f, still, &mut out);
         }
+        // The drones may have moved, and with them the lines to their jobs.
+        self.show_jobs(f, &mut out);
+        if !full {
+            self.take_added(&before, f, &mut out);
+        }
+        Some(out)
+    }
+
+    /// The first response: where the clock starts, and what the ticker lists by then.
+    fn open(&mut self, f: Filter, still: bool, out: &mut Out) {
+        self.synced = self.model.events.iter().filter(|e| e.play.kind == EvKind::Sync).filter_map(|e| e.play.to_n).collect();
+        self.pending.clear();
+        let edge = self.edge();
+        self.clock = if still { Clock::at(edge, 0.0) } else { Clock::at(edge - CATCHUP_MS, RATES[0]) };
+        out.ticks = self.recent(f);
+        out.ticks.reverse();
+    }
+
+    /// Live, what a later response brought waits for its turn, lists and toasts; `before` are the drones known then.
+    fn take_added(&mut self, before: &HashSet<u32>, f: Filter, out: &mut Out) {
         let live = self.clock.live();
         let Self { model, synced, pending, ids, gap, .. } = self;
         let total = kinds::total(model);
@@ -445,7 +679,7 @@ impl Live {
             if new_link && let Some(p) = e.play.to_n {
                 out.toasts.push(("sync", format!("Link established with {}", kinds::host(model, p))));
             }
-            pending.push_back((e.play, handed(e)));
+            pending.push_back(Due::Event(e.play, handed(e)));
             *ids += 1;
             out.ticks.push(tick(model, total, e, *ids));
             if let Some(s) = kinds::toast(e) {
@@ -455,20 +689,20 @@ impl Live {
         // What waits plays within `LAG_S`, however much came at once (a sync's batch, a hidden tab).
         *gap = STAGGER.min(LAG_S / pending.len().max(1) as f64);
         if live {
-            for d in model.drones.iter().filter(|d| d.state != "ended" && !before.contains(&d.session)) {
-                out.toasts.push(("join", format!("{} joined the collective", kinds::drone_name(d, total))));
-            }
+            let joined = model.drones.iter().filter(|d| d.state != "ended" && !before.contains(&d.session));
+            out.toasts.extend(joined.map(|d| ("join", format!("{} joined the collective", kinds::drone_name(d, total)))));
         }
-        Some(out)
     }
 
     /// Plays from `ms` at `rate`, or live from the store's present on; lists what was shown by then.
-    fn seek(&mut self, ms: f64, rate: f64, f: Filter) -> Vec<Tick> {
+    fn seek(&mut self, ms: f64, rate: f64, f: Filter) -> (Vec<Tick>, Out) {
         let edge = self.edge();
         let ms = ms.clamp(self.start(), edge);
         self.pending.clear();
         self.clock = Clock::at(ms, if ms >= edge { 0.0 } else { rate });
-        self.recent(f)
+        let mut out = Out::default();
+        self.show_jobs(f, &mut out);
+        (self.recent(f), out)
     }
 
     fn sel_of(&self, a: Anchor) -> Option<Sel> {
@@ -478,7 +712,15 @@ impl Live {
             Anchor::Drone(i) => self.scene.drone_session.get(i as usize).map(|s| Sel::Drone(*s)),
             Anchor::Lesson(i) => self.scene.vol.ids.get(i as usize).map(|id| Sel::Lesson(id.to_string())),
             Anchor::Awaited(_) => None,
+            Anchor::Seat(_) => Some(Sel::Cpus),
+            Anchor::Job(i) => self.job_key(i).map(Sel::Job),
         }
+    }
+
+    /// The CPUs and the jobs, as the keyboard selects them.
+    fn jobs_on_ring(&self) -> impl Iterator<Item = Sel> {
+        let jobs = self.moment.iter().flat_map(|moment| &moment.jobs).map(|placed| Sel::Job(key(&placed.job)));
+        self.moment.iter().map(|_| Sel::Cpus).chain(jobs)
     }
 
     /// Takes the collective's lessons into the core. The lesson under the pointer follows its own;
@@ -561,6 +803,11 @@ const fn lesson_of(a: Option<Anchor>) -> Option<u32> {
     if let Some(Anchor::Lesson(i)) = a { Some(i) } else { None }
 }
 
+/// The job an anchor names, by its index on the ring.
+const fn job_of(a: Option<Anchor>) -> Option<u32> {
+    if let Some(Anchor::Job(i)) = a { Some(i) } else { None }
+}
+
 /// "3m ago", or a dash for a time the server does not know (0).
 fn when(ms: f64) -> String {
     if ms > 0.0 { ago(ms) } else { "—".into() }
@@ -574,7 +821,19 @@ fn detail(l: &Live, ls: &[api::Lesson], sel: &Sel) -> Option<Detail> {
         Sel::Node(key) => node_detail(m, *key),
         Sel::Drone(session) => drone_detail(m, *session),
         Sel::Lesson(id) => lesson_detail(&l.scene.vol, ls, id),
+        Sel::Cpus => l.moment.as_ref().map(cpus_detail),
+        Sel::Job(wanted) => job_detail(l, wanted),
     }
+}
+
+fn cpus_detail(moment: &Moment) -> Detail {
+    let jobs = moment.jobs.iter().map(|placed| (key(&placed.job), local::entry(placed))).collect();
+    Detail { title: "This machine's CPUs".into(), facts: local::whole(moment), jobs, ..Detail::default() }
+}
+
+fn job_detail(l: &Live, wanted: &Key) -> Option<Detail> {
+    let about = local::about(&l.jobs, l.moment.as_ref(), wanted, l.clock.sim, l.clock.live())?;
+    Some(Detail { title: about.title, facts: about.facts, job: Some(about.job), ..Detail::default() })
 }
 
 /// The drones not ended, on the machine `on` or on all of them.
@@ -586,9 +845,7 @@ fn core_detail(m: &Model) -> Detail {
     Detail {
         title: "The collective".into(),
         facts: vec![("Machines", m.nodes.len().to_string()), ("Drones", format!("{} active of {}", active(m, None), m.drones.len()))],
-        machine: None,
-        drones: Vec::new(),
-        messages: false,
+        ..Detail::default()
     }
 }
 
@@ -631,9 +888,8 @@ fn node_detail(m: &Model, key: u32) -> Option<Detail> {
     Some(Detail {
         title: node.host.clone(),
         facts,
-        machine: None,
         drones: ds.into_iter().map(|d| (d.session, format!("{} · {}", kinds::drone_name(d, total), d.state))).collect(),
-        messages: false,
+        ..Detail::default()
     })
 }
 
@@ -651,8 +907,8 @@ fn drone_detail(m: &Model, session: u32) -> Option<Detail> {
             ("Last heard", when(d.ms)),
         ],
         machine: m.node(d.node).map(|n| (n.key, n.host.clone())),
-        drones: Vec::new(),
         messages: true,
+        ..Detail::default()
     })
 }
 
@@ -691,7 +947,7 @@ fn lesson_detail(vol: &Volume, ls: &[api::Lesson], id: &str) -> Option<Detail> {
     if let Some(s) = states(l) {
         facts.push(("State", s));
     }
-    Some(Detail { title: l.question.clone(), facts, machine: None, drones: Vec::new(), messages: false })
+    Some(Detail { title: l.question.clone(), facts, ..Detail::default() })
 }
 
 /// A listener on the canvas: the element and its callback, to remove it again.
@@ -727,6 +983,7 @@ struct Ui {
     st: StoredValue<Live, LocalStorage>,
     looper: StoredValue<Looper, LocalStorage>,
     hud: RwSignal<Hud>,
+    jobs: RwSignal<Line>,
     /// The pulse now and the week's busiest minute.
     pulse: RwSignal<(usize, usize)>,
     ticker: RwSignal<Vec<Tick>>,
@@ -747,17 +1004,19 @@ struct Ui {
     before: StoredValue<Option<Sel>>,
     keys_away: StoredValue<bool>,
     picked: RwSignal<Option<Sel>>,
-    /// Bumped on every response and every change of the lessons: the panel reads them anew.
+    /// Bumped on every response, every change of the lessons, and while a job's time runs: the panel reads them anew.
     rev: RwSignal<u32>,
     /// The scene heads into the core (`Scene::diving`), for the Knowledge button and the key line.
     diving: RwSignal<bool>,
+    /// The same for this machine's ring (`Scene::set_near`).
+    nearing: RwSignal<bool>,
     filter: RwSignal<Filter>,
     /// The rate a replay plays at; the clock's speed (None: live) and its playhead.
     rate: RwSignal<f64>,
     speed: RwSignal<Option<f64>>,
     head: RwSignal<f64>,
     /// The timeline's start and its hours by chip.
-    hist: RwSignal<(f64, Vec<[u32; 6]>)>,
+    hist: RwSignal<(f64, Vec<Bin>)>,
     canvas: NodeRef<leptos::html::Canvas>,
     strip: NodeRef<leptos::html::Div>,
     /// The band between the counters and the deck: a dive frames the core in it (`Camera::top`).
@@ -777,6 +1036,7 @@ impl Ui {
             st: StoredValue::new_local(Live::default()),
             looper: StoredValue::new_local(Looper::default()),
             hud: RwSignal::new(Hud::default()),
+            jobs: RwSignal::new(Line::Nothing),
             pulse: RwSignal::new((0, 0)),
             ticker: RwSignal::new(Vec::new()),
             toasts: RwSignal::new(Vec::new()),
@@ -791,6 +1051,7 @@ impl Ui {
             picked: RwSignal::new(None),
             rev: RwSignal::new(0),
             diving: RwSignal::new(false),
+            nearing: RwSignal::new(false),
             filter: RwSignal::new(Filter::from_stored(&kept(FILTER_KEY).unwrap_or_default())),
             rate: RwSignal::new(RATES[0]),
             speed: RwSignal::new(None),
@@ -816,30 +1077,79 @@ impl Ui {
             });
         }
         for (tone, text) in out.toasts {
-            let Some(id) = self.toast_ids.try_update_value(|n| {
-                *n += 1;
-                *n
-            }) else {
-                return;
-            };
-            self.toasts.update(|v| {
-                v.push(Toast { id, tone, text });
-                if v.len() > TOASTS {
-                    v.remove(0);
-                }
-            });
-            let toasts = self.toasts;
-            set_timeout(
-                move || {
-                    let _ = toasts.try_update(|v| v.retain(|t| t.id != id));
-                },
-                Duration::from_millis(TOAST_MS),
-            );
+            self.toast(tone, text);
         }
         if let Some(h) = out.hud
             && self.hud.try_with_untracked(|v| *v != h).unwrap_or(false)
         {
             self.hud.set(h);
+        }
+        if let Some(line) = out.jobs {
+            if self.jobs.with_untracked(|was| *was != line) {
+                self.jobs.set(line);
+            }
+            self.rev.update(|r| *r = r.wrapping_add(1));
+            self.retip();
+        }
+    }
+
+    /// Builds the tip of a job or a CPU anew: it says how long, and who has the CPU.
+    fn retip(self) {
+        if !self.hover.with_untracked(|tip| tip.as_ref().is_some_and(|tip| matches!(tip.sel, Sel::Cpus | Sel::Job(_)))) {
+            return;
+        }
+        let tip = self.st.try_with_value(|l| l.hover).flatten().and_then(|a| self.pick(a));
+        if self.hover.with_untracked(|was| *was != tip) {
+            self.hover.set(tip);
+        }
+    }
+
+    /// The times of the jobs that are named go on with the playback clock.
+    fn tell(self, t: f64) {
+        let picked = self.picked.with_untracked(|sel| matches!(sel, Some(Sel::Job(_))));
+        let hovered = self.hover.with_untracked(|tip| tip.as_ref().is_some_and(|tip| matches!(tip.sel, Sel::Job(_))));
+        if (picked || hovered) && self.st.try_update_value(|l| l.tells(t)) == Some(true) {
+            if picked {
+                self.rev.update(|r| *r = r.wrapping_add(1));
+            }
+            self.retip();
+        }
+    }
+
+    fn toast(self, tone: &'static str, text: String) {
+        let Some(id) = self.toast_ids.try_update_value(|n| {
+            *n += 1;
+            *n
+        }) else {
+            return;
+        };
+        self.toasts.update(|v| {
+            v.push(Toast { id, tone, text });
+            if v.len() > TOASTS {
+                v.remove(0);
+            }
+        });
+        let toasts = self.toasts;
+        set_timeout(
+            move || {
+                let _ = toasts.try_update(|v| v.retain(|t| t.id != id));
+            },
+            Duration::from_millis(TOAST_MS),
+        );
+    }
+
+    /// The board has news of this machine's jobs.
+    fn take_jobs(self, machine: Option<Arc<Machine>>) {
+        let (b, Some(f)) = (board(), self.filter.try_get_untracked()) else { return };
+        let news = self.st.try_update_value(|l| {
+            let out = b.record.with_value(|record| l.take_jobs(machine, record, |job| b.slot(job), f));
+            (out, tally::peak(&l.times), l.hours())
+        });
+        let Some((out, peak, hist)) = news else { return };
+        self.show(out);
+        self.pulse.update(|p| p.1 = peak);
+        if hist.0 > 0.0 {
+            self.hist.set(hist);
         }
     }
 
@@ -850,8 +1160,7 @@ impl Ui {
         let still = self.still;
         let Some(Some((out, peak, hist))) = self.st.try_update_value(|l| {
             let out = l.take(text, full, f, still)?;
-            let start = l.start();
-            Some((out, tally::peak(&l.model.events), (start, tally::hours(&l.model.events, start))))
+            Some((out, tally::peak(&l.times), l.hours()))
         }) else {
             return;
         };
@@ -992,6 +1301,7 @@ impl Ui {
         let Some((out, now)) = self.st.try_update_value(|l| l.frame(t, f)) else { return };
         self.show(out);
         self.publish(now);
+        self.tell(t);
         self.schedule();
     }
 
@@ -1037,8 +1347,12 @@ impl Ui {
                 detail(l, ls, &sel).map(|d| (sel, d))
             })
         })??;
+        let title = match a {
+            Anchor::Seat(i) => self.st.try_with_value(|l| l.scene.ring.seats.get(i as usize).map(local::seat)).flatten()?,
+            _ => det.title,
+        };
         let lines = det.facts.into_iter().take(2).map(|(k, v)| format!("{k}: {v}")).collect();
-        Some(Pick { sel, title: det.title, lines })
+        Some(Pick { sel, title, lines })
     }
 
     fn pointer_down(self, e: &web_sys::PointerEvent) {
@@ -1056,9 +1370,7 @@ impl Ui {
             .st
             .try_update_value(|l| {
                 let (px, py, dist) = l.drag?;
-                l.scene.cam.yaw += (x - px) * 0.008;
-                l.scene.cam.pitch += (y - py) * 0.008;
-                l.scene.cam.clamp();
+                l.scene.turn_by((x - px) * 0.008, (y - py) * 0.008);
                 l.drag = Some((x, y, dist + (x - px).abs() + (y - py).abs()));
                 Some(())
             })
@@ -1073,6 +1385,7 @@ impl Ui {
             self.st.update_value(|l| {
                 l.hover = a;
                 l.scene.hovered = lesson_of(a);
+                l.scene.ring.hot = job_of(a);
             });
             self.hover.set(a.and_then(|a| self.pick(a)));
         }
@@ -1088,6 +1401,7 @@ impl Ui {
         let _ = self.st.try_update_value(|l| {
             l.hover = None;
             l.scene.hovered = None;
+            l.scene.ring.hot = None;
         });
         if self.hover.with_untracked(Option::is_some) {
             self.hover.set(None);
@@ -1145,10 +1459,30 @@ impl Ui {
             l.dirty = true;
         });
         self.diving.set(on);
+        if on {
+            self.nearing.set(false);
+        }
         if !on && matches!(self.picked.get_untracked(), Some(Sel::Lesson(_))) {
             self.picked.set(out_of_dive(self.picked.get_untracked()));
         }
         self.leave();
+    }
+
+    /// To this machine's ring of CPUs, or back.
+    fn near(self, on: bool) {
+        if on && self.heads_in() {
+            self.dive(false);
+        }
+        self.st.update_value(|l| {
+            l.scene.set_near(on);
+            l.dirty = true;
+        });
+        self.nearing.set(on);
+        self.leave();
+    }
+
+    fn toggle_near(self) {
+        self.near(!self.nearing.get_untracked());
     }
 
     /// Whether the scene heads into the core: what `diving` shows.
@@ -1168,6 +1502,9 @@ impl Ui {
         if self.st.try_with_value(|l| l.scene.toggles_dive(x, y)).unwrap_or(false) {
             self.picked.set(self.before.get_value());
             self.toggle_dive();
+        } else if self.st.try_with_value(|l| matches!(l.scene.hit(x, y), Some(Anchor::Seat(_) | Anchor::Job(_)))).unwrap_or(false) {
+            self.picked.set(self.before.get_value());
+            self.toggle_near();
         } else {
             self.reset();
         }
@@ -1177,19 +1514,22 @@ impl Ui {
     /// selection; while the drawer is open it is the drawer's.
     fn escape(self) {
         let lesson = matches!(self.picked.get_untracked(), Some(Sel::Lesson(_)));
-        match Esc::of(self.d.open.get_untracked().is_some(), lesson, self.heads_in()) {
+        match Esc::of(self.d.open.get_untracked().is_some(), lesson, self.heads_in() || self.nearing.get_untracked()) {
             Esc::Drawer => {}
             Esc::Lesson | Esc::Selection => self.picked.set(None),
-            Esc::Dive => self.dive(false),
+            Esc::Dive => {
+                self.dive(false);
+                self.near(false);
+            }
         }
     }
 
     fn reset(self) {
         self.st.update_value(|l| {
-            let Camera { w, h, top, bottom, .. } = l.scene.cam;
-            l.scene.cam = Camera { w, h, top, bottom, ..Camera::default() };
+            l.scene.home();
             l.dirty = true;
         });
+        self.nearing.set(false);
     }
 
     /// Selects the next (or the previous) of the collective, its machines and its drones, in the
@@ -1197,7 +1537,7 @@ impl Ui {
     fn cycle(self, forward: bool) {
         let Some(all) = self.st.try_with_value(|l| {
             let nodes = l.scene.node_key.iter().map(|k| Sel::Node(*k));
-            std::iter::once(Sel::Core).chain(nodes).chain(l.scene.drone_session.iter().map(|s| Sel::Drone(*s))).collect::<Vec<_>>()
+            std::iter::once(Sel::Core).chain(nodes).chain(l.scene.drone_session.iter().map(|s| Sel::Drone(*s))).chain(l.jobs_on_ring()).collect::<Vec<_>>()
         }) else {
             return;
         };
@@ -1221,17 +1561,16 @@ impl Ui {
         let turned = self
             .st
             .try_update_value(|l| {
-                let c = &mut l.scene.cam;
                 match k.as_str() {
-                    "ArrowLeft" => c.yaw -= step,
-                    "ArrowRight" => c.yaw += step,
-                    "ArrowUp" => c.pitch -= step,
-                    "ArrowDown" => c.pitch += step,
-                    "+" | "=" => c.zoom *= 1.15,
-                    "-" | "_" => c.zoom /= 1.15,
+                    "ArrowLeft" => l.scene.turn_by(-step, 0.0),
+                    "ArrowRight" => l.scene.turn_by(step, 0.0),
+                    "ArrowUp" => l.scene.turn_by(0.0, -step),
+                    "ArrowDown" => l.scene.turn_by(0.0, step),
+                    "+" | "=" => l.scene.cam.zoom *= 1.15,
+                    "-" | "_" => l.scene.cam.zoom /= 1.15,
                     _ => return false,
                 }
-                c.clamp();
+                l.scene.cam.clamp();
                 l.dirty = true;
                 true
             })
@@ -1243,6 +1582,10 @@ impl Ui {
             }
             "Escape" => {
                 self.escape();
+                true
+            }
+            "r" | "R" => {
+                self.toggle_near();
                 true
             }
             "k" | "K" => {
@@ -1267,8 +1610,9 @@ impl Ui {
     /// Plays from `ms` at the chosen rate (live from the present on) and lists what was shown by then.
     fn seek(self, ms: f64, rate: f64) {
         let f = self.filter.get_untracked();
-        if let Some(ticks) = self.st.try_update_value(|l| l.seek(ms, rate, f)) {
+        if let Some((ticks, out)) = self.st.try_update_value(|l| l.seek(ms, rate, f)) {
             self.ticker.set(ticks);
+            self.show(out);
         }
     }
 
@@ -1335,11 +1679,14 @@ impl Ui {
         self.filter.update(|f| *f = f.toggle(c));
         let f = self.filter.get_untracked();
         keep(FILTER_KEY, &f.stored());
-        if let Some(ticks) = self.st.try_update_value(|l| {
-            l.pending.retain(|(p, _)| f.shows(p.kind));
-            l.recent(f)
+        if let Some((ticks, out)) = self.st.try_update_value(|l| {
+            l.pending.retain(|next| f.has(next.cat()));
+            let mut out = Out::default();
+            l.show_jobs(f, &mut out);
+            (l.recent(f), out)
         }) {
             self.ticker.set(ticks);
+            self.show(out);
         }
     }
 
@@ -1408,7 +1755,7 @@ impl Ui {
                 class="cube-canvas"
                 tabindex="0"
                 role="img"
-                aria-label=move || self.hud.with(|h| format!("{} machines, {} drones active, {} tells and asks today. Arrow keys turn, plus and minus zoom, 0 resets, ] and [ select a machine or drone, K goes into the core to its lessons and back.", h.machines, h.drones, h.tx_today))
+                aria-label=move || self.hud.with(|h| format!("{} machines, {} drones active, {} tells and asks today. Arrow keys turn, plus and minus zoom, 0 resets, ] and [ select a machine or drone, K goes into the core to its lessons and back, R to this machine's CPUs and jobs and back.", h.machines, h.drones, h.tx_today))
                 on:pointerdown=move |e| self.pointer_down(&e)
                 on:pointermove=move |e| self.pointer_move(&e)
                 on:pointerup=move |_| self.pointer_up()
@@ -1455,8 +1802,72 @@ impl Ui {
                         <span class="cube-vh">"events of every kind in the last minute of the playback clock, against the busiest minute of the last 7 days"</span>
                         <i class="cube-meter" aria-hidden="true"><i style=move || format!("width:{:.0}%", meter())></i></i>
                     </div>
+                    {self.jobs_view()}
                 </div>
             </div>
+        }
+    }
+
+    /// This machine's jobs at the clock's time, or why they are not known; nothing where none are scheduled.
+    fn jobs_view(self) -> impl IntoView {
+        let shown = Memo::new(move |_| match self.jobs.get() {
+            Line::Nothing => None,
+            Line::Known(_) => Some(Ok(())),
+            Line::Unknown(why) => Some(Err(why)),
+        });
+        move || match shown.get()? {
+            Ok(()) => Some(self.job_tiles().into_any()),
+            Err(why) => {
+                Some(view! { <div class="cube-stat cube-why" title="local jobs of this machine"><span>"local jobs"</span><em>{why}</em></div> }.into_any())
+            }
+        }
+    }
+
+    fn sums(self) -> Sums {
+        if let Line::Known(sums) = self.jobs.get() { sums } else { Sums::default() }
+    }
+
+    fn job_tile(self, label: &'static str, title: &'static str, f: fn(Sums) -> usize) -> impl IntoView {
+        view! {
+            <div class="cube-stat" title=title>
+                <b style=move || format!("--n:{}", f(self.sums())) aria-hidden="true"></b>
+                <span class="cube-vh">{move || f(self.sums())}</span>
+                <span>{label}</span>
+                <span class="cube-vh">{title}</span>
+            </div>
+        }
+    }
+
+    fn cpu_tile(self) -> impl IntoView {
+        let cpus = move || local::cpus(self.sums());
+        let of = move || format!("/{}", self.sums().of_cpu);
+        view! {
+            <div class="cube-stat" title="CPUs of this machine that Borg has reserved for jobs, of those it may give out">
+                <b class="of" style=move || format!("--n:{}", self.sums().cpu.least) aria-hidden="true"><small>{of}</small></b>
+                <span class="cube-vh">{move || cpus().said}</span>
+                <span>{move || cpus().label}</span>
+                <i class="cube-meter" aria-hidden="true"><i style=move || cpus().width()></i></i>
+            </div>
+        }
+    }
+
+    fn memory_tile(self) -> impl IntoView {
+        let mib = move || local::mib(self.sums());
+        view! {
+            <div class="cube-stat" title="memory of this machine that Borg has reserved for jobs, of what it may give out">
+                <b class="text">{move || mib().said}</b>
+                <span>{move || mib().label}</span>
+                <i class="cube-meter" aria-hidden="true"><i style=move || mib().width()></i></i>
+            </div>
+        }
+    }
+
+    fn job_tiles(self) -> impl IntoView {
+        view! {
+            {self.cpu_tile()}
+            {self.memory_tile()}
+            {self.job_tile("jobs running", "local jobs that run on this machine", |s| s.running)}
+            {self.job_tile("jobs waiting", "local jobs that wait for their share on this machine", |s| s.waiting)}
         }
     }
 
@@ -1472,6 +1883,7 @@ impl Ui {
             }
         };
         let shown = self.shown();
+        let shape = Memo::new(move |_| shown.with(|det| det.as_ref().map(Detail::shape)));
         view! {
             <div node_ref=self.mid class=move || self.mid_class()>
                 <ol class="cube-ticker" aria-live=move || if self.speed.get().is_some() { "off" } else { "polite" } aria-label="what moved, newest first">
@@ -1495,7 +1907,7 @@ impl Ui {
                         <div class=format!("cube-toast toast-{}", t.tone)>{t.text}</div>
                     </For>
                 </div>
-                {move || shown.get().map(|det| self.panel_view(det))}
+                {move || shape.get().map(|shape| self.panel_view(shape, shown))}
             </div>
         }
     }
@@ -1516,9 +1928,9 @@ impl Ui {
     }
 
     /// The selected machine, drone or the collective; it links to what it names. Built anew only
-    /// when what it shows changed (a `Memo` of the `Detail`), so the focus in it stays; a link in it
+    /// when it is made of something else (`Shape`), so the focus in it stays; a link in it
     /// that selects another hands the focus to the new panel's heading.
-    fn panel_view(self, det: Detail) -> impl IntoView {
+    fn panel_view(self, det: Shape, shown: Memo<Option<Detail>>) -> impl IntoView {
         let (picked, refocus) = (self.picked, self.refocus);
         let go = move |s: Sel| {
             refocus.set_value(true);
@@ -1531,12 +1943,13 @@ impl Ui {
             }
         });
         let label = format!("selected: {}", det.title);
+        let value = move |i: usize| shown.with(|det| det.as_ref().and_then(|det| det.facts.get(i)).map(|(_, value)| value.clone()));
         view! {
             <aside class="cube-panel" aria-label=label>
                 <button class="cube-close" on:click=move |_| picked.set(None) aria-label="close">"×"</button>
                 <h3 node_ref=head tabindex="-1">{det.title}</h3>
                 <dl>
-                    {det.facts.into_iter().map(|(k, v)| view! { <dt>{k}</dt><dd>{v}</dd> }).collect_view()}
+                    {det.facts.into_iter().enumerate().map(|(i, name)| view! { <dt>{name}</dt><dd>{move || value(i)}</dd> }).collect_view()}
                     {det.machine.map(|(k, host)| view! {
                         <dt>"Machine"</dt>
                         <dd><button class="cube-link" on:click=move |_| go(Sel::Node(k))>{host}</button></dd>
@@ -1549,6 +1962,18 @@ impl Ui {
                         }).collect_view()}
                     </ul>
                 })}
+                {(!det.jobs.is_empty()).then(|| view! {
+                    <ul class="cube-drones" aria-label="its jobs">
+                        {det.jobs.into_iter().map(|(job, name)| view! {
+                            <li><button class="cube-link" on:click=move |_| go(Sel::Job(job.clone()))>{name}</button></li>
+                        }).collect_view()}
+                    </ul>
+                })}
+                {det.job.then(|| {
+                    let b = board();
+                    let job = move || shown.with_untracked(|det| det.as_ref().and_then(|det| det.job.clone()));
+                    view! { <a class="cube-link" href="#scheduling" on:click=move |_| b.open.set(job())>"Open in Scheduling →"</a> }
+                })}
                 {det.messages.then(|| view! { <a class="cube-link" href="#messages">"Messages →"</a> })}
             </aside>
         }
@@ -1557,6 +1982,7 @@ impl Ui {
     /// The bottom: in a dive the key line, the legend chips that filter, the timeline that scrubs.
     fn deck_view(self) -> impl IntoView {
         let filter = self.filter;
+        let rings = Memo::new(move |_| matches!(self.jobs.get(), Line::Known(_)) && filter.get().has(Cat::Jobs));
         view! {
             <div class="cube-deck">
                 {move || self.diving.get().then(key_view)}
@@ -1569,13 +1995,21 @@ impl Ui {
                             on:click=move |_| self.toggle(c)
                         >{c.label()}</button>
                     }).collect_view()}
-                    <span class="lg-help">"drag to turn · scroll to zoom · double-click the core to go in or out, elsewhere to reset"</span>
+                    <span class="lg-help">"drag turns · scroll zooms · double-click goes in or out"</span>
                     <button
                         class="lg-fs lg-dive"
                         aria-pressed=move || self.diving.get().to_string()
                         on:click=move |_| self.toggle_dive()
                         title="into the core: the collective's lessons (K; Esc leaves)"
                     >"◈ knowledge"</button>
+                    {move || rings.get().then(|| view! {
+                        <button
+                            class="lg-fs"
+                            aria-pressed=move || self.nearing.get().to_string()
+                            on:click=move |_| self.toggle_near()
+                            title="to this machine's CPUs and the jobs on them (R; Esc leaves)"
+                        >"◎ CPUs"</button>
+                    })}
                     <button class="lg-fs" on:click=move |_| self.fullscreen() title="full screen (Esc leaves it)">"⛶ full screen"</button>
                 </div>
                 {self.timeline_view()}
@@ -1629,7 +2063,7 @@ impl Ui {
         }
     }
 
-    /// The hover's tip: built when what is under the pointer changes, moved by its style alone; none
+    /// The hover's tip: built when what is under the pointer changes or its time runs, moved by its style alone; none
     /// for what the panel shows (`Pick::shows`).
     fn tip_view(self) -> impl IntoView {
         let at = self.tip_at;
@@ -1762,6 +2196,13 @@ pub fn Cube() -> impl IntoView {
         }
         u.rev.update(|r| *r = r.wrapping_add(1));
     });
+    // The board has an answer about this machine's jobs.
+    let b = board();
+    follow(b, u.d, Looks::Replay);
+    Effect::new(move |_| {
+        b.recorded_at.track();
+        u.take_jobs(b.machine.get());
+    });
     // The drawer a click on the canvas opened has closed: the keys come back to the canvas.
     Effect::new(move |_| {
         if u.d.open.get().is_none()
@@ -1821,7 +2262,9 @@ pub fn Cube() -> impl IntoView {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{Anchor, Clock, Esc, Live, Opens, Pick, RATES, Sel, TIP_GAP, TIP_W, detail, item, lessons_of, of, out_of_dive, tip_left, top_share};
+    use super::{
+        Anchor, Clock, Esc, Filter, Live, Opens, Out, Pick, RATES, Record, Sel, TIP_GAP, TIP_W, detail, item, lessons_of, of, out_of_dive, tip_left, top_share,
+    };
     use crate::api::{Lesson, parse_lessons};
     use crate::volume::Item;
 
@@ -1905,6 +2348,68 @@ mod tests {
         l.hover = Some(Anchor::Core);
         assert!(!l.lessons(&[]), "a hover on the core stays");
         assert_eq!(l.hover, Some(Anchor::Core));
+    }
+
+    /// The view with the jobs of `ring.rs` as the queue has them now: job `t` on the CPUs of `cpus`.
+    fn show(l: &mut Live, cpus: u32, jobs: &[(u64, &[u32])]) {
+        let live = |(ticket, ids): &(u64, &[u32])| {
+            let share = serde_json::json!({ "cpu": ids.len(), "cpu_ids": ids, "memory_mib": 1 });
+            serde_json::json!({ "ticket": ticket, "phase": "running", "started_ms": 1000, "cpu": ids.len(), "memory_mib": 1, "reserved": share })
+        };
+        let all: Vec<u32> = jobs.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
+        let answer = serde_json::json!({
+            "now_ms": 100_000, "range": { "from_ms": 1, "to_ms": 100_000 }, "scheduling": "on",
+            "capacity": { "cpu": cpus, "cpu_ids": (0..cpus).collect::<Vec<_>>(), "memory_mib": 9 },
+            "queue": { "state": "ok", "reserved": { "cpu": all.len(), "cpu_ids": all, "memory_mib": 1 }, "jobs": jobs.iter().map(live).collect::<Vec<_>>() },
+            "history": { "state": "empty" },
+        });
+        let machine = crate::jobs::parse(&answer.to_string()).expect("an answer").0;
+        l.jobs.take(Some(std::sync::Arc::new(machine)), &Record::default(), |_| 0);
+        l.show_jobs(Filter::from_stored(""), &mut Out::default());
+    }
+
+    /// Every answer builds the ring anew, and the pointer has not moved.
+    #[test]
+    fn what_is_under_the_pointer_stays_through_an_answer() {
+        let mut l = Live::default();
+        // The ring lies round this machine.
+        (l.scene.node_me, l.scene.node_pos) = (vec![true], vec![[1.0, 0.0, 0.0]]);
+        show(&mut l, 8, &[(1, &[0, 1])]);
+        l.hover = Some(Anchor::Seat(5));
+        show(&mut l, 8, &[(1, &[0, 1])]);
+        assert_eq!(l.hover, Some(Anchor::Seat(5)), "it is still free");
+        show(&mut l, 8, &[(1, &[0, 1]), (2, &[4, 5])]);
+        assert_eq!((l.hover, l.scene.ring.hot), (Some(Anchor::Job(1)), Some(1)), "a job took it");
+        show(&mut l, 8, &[(2, &[4, 5])]);
+        assert_eq!(l.hover, Some(Anchor::Job(0)), "the same job, another index");
+        show(&mut l, 8, &[]);
+        assert_eq!((l.hover, l.scene.ring.hot), (None, None), "the job is gone");
+        l.hover = Some(Anchor::Seat(5));
+        show(&mut l, 4, &[]);
+        assert_eq!(l.hover, None, "there is no such CPU any more");
+        l.hover = Some(Anchor::Core);
+        show(&mut l, 8, &[]);
+        assert_eq!(l.hover, Some(Anchor::Core));
+    }
+
+    /// Between two events of the jobs a replay may pass hours: what is said of the job goes on.
+    #[test]
+    fn a_running_time_is_told_as_the_clock_goes_on() {
+        let mut l = Live::default();
+        show(&mut l, 8, &[(1, &[0])]);
+        let runs = |l: &Live| detail(l, &[], &Sel::Job((Some(1), None))).map(|det| (det.facts[1].clone(), det.shape()));
+        let told = |l: &mut Live, sim: f64, t: f64| {
+            l.clock.sim = sim;
+            l.tells(t)
+        };
+        assert!(told(&mut l, 61_000.0, 1.0));
+        let (before, shape) = runs(&l).expect("a job on the ring");
+        assert!(!told(&mut l, 61_900.0, 9.0), "the same second");
+        assert!(!told(&mut l, 601_000.0, 1.1), "a fast replay, too soon for the eye");
+        assert!(told(&mut l, 1_201_000.0, 1.3));
+        let (after, same) = runs(&l).expect("a job on the ring");
+        assert_eq!((before.1.as_str(), after.1.as_str()), ("1m00s", "20m00s"));
+        assert_eq!(shape, same, "the panel and the focus in it stay");
     }
 
     /// A replay runs on the real clock: at 600× ten minutes pass in each real second, however the

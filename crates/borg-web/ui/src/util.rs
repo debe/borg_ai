@@ -85,6 +85,18 @@ pub fn local_midnight(ms: f64) -> f64 {
     js_sys::Date::new_with_year_month_day(d.get_full_year(), d.get_month() as i32, d.get_date() as i32).get_time()
 }
 
+/// The viewer's local midnight that starts a calendar day, given by its number.
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, reason = "a year, a month (0 to 11) and a day of the month (1 to 31)")]
+pub fn day_start(n: i64) -> f64 {
+    let (y, m, d) = civil(n);
+    js_sys::Date::new_with_year_month_day(y as u32, (m - 1) as i32, d as i32).get_time()
+}
+
+/// What to add to a Unix time for the viewer's local one, ms: the zone's at that time.
+pub fn zone_ms(ms: f64) -> f64 {
+    -local_date(ms).get_timezone_offset() * 60_000.0
+}
+
 /// "Mon": the local weekday of a time in ms.
 pub fn weekday(ms: f64) -> &'static str {
     WEEKDAYS[local_date(ms).get_day() as usize % 7]
@@ -123,6 +135,15 @@ pub fn day_label(ms: f64) -> String {
         return "Yesterday".into();
     }
     format!("{}, {} {}", WEEKDAYS[d.get_day() as usize % 7], MONTHS[d.get_month() as usize % 12], d.get_date())
+}
+
+/// "14:32" today, else with its day: "Yesterday 14:32", "Mon, Oct 12 14:32".
+pub fn moment(ms: f64) -> String {
+    dated(&day_label(ms), &clock(ms))
+}
+
+fn dated(day: &str, time: &str) -> String {
+    if day == "Today" { time.to_owned() } else { format!("{day} {time}") }
 }
 
 /// A stable avatar colour for a key: `palette` of its FNV-1a 64-bit hash.
@@ -284,6 +305,11 @@ pub fn palette(i: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_of_another_day_names_the_day() {
+        assert_eq!([dated("Today", "14:32"), dated("Mon, Oct 12", "14:32")], ["14:32", "Mon, Oct 12 14:32"]);
+    }
 
     /// A sender from another node comes with its machine: the initials are the name's, never "on".
     #[test]

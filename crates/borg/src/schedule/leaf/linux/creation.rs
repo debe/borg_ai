@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Read as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::fs::MetadataExt as _;
 
-use super::{Leaf, LeafId, Process, delegation, fd, path, refused};
+use super::{Leaf, LeafId, Process, delegation, fd, path, refused, sweep};
 
 pub(in crate::schedule) struct Creation {
     pub(in crate::schedule) sibling: bool,
@@ -19,14 +19,17 @@ pub(in crate::schedule) struct Creation {
 }
 
 impl Creation {
-    /// Without recovery evidence, skip leaf creation and keep static placement.
-    pub(in crate::schedule) fn watch(ticket: u64) -> Option<Self> {
-        let mut parent = path::creation_parent().ok()?;
+    /// Without recovery evidence, skip leaf creation and keep static placement. The helper is in the group of `beside`,
+    /// zero for this process.
+    pub(in crate::schedule) fn watch(ticket: u64, beside: u32) -> Option<Self> {
+        let mut parent = path::creation_parent(beside).ok()?;
         let sibling = parent.nested || parent.origin.as_ref().is_some_and(delegation::clear);
         if !sibling {
             parent.descend().ok()?;
         }
         fd::writer(&parent.dir, c"cgroup.procs").ok()?;
+        // Housekeeping: what cannot be removed now is there for the next launch, and holds nothing.
+        let _ = sweep::sweep(&parent.dir);
         let name = path::name(Process::current().ok()?, ticket).ok()?;
         let events = watch(&parent.dir)?;
         if !fd::directory(&parent.dir, &name).is_err_and(|e| e.kind() == ErrorKind::NotFound) {

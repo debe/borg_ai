@@ -45,6 +45,8 @@ Tell the user what Borg does with their data before they choose:
 
 - It reads the prompts, corrections, tool calls and results of the connected agents, and stores what it
   learns in `~/.local/share/borg` on this machine.
+- With scheduling, it keeps a record of each queued job in `~/.local/state/borg` on this machine for about 30
+  days: the repository's name, session, label and program. That includes repos where Borg is otherwise off.
 - For learning, and for checks after a turn, it sends the correction or the turn to the model provider of
   the user's own agent CLI. That costs the user tokens; Borg sets no spending limit.
 - Nothing goes to teammates unless the user sets up a team.
@@ -52,9 +54,10 @@ Tell the user what Borg does with their data before they choose:
 
 Then ask:
 
-1. **Which folders with repositories may Borg use?** Never guess them. In every other repo Borg stays off.
-2. **Which features?** `messaging` and `learning` are the usual choice. `scheduling`, which queues heavy
-   commands such as builds, is optional.
+1. **Which folders with repositories may Borg use?** Never guess them. In every other repo Borg's hooks do nothing.
+2. **Which features?** All three are on by default: `messaging`, `learning` and `scheduling`, which queues
+   heavy commands such as builds. Name the chosen ones in `--features`, or `none`, also when it is all three:
+   without the flag, Borg keeps a choice saved earlier. `borg evolution` shows that one.
 3. **Which agents?** By default Borg connects every supported one it finds: Claude Code, opencode, omp,
    Codex CLI and Antigravity. For fewer, add `--harness` with their names, such as `claude,opencode`.
 
@@ -63,7 +66,7 @@ Then ask:
 Put the answers into this command, show it, and run it after a yes:
 
 ```sh
-borg setup --yes --private ~/code --features messaging,learning
+borg setup --yes --private ~/code --features messaging,learning,scheduling
 ```
 
 It adds Borg's hooks and its `borg` skill to each agent's user configuration, keeps a backup of every file it
@@ -88,4 +91,6 @@ borg service remove
 borg uninstall all --apply
 ```
 
-The programs and the data in `~/.local/share/borg` and `~/.config/borg` stay until the user deletes them.
+The programs stay until the user deletes them, and so does the data: `~/.local/share/borg` (lessons and
+messages), `~/.config/borg` (settings) and `~/.local/state/borg` (finished jobs, with repository names and
+session ids).

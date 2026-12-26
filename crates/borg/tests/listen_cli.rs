@@ -407,7 +407,7 @@ fn the_stream_says_each_message_once_on_one_json_line() {
         send_as(&root, &work, from, "tell", "s-oc", text);
         // A note (a rebuilt borg followed in place) is no wake.
         let line = std::iter::repeat_with(|| serde_json::from_str::<Value>(&w.line()).unwrap()).find(|l| l.get("note").is_none()).unwrap();
-        assert_eq!(line["policy_sha256"], "missing", "the absent policy authorizes the legacy default");
+        assert_eq!(line["policy_sha256"], "missing", "the absent policy authorizes the default");
         let t = line["wake"].as_str().unwrap_or_else(|| panic!("{line}")).to_string();
         assert!(t.starts_with("[borg listen] 1 message from other sessions waits for you (") && !t.contains("note"), "1 each, never the text: {t}");
         wakes.push(t);

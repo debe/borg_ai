@@ -1,3 +1,4 @@
+use crate::schedule::seat::Seat;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -171,7 +172,7 @@ fn launch_falls_back_before_changing_controls_if_the_origin_defaults_have_change
     fixture.set("cgroup.procs", "");
     fixture.leaf.origin = Some(File::open(origin).unwrap());
     let (grant, _) = memory_change();
-    assert_eq!(fixture.leaf.place(child, &grant).unwrap(), None);
+    assert_eq!(fixture.leaf.place(child, &grant, true).unwrap(), None);
     assert_eq!(fixture.actual_high(), "max\n");
     assert_eq!(fs::read_to_string(fixture.dir.join("cgroup.procs")).unwrap(), "");
 }
@@ -192,7 +193,7 @@ fn matching_visible_settings_cannot_authorize_a_move_when_policy_is_unknown() {
     let grant = Grant { base: current, current, cpu_ids: ids, base_ids: ids, ..Grant::default() };
     assert!(fixture.leaf.pristine_sibling().unwrap().is_some());
     // A regular directory cannot supply a positive kernel policy readback.
-    assert_eq!(fixture.leaf.place(child, &grant).unwrap(), None);
+    assert_eq!(fixture.leaf.place(child, &grant, true).unwrap(), None);
     assert_eq!(fs::read_to_string(fixture.dir.join("cgroup.procs")).unwrap(), "");
 }
 
@@ -257,12 +258,21 @@ fn sibling_controls_cannot_widen_even_a_matching_pristine_policy() {
 }
 
 #[test]
+fn a_reservation_below_the_request_is_no_limit() {
+    let fixture = Fixture::new();
+    fixture.set("memory.high", "max\n");
+    let (grant, _) = memory_change();
+    assert_eq!(fixture.leaf.initialize_controls(&grant, false).unwrap(), (false, false));
+    assert_eq!(fixture.actual_high(), "max\n");
+}
+
+#[test]
 fn io_only_accounting_remains_usable_without_cpu_or_memory_controls() {
     let fixture = Fixture::new();
     fixture.set("io.pressure", "some avg10=0.00 total=75000\nfull avg10=0.00 total=0\n");
     let (grant, _) = memory_change();
     assert!(fixture.leaf.usable());
-    assert_eq!(fixture.leaf.initialize_controls(&grant).unwrap(), (false, false));
+    assert_eq!(fixture.leaf.initialize_controls(&grant, true).unwrap(), (false, false));
     let mut buffer = String::from("stale sample");
     assert!(fixture.leaf.read("io.stat", &mut buffer).is_err());
     assert!(buffer.is_empty());
@@ -355,7 +365,7 @@ fn a_draining_descendants_fallback_mask_blocks_competing_grants_until_restored()
             Ok((grant, true))
         })
         .unwrap();
-    let lease = Lease::new(&store, process, 1);
+    let lease = Lease::new(&store, Seat::new(1, process, None, None));
     let mut controller = Controller::new(&grant);
     reconcile::draining(&lease, false).unwrap();
     fixture.set("cgroup.events", "populated 1\n");
@@ -447,7 +457,7 @@ fn memory_drift_during_drain_blocks_an_otherwise_affordable_launch_and_growth() 
             Ok((grant, true))
         })
         .unwrap();
-    let lease = Lease::new(&state, owner, 1);
+    let lease = Lease::new(&state, Seat::new(1, owner, None, None));
     reconcile::draining(&lease, false).unwrap();
     let mut controller = Controller::new(&grant);
     fixture.set("cgroup.events", "populated 1");
@@ -759,4 +769,82 @@ fn a_finished_peer_whose_group_is_gone_covers_its_charge() {
     assert!(!holds(&row), "a live job without its group is adrift");
     row.child = Some(Process { birth: me.birth ^ 1, ..me });
     assert!(holds(&row));
+}
+
+/// A job may sort its workers into groups of its own.
+#[test]
+fn the_processes_of_a_job_are_those_of_all_its_groups() {
+    let fixture = Fixture::new();
+    fixture.set("cgroup.procs", "11\n12\n");
+    for (group, pids) in [("a", "13\n"), ("a/deep", "14\n15\n"), ("b", "")] {
+        fs::create_dir(fixture.dir.join(group)).unwrap();
+        fs::write(fixture.dir.join(group).join("cgroup.procs"), pids).unwrap();
+    }
+    fs::create_dir(fixture.dir.join("gone")).unwrap();
+    let mut seen = Vec::new();
+    members::each(&fixture.leaf.dir, &mut String::new(), |pid| seen.push(pid)).unwrap();
+    seen.sort_unstable();
+    assert_eq!(seen, [11, 12, 13, 14, 15]);
+}
+
+#[test]
+fn resident_memory_counts_every_process_and_one_that_is_gone_as_nothing() {
+    let fixture = Fixture::new();
+    let me = std::process::id();
+    let statm = fs::read_to_string("/proc/self/statm").unwrap();
+    let pages: u64 = statm.split(' ').nth(1).unwrap().parse().unwrap();
+    fixture.set("cgroup.procs", &format!("{me}\n"));
+    let one = fixture.leaf.resident_bytes().unwrap();
+    assert!(one >= pages * 4096 / 2, "{one} bytes, {pages} pages");
+    fixture.set("cgroup.procs", &format!("{me}\n{me}\n4194305\n"));
+    assert!(fixture.leaf.resident_bytes().unwrap() > one * 3 / 2, "no process can have the last number");
+    fixture.set("cgroup.procs", "4194305\n");
+    assert_eq!(fixture.leaf.resident_bytes(), None, "nobody left is not a job without memory");
+    fixture.set("memory.current", "4096\n");
+    fixture.set("cpu.stat", "usage_usec 1500\nuser_usec 1000\n");
+    assert_eq!((fixture.leaf.memory_bytes(), fixture.leaf.cpu_used_us()), (Some(4096), Some(1500)));
+}
+
+/// Its mask cannot be read and it is in no group any more, as with one that escaped. But it did not.
+#[test]
+fn a_child_that_has_just_ended_did_not_escape() {
+    let fixture = Fixture::new();
+    let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let process = identity(child.id());
+    let grant = Grant { backend: Backend::Affinity, cpu_ids: platform::affinity(process.pid).unwrap(), ..Grant::default() };
+    assert_eq!(running(None, process, &grant), Coverage::Exact);
+    assert_eq!(placement(Some(&fixture.leaf), process, &grant), Coverage::Escaped);
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert_eq!(running(None, process, &grant), Coverage::Ended);
+    let elsewhere = Grant { backend: Backend::Cgroup, ..grant };
+    assert_eq!(placement(Some(&fixture.leaf), process, &elsewhere), Coverage::Ended);
+}
+
+#[test]
+fn every_thread_and_process_of_a_job_gets_its_cpus_and_no_others() {
+    let f = Fixture::new();
+    let allowed = platform::affinity(0).unwrap();
+    let Some(first) = allowed.iter().next() else { panic!("no CPU") };
+    let one: CpuSet = [first].into_iter().collect();
+    let mut child = Command::new("sh").args(["-c", "sleep 60 & echo $!; read x; kill $!"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+    let below: u32 = line.trim().parse().unwrap();
+    // One of them is gone already.
+    let mut ended = Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    f.set("cgroup.procs", &format!("{}\n{below}\n{}\n", child.id(), ended.id()));
+    let got = f.leaf.confine(&one);
+    let masks = [child.id(), below].map(|pid| platform::affinity(pid).unwrap());
+    f.set("cgroup.procs", &format!("{}\n{below}\n", child.id()));
+    let settled = f.leaf.confine(&allowed);
+    let back = [child.id(), below].map(|pid| platform::affinity(pid).unwrap());
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    assert_eq!(masks, [one, one]);
+    // A process that is listed and never there may have left others, so it is not taken for done.
+    assert!(got.is_err());
+    settled.unwrap();
+    assert_eq!(back, [allowed, allowed]);
 }

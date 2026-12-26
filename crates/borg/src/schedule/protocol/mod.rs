@@ -4,10 +4,15 @@
 mod admission;
 mod change;
 mod control;
+mod ending;
 mod explore;
 mod feedback;
+mod late;
 mod launch;
+mod lend;
 mod lifetime;
+mod place;
+mod sizing;
 #[cfg(test)]
 mod tests;
 
@@ -35,10 +40,15 @@ use super::store::invalid;
 pub(super) use admission::{Admit, Fact, Skip, Turn, turn};
 pub(super) use change::{Claim, Decision, Evidence, Write, certify, issue};
 pub(super) use control::{Choice, Wants, control};
+pub(super) use ending::{Over, Push, ending};
 pub(super) use explore::{Due, Known, Width, explore};
 pub(super) use feedback::{Ended, feedback};
+pub(super) use late::arrived;
 pub(super) use launch::{Go, Ready, launch};
+pub(super) use lend::{Idle, lend, promote};
 pub(super) use lifetime::recover;
+pub(super) use place::{Found, Residence, residence};
+pub(super) use sizing::{Need, Sizing, Spent, size};
 
 type Name = &'static str;
 type Marks = &'static [Name];
@@ -53,9 +63,13 @@ pub(super) fn prepare() {
     admission::prepare();
     change::prepare();
     control::prepare();
+    ending::prepare();
     explore::prepare();
     launch::prepare();
+    lend::prepare();
     lifetime::prepare();
+    place::prepare();
+    // sizing.rs and late.rs decide without the queue lock, so their nets are compiled by the run that needs them.
 }
 
 #[derive(Default)]

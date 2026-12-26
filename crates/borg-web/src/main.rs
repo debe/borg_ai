@@ -73,7 +73,7 @@ async fn serve() {
     };
     println!("borg web: http://{addr}/  ({} collectives, showing {first}; Ctrl-C or SIGTERM stops)", minds.len());
     let (stopping, stop) = tokio::sync::watch::channel(false);
-    let app = Arc::new(App { minds, first, cwd: dir, stop, ranking: Default::default() });
+    let app = Arc::new(App { minds, first, cwd: dir, stop, ranking: Default::default(), schedule: Default::default() });
     // Ctrl-C, systemd's SIGINT, or launchd's SIGTERM (borg's services, service.rs): a graceful stop.
     let stop = async move {
         let term = async {

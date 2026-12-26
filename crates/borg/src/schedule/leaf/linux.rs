@@ -5,8 +5,11 @@ mod controls;
 mod creation;
 mod delegation;
 mod fd;
+mod members;
 mod nest;
 mod path;
+mod scope;
+mod sweep;
 
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -21,6 +24,11 @@ use crate::schedule::{Backend, Counters, CpuSet, Grant, LeafId, Pending, Process
 pub(in crate::schedule) use self::creation::Creation;
 use self::delegation::refused;
 pub(in crate::schedule) use self::nest::Nest;
+pub(in crate::schedule) use self::scope::{Manager, Pace, Scope};
+
+/// Guard: a second pass finds what the first one missed; a job that still has other processes after this many
+/// starts them faster than borg looks.
+const PASSES: u32 = 8;
 
 pub(in crate::schedule) struct Leaf {
     dir: File,
@@ -43,7 +51,7 @@ impl Leaf {
             return Err(refused("cgroup creation requires the live queue owner"));
         }
         let name = path::name(owner, ticket)?;
-        let mut parent = path::creation_parent()?;
+        let mut parent = path::creation_parent(0)?;
         if !sibling {
             parent.descend()?;
         } else if parent.origin.is_none() {
@@ -56,9 +64,10 @@ impl Leaf {
     }
 
     /// Claim only the fresh identity offered by our own launch pipe. A persisted row cannot
-    /// authorize control. The supervisor and gated child must still see the same parent.
-    pub(in crate::schedule) fn claim(owner: Process, ticket: u64, id: LeafId) -> io::Result<Self> {
-        let mut parent = path::creation_parent()?;
+    /// authorize control. The supervisor and gated child must still see the same parent: the group of `beside`,
+    /// zero for this process.
+    pub(in crate::schedule) fn claim(owner: Process, ticket: u64, id: LeafId, beside: u32) -> io::Result<Self> {
+        let mut parent = path::creation_parent(beside)?;
         if parent.id.parents != id.parents {
             parent.descend()?;
         }
@@ -185,14 +194,15 @@ impl Leaf {
 
     /// `None` proves the child remains in the inherited group and can use static placement.
     /// An error may mean it moved: close the gate and keep the leaf charged while draining.
-    pub(in crate::schedule) fn place(&mut self, child: Process, grant: &Grant) -> io::Result<Option<Backend>> {
+    /// Without `soft_limit` the memory of the grant is only reserved: nothing throttles the job at it.
+    pub(in crate::schedule) fn place(&mut self, child: Process, grant: &Grant, soft_limit: bool) -> io::Result<Option<Backend>> {
         self.validate_placement(child, grant)?;
         let Ok(policy) = self.pristine_sibling() else {
             self.verify_fallback(child)?;
             return Ok(None);
         };
         let Some(inherited) = placement_affinity(child.pid, &grant.cpu_ids)? else { return Ok(None) };
-        let Some(enabled) = self.enter(child, grant, policy)? else { return Ok(None) };
+        let Some(enabled) = self.enter(child, (grant, soft_limit), policy)? else { return Ok(None) };
         let backend = placed_backend(child.pid, &grant.cpu_ids, &inherited, enabled)?;
         if running(Some(self), child, &Grant { backend, ..*grant }) != Coverage::Exact || !self.launch_authorized() {
             return Err(refused("kernel did not confirm initial cgroup placement"));
@@ -200,23 +210,48 @@ impl Leaf {
         Ok(Some(backend))
     }
 
+    /// Places the child of a borrower: with no CPU of its own it keeps the mask it was born with. An error may mean that it
+    /// moved.
+    pub(in crate::schedule) fn lodge(&self, child: Process) -> io::Result<()> {
+        self.validate_source(child)?;
+        let entered = self.move_child(child, &fd::writer(&self.dir, c"cgroup.procs")?, None)?;
+        if entered && self.member(child) { Ok(()) } else { Err(refused("gated child did not enter the owned cgroup")) }
+    }
+
+    /// Gives every process of the job the CPUs `ids` and no others. One that starts meanwhile inherits them, or is
+    /// found by the next pass.
+    pub(in crate::schedule) fn confine(&self, ids: &CpuSet) -> io::Result<()> {
+        for _ in 0..PASSES {
+            let mut settled = Ok(true);
+            members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| {
+                if let Ok(so_far) = settled {
+                    settled = members::confine(pid, ids).map(|held| so_far && held);
+                }
+            })?;
+            if settled? {
+                return Ok(());
+            }
+        }
+        Err(refused("the job starts processes faster than they can be placed"))
+    }
+
     fn validate_placement(&self, child: Process, grant: &Grant) -> io::Result<()> {
-        if !self.writable
-            || grant.cpu_ids.is_empty()
-            || grant.cpu_ids.len() != grant.current.cpu
-            || !self.in_source(child)
-            || !self.empty()
-            || !self.linked()
-            || !owned_child(child)
-        {
+        if grant.cpu_ids.is_empty() || grant.cpu_ids.len() != grant.current.cpu {
+            return Err(refused("initial cgroup placement is no longer verifiable"));
+        }
+        self.validate_source(child)
+    }
+
+    fn validate_source(&self, child: Process) -> io::Result<()> {
+        if !self.writable || !self.in_source(child) || !self.empty() || !self.linked() || !owned_child(child) {
             return Err(refused("initial cgroup placement is no longer verifiable"));
         }
         Ok(())
     }
 
-    fn enter(&mut self, child: Process, grant: &Grant, mut policy: Option<delegation::Policy>) -> io::Result<Option<(bool, bool)>> {
+    fn enter(&mut self, child: Process, (grant, soft_limit): (&Grant, bool), mut policy: Option<delegation::Policy>) -> io::Result<Option<(bool, bool)>> {
         let Some(mover) = delegation::writer(&self.dir, c"cgroup.procs")? else { return Ok(None) };
-        let enabled = self.initialize_controls(grant)?;
+        let enabled = self.initialize_controls(grant, soft_limit)?;
         if let Some(policy) = &mut policy {
             let cpus = enabled.0.then_some(&grant.cpu_ids);
             let high = enabled.1.then(|| controls::memory_bytes(grant.current.memory_mib)).transpose()?;
@@ -235,10 +270,10 @@ impl Leaf {
         Ok(Some(enabled))
     }
 
-    fn initialize_controls(&self, grant: &Grant) -> io::Result<(bool, bool)> {
+    fn initialize_controls(&self, grant: &Grant, soft_limit: bool) -> io::Result<(bool, bool)> {
         let mut buffer = self.buffer.borrow_mut();
         let cpuset = controls::initial_cpus(&self.dir, &grant.cpu_ids, &mut buffer)?;
-        let memory = controls::initial_memory(&self.dir, grant.current.memory_mib, &mut buffer)?;
+        let memory = soft_limit && controls::initial_memory(&self.dir, grant.current.memory_mib, &mut buffer)?;
         Ok((cpuset, memory))
     }
 
@@ -443,6 +478,45 @@ impl Leaf {
         Ok(())
     }
 
+    /// Sends `signal` to every process of the job outside the process group `group`.
+    pub(in crate::schedule) fn ask(&self, group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+        members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| members::ask(&self.dir, pid, group, signal))
+    }
+
+    /// The resident memory of all the job's processes together, or None if they cannot all be seen.
+    pub(in crate::schedule) fn resident_bytes(&self) -> Option<u64> {
+        let mut sum = Some(0_u64);
+        members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| sum = sum.and_then(|sum| sum.checked_add(members::resident_bytes(pid)?))).ok()?;
+        sum.filter(|&bytes| bytes > 0)
+    }
+
+    /// Whether one of the job's processes lets a daemon outside do its work. A short one may be missed.
+    pub(in crate::schedule) fn runs_client(&self) -> bool {
+        let mut found = false;
+        // What cannot be listed is no client that was seen.
+        let _ = members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| found = found || members::is_client(pid));
+        found
+    }
+
+    /// The CPU time the job has used so far, in microseconds. Every cgroup counts it.
+    pub(in crate::schedule) fn cpu_used_us(&self) -> Option<u64> {
+        let mut buffer = self.buffer.borrow_mut();
+        fd::read(&self.dir, c"cpu.stat", &mut buffer).ok()?;
+        controls::field(&buffer, "usage_usec")
+    }
+
+    /// The CPU time the job has used, and the time some process of it waited for a CPU, in microseconds.
+    pub(in crate::schedule) fn strain(&self) -> Option<(u64, u64)> {
+        let used = self.cpu_used_us()?;
+        Some((used, controls::pressure(&self.dir, c"cpu.pressure", &mut self.buffer.borrow_mut())?))
+    }
+
+    /// The memory the job uses now, as the kernel or else its processes count it.
+    pub(in crate::schedule) fn memory_bytes(&self) -> Option<u64> {
+        let counted = controls::scalar(&self.dir, c"memory.current", &mut self.buffer.borrow_mut());
+        counted.or_else(|| self.resident_bytes())
+    }
+
     fn linked(&self) -> bool {
         path::verify(&self.parent, &self.name, &self.id).is_ok()
     }
@@ -471,7 +545,8 @@ fn affinity(child: Process, grant: &Grant) -> Coverage {
     match platform::affinity(child.pid) {
         Ok(actual) if grant.cpu_ids.covers(&actual) => Coverage::Exact,
         Ok(_) => Coverage::Escaped,
-        Err(_) => Coverage::Drift,
+        Err(_) if child.alive() => Coverage::Drift,
+        Err(_) => Coverage::Ended,
     }
 }
 
@@ -485,7 +560,7 @@ pub(super) fn placement(leaf: Option<&Leaf>, child: Process, grant: &Grant) -> C
     {
         // A concurrent exit is not proof of an escape. A live task outside the owned
         // hierarchy could already have forked workers there, even if it returns later.
-        return if child.alive() { Coverage::Escaped } else { Coverage::Drift };
+        return if child.alive() { Coverage::Escaped } else { Coverage::Ended };
     }
     mask
 }

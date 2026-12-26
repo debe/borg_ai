@@ -1,16 +1,27 @@
 //! Admission changes belong to the winning process. No process can spend its neighbour's turn,
 //! and a job keeps its original request until it is either granted or removed.
 
+use std::cell::Cell;
 use std::io;
 use std::num::NonZeroU64;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::cadence::Slot;
+use super::claims::Claim;
+use super::journal::Trail;
+use super::lend::{self, Lender, Loan};
 use super::model::{self, Profile};
-use super::protocol::Fact;
+use super::protocol::{self, Fact};
 use super::queue::{self, Selection};
-use super::store::{Event, Queue, Stamp, Store, Wait, invalid};
-use super::{Capacity, Demand, Forecast, Grant, Hints, Limits, Phase, Process, Row, Stability, Strategy, history, leaf, platform, report, run};
+use super::seat::Seat;
+use super::sizing::{self, Ask, Size};
+use super::store::{Event, Locked, Queue, Stamp, Store, Wait, invalid};
+use crate::evolution::Guard;
+
+use super::{
+    Backend, Capacity, CpuSet, Demand, Forecast, Grant, Hints, Lend, Limits, Phase, Process, Row, Stability, Strategy, history, leaf, platform, report, run,
+};
 
 #[derive(Debug)]
 pub(super) struct Award {
@@ -19,42 +30,61 @@ pub(super) struct Award {
     pub shared_cpu: u32,
     pub policy: Strategy,
     pub stability: Stability,
+    /// Whether its memory may be a limit. Not if it is less than the job would have without sizing.
+    pub soft_limit: bool,
+    /// It starts on idle CPUs of others, without one of its own.
+    pub loan: Option<Loan>,
 }
 
 pub(super) struct Lease<'a> {
     pub store: &'a Store,
-    pub owner: Process,
-    pub ticket: u64,
+    seat: Seat,
+    /// None in tests that make a job without a queue.
+    line: Option<Line<'a>>,
     /// A waiting row holds nothing and expires on its own.
-    granted: bool,
-    released: bool,
+    granted: Cell<bool>,
+    released: Cell<bool>,
+    /// Where the time of a confirmed release is noted, on whatever way out of the run.
+    freed: Option<&'a OnceLock<u64>>,
+}
+
+/// What a job waits with, each time it waits.
+struct Line<'a> {
+    ask: Ask<'a>,
+    size: Size,
+    until: u64,
+    /// The machine when it queued.
+    total: Demand,
 }
 
 pub(super) struct Request<'a> {
     pub key: &'a str,
+    pub kind: Option<&'a str>,
     pub hints: Hints,
     pub label: Option<&'a str>,
     pub deadline: u64,
+    /// Whether it may start on idle CPUs of others.
+    pub may_borrow: bool,
 }
 
 struct Offer {
     ticket: u64,
-    demand: Demand,
+    size: Size,
     slot: Slot,
 }
 
 struct Queued {
     ticket: u64,
-    demand: Demand,
+    claim: Option<Claim>,
+    row: Row,
+    size: Size,
     total: Demand,
     generation: Option<NonZeroU64>,
 }
 
-impl Queued {
-    fn qualify(&self, award: &mut Award, hints: Hints) {
-        if self.total != award.capacity.total() {
-            award.stability = if spends_slot(hints) { Stability::CapacityChanged } else { Stability::Uncertain };
-        }
+fn qualify(award: &mut Award, total: Demand, hints: Hints) {
+    if total != award.capacity.total() {
+        award.stability = if spends_slot(hints) { Stability::CapacityChanged } else { Stability::Uncertain };
     }
 }
 
@@ -63,6 +93,12 @@ struct Pass {
     award: Option<Award>,
     dirty: bool,
     held: bool,
+    /// It could start as a borrower if it had a scope.
+    lendable: bool,
+    /// It no longer asks for idle CPUs: it would leave a limit that borg runs under by now.
+    barred: bool,
+    /// A job whose row is missing since the queue was lost.
+    absent: Option<u64>,
 }
 
 pub(super) fn deadline(seconds: u64) -> io::Result<u64> {
@@ -151,47 +187,61 @@ fn require_fit(request: Demand, capacity: Capacity) -> io::Result<()> {
     )))
 }
 
+/// The claim comes before anybody can read of the ticket or of its grant.
+fn claimed(store: &Store, q: &mut Queue, ticket: u64, granted: bool) -> io::Result<Option<Claim>> {
+    let claim = q.claim(store, ticket)?;
+    if let Some(claim) = claim.as_ref().filter(|_| granted) {
+        claim.granted()?;
+    }
+    Ok(claim)
+}
+
 impl Request<'_> {
-    fn submit(&self, profile: &Profile, q: &mut Queue, owner: Process) -> io::Result<(Option<(Queued, Pass)>, bool)> {
+    fn submit(&self, store: &Store, (profile, size): (&Profile, &Size), q: &mut Queue, owner: Process) -> io::Result<(Option<(Queued, Pass)>, bool)> {
         let poll = Poll::begin()?;
         remaining(self.deadline)?;
-        let offer = self.enqueue(profile, q, owner, &poll.own)?;
-        let pass = admit(q, offer.ticket, owner, &poll)?;
+        let offer = self.enqueue(profile, size, q, owner, &poll.own)?;
+        let pass = admit(q, (offer.ticket, owner), &poll, &offer.size, None)?;
         if pass.award.is_none() && self.deadline == 0 {
             // A refused observer may be the only process to have seen an escape. Commit
             // its evidence without spending a ticket, a bypass or a comparison slot.
             q.withdraw(offer.ticket)?;
             return Ok((None, pass.dirty));
         }
-        let queued = self.reserve(q, &offer, poll.own.capacity)?;
+        let claim = claimed(store, q, offer.ticket, pass.award.is_some())?;
+        let queued = Queued { claim, ..self.reserve(q, &offer, poll.own.capacity)? };
         Ok((Some((queued, pass)), true))
     }
 
     fn reserve(&self, q: &mut Queue, offer: &Offer, capacity: Capacity) -> io::Result<Queued> {
-        let &Offer { ticket, demand, slot } = offer;
+        let &Offer { ticket, size, slot } = offer;
         let generation = if spends_slot(self.hints) { q.cadence.reserve(self.key, capacity, slot, ticket)? } else { slot.generation };
-        Ok(Queued { ticket, demand, total: capacity.total(), generation })
+        let row = q.rows.last().filter(|row| row.ticket == ticket).cloned().ok_or_else(|| invalid("lost provisional ticket"))?;
+        Ok(Queued { ticket, claim: None, row, size, total: capacity.total(), generation })
     }
 
-    fn enqueue(&self, profile: &Profile, q: &mut Queue, owner: Process, limits: &Limits) -> io::Result<Offer> {
+    fn enqueue(&self, profile: &Profile, size: &Size, q: &mut Queue, owner: Process, limits: &Limits) -> io::Result<Offer> {
         remaining(self.deadline)?;
         let (forecast, slot) = q.forecast(self.key, profile, limits.capacity, self.hints)?;
         require_fit(forecast.demand, limits.capacity)?;
+        let size = size.under(&forecast);
         let ticket = q.issue()?;
         q.rows.push(Row {
             ticket,
             owner,
             profile: self.key.to_owned(),
             label: self.label.map(str::to_owned),
-            request: forecast.demand,
+            request: size.least(),
             policy: forecast.policy,
             allowed: limits.allowed,
             deadline: self.deadline,
             grant: Grant { fixed_cpu: self.hints.cpu.is_some(), hold_cpu: forecast.hold_cpu, ..Grant::default() },
             io_heavy: forecast.io.io_heavy,
+            lend: if self.may_borrow && self.deadline != 0 && q.private() { Lend::May } else { Lend::No },
+            asked: q.private().then_some(size.request),
             ..Row::default()
         });
-        Ok(Offer { ticket, demand: forecast.demand, slot })
+        Ok(Offer { ticket, size, slot })
     }
 }
 
@@ -221,67 +271,169 @@ fn hold(rows: &mut [Row], ticket: u64, until: u64) -> io::Result<bool> {
 
 /// Only the owner rejects its own impossible request. A transient shortage of free lanes
 /// or available memory doesn't make the fixed request impossible.
-fn waiting(row: &Row, limits: &Limits) -> io::Result<()> {
+fn waiting(row: &Row, request: Demand, limits: &Limits) -> io::Result<()> {
     if row.phase != Phase::Waiting {
         return Err(invalid("ticket already granted"));
     }
-    let eligible = row.allowed.intersection(&limits.allowed).len();
-    require_fit(row.request, Capacity { cpu: limits.capacity.cpu.min(eligible), ..limits.capacity })
+    // The share it waits for is never more than that (`Size::least`).
+    require_fit(request, reach(row, limits))
 }
 
-fn admit(q: &mut Queue, ticket: u64, owner: Process, poll: &Poll) -> io::Result<Pass> {
+/// The most its owner can ever get within its limits of now.
+fn reach(row: &Row, limits: &Limits) -> Capacity {
+    let eligible = row.allowed.intersection(&limits.allowed).len();
+    Capacity { cpu: limits.capacity.cpu.min(eligible), ..limits.capacity }
+}
+
+fn admit(q: &mut Queue, (ticket, owner): (u64, Process), poll: &Poll, size: &Size, lender: Option<&mut Lender>) -> io::Result<Pass> {
     let now = platform::now_ms()?;
-    waiting(q.owned(ticket, owner)?, &poll.own)?;
-    let mut pass = Pass { dirty: recovered(&mut q.rows, now), ..Pass::default() };
-    let mut observed = false;
-    let claimant = |rows: &mut [Row], winner| match winner == ticket {
-        false => Fact::Foreign,
-        true if leaf::charges_hold(rows, None, &mut observed) => Fact::Fits,
-        true => Fact::Uncovered,
-    };
-    let scan = queue::scan(&mut q.rows, |row| poll.bounds(row, ticket), now, claimant)?;
-    pass.dirty |= observed;
+    // Whether it can ever run is asked of what it would get without sizing.
+    waiting(q.owned(ticket, owner)?, size.request, &poll.own)?;
+    let mut pass = Pass { dirty: recovered(&mut q.rows, now), absent: q.absent, ..Pass::default() };
+    let scan = queue::scan(&mut q.rows, |row| poll.bounds(row, ticket), now, claimant(ticket, q.absent, &mut pass.dirty))?;
     match scan.choice {
         Selection::Hold { ticket: id, until } => {
             pass.dirty |= hold(&mut q.rows, id, until)?;
             pass.held = id == ticket;
         }
         Selection::Winner { .. } => {
-            if !scan.commit(&mut q.rows) {
-                return Err(invalid("grant conflict"));
-            }
-            let row = q.owned(ticket, owner)?;
-            pass.award = Some(Award {
-                grant: row.grant,
-                policy: row.policy,
-                capacity: poll.own.capacity,
-                shared_cpu: poll.own.shared_cpu,
-                stability: Stability::Stable,
-            });
+            pass.award = Some(grant(q, scan, (ticket, owner), &poll.own, size)?);
             pass.dirty = true;
         }
-        Selection::Wait => {}
+        Selection::Wait => {
+            if let Some(lender) = lender.filter(|_| q.absent.is_none()) {
+                pass.lend(q, (ticket, owner), &poll.own, size, lender)?;
+            }
+        }
     }
     Ok(pass)
 }
 
+/// Every waiter may look at the others, but only this process gives its own `ticket` anything.
+fn claimant(ticket: u64, absent: Option<u64>, observed: &mut bool) -> impl FnMut(&mut [Row], u64) -> Fact {
+    move |rows, winner| match winner == ticket {
+        false => Fact::Foreign,
+        // A job that is not in the queue may be using what looks free.
+        true if absent.is_none() & leaf::charges_hold(rows, None, observed) => Fact::Fits,
+        true => Fact::Uncovered,
+    }
+}
+
+/// Whether a job that has to wait may start on CPUs that others have reserved and do not use (lend.rs).
+fn lendable(q: &mut Queue, (ticket, owner): (u64, Process), own: &Limits, lender: &mut Lender, dirty: &mut bool) -> io::Result<bool> {
+    if q.owned(ticket, owner)?.lend != Lend::May || !q.private() {
+        return Ok(false);
+    }
+    lender.look(&q.rows, own.allowed);
+    let calm = !queue::snapshot(&q.rows).stalled() && protocol::lend(ticket, lender.weigh(&q.rows, own, ticket))?;
+    Ok(calm && leaf::charges_hold(&mut q.rows, None, dirty))
+}
+
+impl Pass {
+    fn lend(&mut self, q: &mut Queue, who: (u64, Process), own: &Limits, size: &Size, lender: &mut Lender) -> io::Result<()> {
+        self.lendable = lendable(q, who, own, lender, &mut self.dirty)?;
+        if self.lendable && !lender.may() {
+            // Whoever waits behind it need not leave the idle CPUs to it.
+            q.owned(who.0, who.1)?.lend = Lend::No;
+            (self.lendable, self.barred, self.dirty) = (false, true, true);
+        }
+        if let Some(loan) = self.lendable.then(|| lender.loan()).flatten() {
+            self.award = Some(borrow(q, who, own, size, loan)?);
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Whether it decides again before anything in the queue changes.
+    fn urgent(&self, until: u64) -> io::Result<bool> {
+        Ok(self.held || self.lendable || remaining(until)? <= run::TICK)
+    }
+}
+
+/// Starts it with the memory that is free beside what everybody before it needs, as in [`grant`], and no CPU.
+fn borrow(q: &mut Queue, (ticket, owner): (u64, Process), own: &Limits, size: &Size, loan: Loan) -> io::Result<Award> {
+    let line = lend::memory_before(&q.rows, ticket).unwrap_or(u64::MAX);
+    let spare = queue::pool(&q.rows, own).spare.memory_mib.saturating_sub(line);
+    let row = q.owned(ticket, owner)?;
+    row.request.memory_mib = row.request.memory_mib.max(size.given.memory_mib.min(spare));
+    row.borrow();
+    row.phase = Phase::Starting;
+    Ok(Award { loan: Some(loan), stability: Stability::Uncertain, ..awarded(row, own, size) })
+}
+
+/// Starts the winner with the memory it waited for, and as much of what sizing would add as is free now.
+fn grant(q: &mut Queue, scan: queue::Scan, (ticket, owner): (u64, Process), own: &Limits, size: &Size) -> io::Result<Award> {
+    let spare = queue::pool(&q.rows, own).spare.memory_mib;
+    let row = q.owned(ticket, owner)?;
+    row.request.memory_mib = row.request.memory_mib.max(size.given.memory_mib.min(spare));
+    if !scan.commit(&mut q.rows) {
+        return Err(invalid("grant conflict"));
+    }
+    Ok(awarded(q.owned(ticket, owner)?, own, size))
+}
+
+impl Award {
+    fn announce(&self, ticket: u64, size: &Size) {
+        if let Some(more) = size.more(self.grant.base) {
+            report(format_args!("J{ticket} {more}"));
+        }
+        if self.loan.is_some() {
+            report(format_args!("J{ticket} borrows {} CPU that others reserved and do not use", self.grant.base.cpu));
+        }
+    }
+}
+
+fn awarded(row: &Row, own: &Limits, size: &Size) -> Award {
+    Award {
+        grant: row.grant,
+        policy: row.policy,
+        capacity: own.capacity,
+        shared_cpu: own.shared_cpu,
+        stability: Stability::Stable,
+        soft_limit: row.grant.base.memory_mib >= size.request.memory_mib,
+        loan: None,
+    }
+}
+
 struct Submit<'a> {
+    store: &'a Store,
     request: &'a Request<'a>,
     owner: Process,
     profile: &'a Profile,
+    size: &'a Size,
 }
 
 impl Event for Submit<'_> {
     type Output = Option<(Queued, Pass)>;
 
     fn react(self, q: &mut Queue) -> io::Result<(Self::Output, bool)> {
-        self.request.submit(self.profile, q, self.owner)
+        self.request.submit(self.store, (self.profile, self.size), q, self.owner)
+    }
+}
+
+/// Why it waits longer than its neighbours is said once.
+#[derive(Default)]
+struct Told {
+    held: bool,
+    missing: bool,
+}
+
+impl Told {
+    fn once(&mut self, ticket: u64, pass: &Pass) {
+        if pass.held && !std::mem::replace(&mut self.held, true) {
+            report(format_args!("J{ticket} io_pressure"));
+        }
+        if let Some(absent) = pass.absent.filter(|_| !std::mem::replace(&mut self.missing, true)) {
+            report(format_args!("J{ticket} waits until J{absent} is in the queue again, which was lost"));
+        }
     }
 }
 
 struct Retry<'a> {
     lease: &'a Lease<'a>,
     until: u64,
+    size: &'a Size,
+    lender: Option<&'a mut Lender>,
 }
 
 impl Event for Retry<'_> {
@@ -290,17 +442,114 @@ impl Event for Retry<'_> {
     fn react(self, q: &mut Queue) -> io::Result<(Pass, bool)> {
         let poll = Poll::begin()?;
         remaining(self.until)?;
-        let pass = admit(q, self.lease.ticket, self.lease.owner, &poll)?;
+        let seat = &self.lease.seat;
+        let pass = admit(q, (seat.ticket, seat.owner), &poll, self.size, self.lender)?;
+        if pass.award.is_some() {
+            seat.granted()?;
+        }
         let dirty = pass.dirty;
         Ok((pass, dirty))
     }
 }
 
+/// No scope for this job, so whoever waits behind it need not leave the idle CPUs to it.
+struct Decline<'a>(&'a Lease<'a>);
+
+impl Event for Decline<'_> {
+    type Output = ();
+
+    fn react(self, q: &mut Queue) -> io::Result<((), bool)> {
+        q.owned(self.0.ticket(), self.0.owner())?.lend = Lend::No;
+        Ok(((), true))
+    }
+}
+
+/// A borrower that did not start, and of which nothing is left, waits again: by its old ticket, so before everybody who
+/// came after it, and with the passes it has left. It borrows no more.
+struct Rejoin<'a>(&'a Lease<'a>);
+
+impl Event for Rejoin<'_> {
+    type Output = ();
+
+    fn react(self, q: &mut Queue) -> io::Result<((), bool)> {
+        let lease = self.0;
+        let line = lease.line()?;
+        let row = q.owned(lease.ticket(), lease.owner())?;
+        if row.phase != Phase::Starting || !row.lend.borrows() {
+            return Err(invalid("the job has started"));
+        }
+        let Grant { fixed_cpu, hold_cpu, .. } = row.grant;
+        row.grant = Grant { fixed_cpu, hold_cpu, ..Grant::default() };
+        row.request = line.size.least();
+        (row.phase, row.lend, row.leaf) = (Phase::Waiting, Lend::No, None);
+        lease.seat.waits()?;
+        Ok(((), true))
+    }
+}
+
+/// A borrower looks whether it is its turn, and takes its share if the kernel does. `take` gets the CPUs offered,
+/// `open` says on which of its mask it may run without a share.
+pub(super) struct Promote<'a, O, T> {
+    pub lease: &'a Lease<'a>,
+    pub open: O,
+    pub take: T,
+}
+
+#[derive(Debug)]
+pub(super) enum Turn {
+    /// It goes on as before, on these CPUs.
+    Borrows(CpuSet),
+    Promoted(Grant),
+    /// The share went back, and it leaves the line.
+    Stays(io::Error),
+}
+
+impl<O: FnOnce(&[Row], CpuSet) -> CpuSet, T: FnOnce(&CpuSet) -> io::Result<()>> Event for Promote<'_, O, T> {
+    type Output = Turn;
+
+    fn react(self, q: &mut Queue) -> io::Result<(Turn, bool)> {
+        let who = (self.lease.ticket(), self.lease.owner());
+        let row = q.owned(who.0, who.1)?;
+        let (allowed, in_line) = (row.allowed, row.in_line() && row.phase == Phase::Running);
+        let (turn, dirty) = if in_line { promote(q, who, &Poll::begin()?, self.take)? } else { (None, false) };
+        Ok((turn.unwrap_or_else(|| Turn::Borrows((self.open)(&q.rows, allowed))), dirty))
+    }
+}
+
+/// None as long as it is not the borrower's turn.
+fn promote(q: &mut Queue, (ticket, owner): (u64, Process), poll: &Poll, take: impl FnOnce(&CpuSet) -> io::Result<()>) -> io::Result<(Option<Turn>, bool)> {
+    let row = q.owned(ticket, owner)?;
+    let most = reach(row, &poll.own);
+    if !row.lacks().fits(most.total()) {
+        // Later jobs would wait behind it for CPUs that nobody can give it.
+        row.lend = Lend::Stays;
+        let why = format!("infeasible: {} CPU requested, capacity {} CPU", row.request.cpu, most.cpu);
+        return Ok((Some(Turn::Stays(io::Error::other(why))), true));
+    }
+    let mut dirty = false;
+    let scan = queue::scan(&mut q.rows, |row| poll.bounds(row, ticket), platform::now_ms()?, claimant(ticket, q.absent, &mut dirty))?;
+    let Some(ids) = scan.won(ticket) else { return Ok((None, dirty)) };
+    let taken = take(&ids);
+    if !protocol::promote(ticket, taken.is_ok())? {
+        q.owned(ticket, owner)?.lend = Lend::Stays;
+        return Ok((taken.err().map(Turn::Stays), true));
+    }
+    if !scan.commit(&mut q.rows) {
+        return Err(invalid("promotion conflict"));
+    }
+    let row = q.owned(ticket, owner)?;
+    row.grant.backend = Backend::Affinity;
+    row.borrowed_ms = platform::BirthClock::read().ok().zip(row.child).map(|(clock, child)| clock.since_ms(child.birth));
+    Ok((Some(Turn::Promoted(row.grant)), true))
+}
+
 struct Release<'a>(&'a Lease<'a>);
 
 enum Released {
-    /// The row is gone, or was. True if nothing about its last grant is in doubt.
+    /// This owner removed the row. True if nothing about its last grant is in doubt.
     Settled(bool),
+    /// Somebody removed it before: nobody here knows when, or what of its share is still in use.
+    Lost,
     /// The claim outlives this owner. Any later process retires it once group and tree are empty.
     Populated,
 }
@@ -309,15 +558,16 @@ impl Event for Release<'_> {
     type Output = Released;
 
     fn react(self, q: &mut Queue) -> io::Result<(Released, bool)> {
-        let lease = self.0;
-        let Some(index) = q.rows.iter().position(|r| r.ticket == lease.ticket && r.owner == lease.owner) else {
-            return Ok((Released::Settled(false), false));
+        let seat = &self.0.seat;
+        let Some(index) = q.rows.iter().position(|row| seat.mine(row)) else {
+            return Ok((Released::Lost, false));
         };
-        q.stop(lease.ticket, lease.owner, false)?;
+        q.stop(seat.ticket, seat.owner, false)?;
         if !q.rows[index].drained()? {
             return Ok((Released::Populated, true));
         }
         let row = q.rows.remove(index);
+        seat.free();
         Ok((Released::Settled(!row.control_drift && row.pending.is_none()), true))
     }
 }
@@ -340,73 +590,170 @@ impl Watch {
 }
 
 impl<'a> Lease<'a> {
-    pub fn new(store: &'a Store, owner: Process, ticket: u64) -> Self {
-        Self { store, owner, ticket, granted: false, released: false }
+    pub fn new(store: &'a Store, seat: Seat) -> Self {
+        Self { store, seat, line: None, granted: Cell::new(false), released: Cell::new(false), freed: None }
     }
 
-    pub fn acquire(store: &'a Store, request: &Request<'_>) -> io::Result<(Self, Award, Option<NonZeroU64>)> {
+    pub fn ticket(&self) -> u64 {
+        self.seat.ticket
+    }
+
+    pub fn owner(&self) -> Process {
+        self.seat.owner
+    }
+
+    /// The claim on the share, for the process that ends the job if this one dies.
+    pub fn claim(&self) -> io::Result<Option<std::fs::File>> {
+        self.seat.copy()
+    }
+
+    /// See [`Store::keep`]. A busy queue is tried again at the next tick.
+    pub fn keep(&self) -> io::Result<()> {
+        self.store.keep(&self.seat).or_else(|e| if e.kind() == io::ErrorKind::TimedOut { Ok(()) } else { Err(e) })
+    }
+
+    /// Every event of the owner brings its row back first if the queue was lost.
+    pub fn submit<E: Event>(&self, wait: Wait, event: E) -> io::Result<E::Output> {
+        self.store.submit_as(Some(&self.seat), wait, event)
+    }
+
+    pub fn fenced(&self, wait: Wait) -> io::Result<(Guard, Locked<'_>)> {
+        self.store.fenced(Some(&self.seat), wait)
+    }
+
+    pub fn acquire(store: &'a Store, request: &Request<'a>, trail: &'a Trail) -> io::Result<(Self, Award, Option<NonZeroU64>)> {
+        // Immutable estimates only. Reservation of the matching generation still happens under Q.
+        let profile = history::profile(store, request.key);
+        let ask = Ask::new((request.key, request.kind), request.hints, &profile, super::limits()?.capacity)?;
+        let size = sizing::take(store, &ask);
+        let acquired = Self::queue(store, request, (&profile, &ask, &size), trail);
+        if acquired.is_err() {
+            sizing::give_back(store, &ask, &size);
+        }
+        acquired
+    }
+
+    fn queue(
+        store: &'a Store,
+        request: &Request<'a>,
+        (profile, ask, size): (&Profile, &Ask<'a>, &Size),
+        trail: &'a Trail,
+    ) -> io::Result<(Self, Award, Option<NonZeroU64>)> {
         let owner = Process::current()?;
         // One try means one look at the free capacity. A neighbour's short write does not count as that.
         let wait = if request.deadline == 0 { Wait::Admin } else { Wait::Admission(request.deadline) };
-        // Immutable estimate only. Reservation of the matching generation still happens under Q.
-        let profile = history::profile(store, request.key);
-        let (queued, pass) = store.admission(wait, Submit { request, owner, profile: &profile })?.ok_or_else(timeout)?;
-        let Queued { ticket, demand, generation, .. } = queued;
-        let mut lease = Self::new(store, owner, ticket);
-        report(format_args!("J{ticket} queued {} CPU {} MiB", demand.cpu, demand.memory_mib));
-        let mut award = lease.wait(pass, request.deadline)?;
-        lease.granted = true;
-        queued.qualify(&mut award, request.hints);
-        if request.deadline != 0 {
-            remaining(request.deadline)?;
+        let (queued, pass) = store.admission(None, wait, Submit { store, request, owner, profile, size })?.ok_or_else(timeout)?;
+        let Queued { ticket, claim, row, size, total, generation } = queued;
+        trail.queued(ticket, size.asked());
+        let lend = row.lend;
+        let mut lease = Self::new(store, Seat::new(ticket, owner, claim, Some(row)));
+        lease.line = Some(Line { ask: *ask, size, until: request.deadline, total });
+        lease.freed = Some(trail.freed());
+        if let Some(less) = size.less() {
+            report(format_args!("J{ticket} {less}"));
         }
+        let demand = size.least();
+        report(format_args!("J{ticket} queued {} CPU {} MiB", demand.cpu, demand.memory_mib));
+        let award = lease.served(pass, lend, trail)?;
         Ok((lease, award, generation))
     }
 
-    fn wait(&self, mut pass: Pass, until: u64) -> io::Result<Award> {
-        let mut told = false;
+    /// Waits until the job may start.
+    fn served(&self, pass: Pass, lend: Lend, trail: &Trail) -> io::Result<Award> {
+        let line = self.line()?;
+        let mut award = self.wait(pass, line.until, &line.size, lend)?;
+        self.granted.set(true);
+        trail.granted(award.grant.base);
+        award.announce(self.ticket(), &line.size);
+        qualify(&mut award, line.total, line.ask.hints);
+        if line.until != 0 {
+            remaining(line.until)?;
+        }
+        Ok(award)
+    }
+
+    fn line(&self) -> io::Result<&Line<'a>> {
+        self.line.as_ref().ok_or_else(|| invalid("lost place in line"))
+    }
+
+    /// Puts a borrower that could not start, and of which nothing is left, back in line.
+    pub fn rejoin(&self) -> io::Result<()> {
+        self.submit(Wait::Release, Rejoin(self))?;
+        self.granted.set(false);
+        Ok(())
+    }
+
+    /// Waits once more, for a share, after it [went back in line](Self::rejoin).
+    pub fn again(&self, trail: &Trail) -> io::Result<Award> {
+        let line = self.line()?;
+        trail.waits_again();
+        self.served(Pass::default(), Lend::No, trail).inspect_err(|_| sizing::give_back(self.store, &line.ask, &line.size))
+    }
+
+    /// Makes the scope that was missing. None, and the job no longer asks for idle CPUs, if there is none to be had.
+    fn scoped(&self, lender: Option<Lender>, until: u64) -> io::Result<Option<Lender>> {
+        let Some(mut lender) = lender else { return Ok(None) };
+        if lender.make_scope(self.ticket()) {
+            return Ok(Some(lender));
+        }
+        self.submit(Wait::Admission(until), Decline(self))?;
+        Ok(None)
+    }
+
+    fn wait(&self, mut pass: Pass, until: u64, size: &Size, lend: Lend) -> io::Result<Award> {
+        let mut told = Told::default();
+        let mut lender = Some(lend).filter(|&lend| lend == Lend::May && pass.award.is_none()).and_then(|_| Lender::new());
         let mut watch = Watch::default();
         loop {
             if let Some(award) = pass.award {
                 return Ok(award);
             }
-            if pass.held && !told {
-                report(format_args!("J{} io_pressure", self.ticket));
-                told = true;
+            told.once(self.ticket(), &pass);
+            if pass.barred {
+                // With its scope, and not under the queue's lock: that waits for a process to end.
+                lender = None;
+            } else if pass.lendable {
+                lender = self.scoped(lender, until)?;
             }
             std::thread::sleep(remaining(until)?.min(run::POLL));
             // Read before the decision: whatever is published meanwhile asks for another one.
-            let urgent = pass.held || remaining(until)? <= run::TICK;
+            let urgent = pass.urgent(until)?;
             if !watch.due(self.store.stamp().ok(), Instant::now(), urgent) {
                 continue;
             }
-            pass = self.store.admission(Wait::Admission(until), Retry { lease: self, until })?;
+            pass = self.store.admission(Some(&self.seat), Wait::Admission(until), Retry { lease: self, until, size, lender: lender.as_mut() })?;
         }
     }
 
     #[cfg(test)]
     pub fn update<T>(&self, edit: impl FnOnce(&mut Row) -> io::Result<T>) -> io::Result<T> {
-        self.store.change(Wait::Admin, |q| Ok((edit(q.owned(self.ticket, self.owner)?)?, true)))
+        self.store.change(Wait::Admin, |q| Ok((edit(q.owned(self.ticket(), self.owner())?)?, true)))
     }
 
     /// A fatal wait error cannot prove drain. Leave recovery to future readers once both owner
     /// and group are positively gone. This path is not a release.
-    pub fn defer_recovery(&mut self) {
-        self.released = true;
+    pub fn defer_recovery(&self) {
+        self.released.set(true);
     }
 
     /// The caller believes the job drained, or it never passed the gate. Its group and tree are read
     /// again under the lock before anything is given back. Never remove a row of another process. A failed release is recoverable by liveness pruning.
     /// The final locked view includes escapes seen only by a competitor, even on a short job.
-    pub fn release(&mut self) -> bool {
-        if std::mem::replace(&mut self.released, true) {
+    pub fn release(&self) -> bool {
+        if self.released.replace(true) {
             return false;
         }
-        let wait = if self.granted { Wait::Release } else { Wait::Admin };
-        match self.store.submit(wait, Release(self)) {
-            Ok(Released::Settled(clean)) => return clean,
-            Ok(Released::Populated) => report(format_args!("J{} not confirmed empty; its resources stay reserved", self.ticket)),
-            Err(e) => report(format_args!("J{} release unconfirmed: {e}; next admission recovers dead owners", self.ticket)),
+        let wait = if self.granted.get() { Wait::Release } else { Wait::Admin };
+        match self.submit(wait, Release(self)) {
+            Ok(Released::Settled(clean)) => {
+                if let Some((freed, now)) = self.freed.zip(platform::now_ms().ok()) {
+                    freed.get_or_init(|| now);
+                }
+                return clean;
+            }
+            Ok(Released::Lost) => {}
+            Ok(Released::Populated) => report(format_args!("J{} not confirmed empty; its resources stay reserved", self.ticket())),
+            Err(e) => report(format_args!("J{} release unconfirmed: {e}; next admission recovers dead owners", self.ticket())),
         }
         false
     }
@@ -421,6 +768,7 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schedule::journal::bench::Files;
     use crate::schedule::store::TEST_BOOT;
     use crate::schedule::{Observation, Quality, Stability};
 
@@ -448,7 +796,7 @@ mod tests {
     }
 
     fn request(key: &str) -> Request<'_> {
-        Request { key, label: None, hints: Hints { placement: true, ..Hints::default() }, deadline: u64::MAX }
+        Request { key, kind: None, label: None, hints: Hints { placement: true, ..Hints::default() }, deadline: u64::MAX, may_borrow: false }
     }
 
     fn enqueue(state: &Store, request: &Request<'_>) -> (Strategy, bool, Option<NonZeroU64>) {
@@ -460,7 +808,9 @@ mod tests {
         let limits = Limits { allowed: (0..capacity.cpu).collect(), shared_cpu: capacity.cpu, capacity, private: None };
         state
             .change(Wait::Admin, |q| {
-                let offer = request.enqueue(&history::profile(state, request.key), q, owner, &limits)?;
+                let profile = history::profile(state, request.key);
+                let size = sizing::take(state, &Ask::new((request.key, None), request.hints, &profile, capacity)?);
+                let offer = request.enqueue(&profile, &size, q, owner, &limits)?;
                 let queued = request.reserve(q, &offer, capacity)?;
                 let row = q.owned(queued.ticket, owner)?;
                 Ok(((row.policy, row.grant.hold_cpu, queued.generation), true))
@@ -495,6 +845,9 @@ mod tests {
         assert_eq!(submit(Hints { cpu: Some(1), ..req.hints }), (Strategy::Explicit, false));
         assert_eq!(estimate().policy, Strategy::Probe);
         assert_eq!(estimate().demand.cpu, 1, "diagnostics must not spend the probe");
+        let (forecast, size) = sizing::now(&state, (&key, None), req.hints, CAPACITY).unwrap();
+        assert_eq!((forecast.policy, size.given.cpu, size.asked().cpu), (Strategy::Probe, 1, 1), "an estimate says one thing");
+        assert!(size.why().starts_with("requested 1 CPU ") && size.why().contains(", gets 1 CPU "), "{}", size.why());
         assert_eq!(submit(req.hints), (Strategy::Probe, true)); // decision 8, same six completions
         assert_eq!(submit(req.hints), (Strategy::Baseline, false));
         assert_eq!(submit(req.hints), (Strategy::Baseline, false), "no simultaneous held refresh");
@@ -585,23 +938,314 @@ mod tests {
     }
 
     #[test]
+    fn less_memory_than_the_request_is_no_limit_and_more_is_not_waited_for() {
+        let state = Store::under(&scratch("soft-limit"), TEST_BOOT.into());
+        let owner = Process::current().unwrap();
+        let allowed: crate::schedule::CpuSet = (0..CAPACITY.cpu).collect();
+        let own = Limits { allowed, shared_cpu: CAPACITY.cpu, capacity: CAPACITY, private: None };
+        let poll = Poll { policy: crate::evolution::Policy::default(), own };
+        let given = Demand { cpu: 1, memory_mib: 512 };
+        let award = |poll: &Poll, given, request| {
+            let mut q = state.empty();
+            let ticket = q.issue().unwrap();
+            let size = Size::fixed(request).giving(given);
+            q.rows.push(Row { ticket, owner, profile: "a".repeat(64), request: size.least(), allowed, deadline: u64::MAX, ..Row::default() });
+            admit(&mut q, (ticket, owner), poll, &size, None).map(|pass| pass.award.unwrap())
+        };
+        let grant = |request| award(&poll, given, request).map(|award| award.soft_limit);
+        assert!(grant(given).unwrap());
+        assert!(grant(Demand { memory_mib: 256, ..given }).unwrap(), "more than asked for is the limit it always was");
+        assert!(!grant(Demand { memory_mib: 513, ..given }).unwrap());
+        for impossible in [Demand { cpu: 5, ..given }, Demand { memory_mib: 4097, ..given }] {
+            let refused = grant(impossible).unwrap_err().to_string();
+            assert!(refused.contains(&format!("infeasible: {} CPU {} MiB requested", impossible.cpu, impossible.memory_mib)), "{refused}");
+        }
+        let request = Demand { cpu: 1, memory_mib: 1024 };
+        for (available_mib, reserved) in [(None, 4096), (Some(3000), 3000), (Some(1024), 1024)] {
+            let own = Limits { capacity: Capacity { available_mib, ..CAPACITY }, ..poll.own };
+            let poll = Poll { policy: crate::evolution::Policy::default(), own };
+            let award = award(&poll, Demand { memory_mib: 40_000, ..request }, request).unwrap();
+            assert_eq!((award.grant.base.memory_mib, award.grant.current.memory_mib, award.soft_limit), (reserved, reserved, true));
+        }
+    }
+
+    /// Four CPUs. An owner has three, and a borrower that asked for two runs beside it.
+    fn borrowing(state: &Store) -> (Queue, Process) {
+        let mut q = state.empty();
+        let owner = Process::current().unwrap();
+        for (cpu, phase) in [(3, Phase::Running), (2, Phase::Running)] {
+            let ticket = q.issue().unwrap();
+            let request = Demand { cpu, memory_mib: 512 };
+            let allowed = (0..4).collect();
+            q.rows.push(Row { ticket, owner, phase, request, allowed, profile: "a".repeat(64), deadline: u64::MAX, ..Row::default() });
+        }
+        q.rows[0].grant((0..3).collect());
+        q.rows[1].borrow();
+        (q, owner)
+    }
+
+    fn four() -> Poll {
+        let own = Limits { allowed: (0..4).collect(), shared_cpu: 4, capacity: CAPACITY, private: None };
+        Poll { policy: crate::evolution::Policy::default(), own }
+    }
+
+    fn waits(q: &mut Queue, owner: Process, cpu: u32) -> u64 {
+        let ticket = q.issue().unwrap();
+        let request = Demand { cpu, memory_mib: 512 };
+        q.rows.push(Row { ticket, owner, request, allowed: (0..4).collect(), profile: "a".repeat(64), deadline: u64::MAX, ..Row::default() });
+        ticket
+    }
+
+    #[test]
+    fn a_borrower_takes_a_share_in_its_turn_and_before_every_later_job() {
+        let state = Store::under(&scratch("promote"), TEST_BOOT.into());
+        let (mut q, owner) = borrowing(&state);
+        let later = waits(&mut q, owner, 1);
+        let ask = |q: &mut Queue| {
+            let mut offered = None;
+            let (turn, _) = promote(q, (2, owner), &four(), |ids| {
+                offered = Some(*ids);
+                Ok(())
+            })
+            .unwrap();
+            (turn, offered)
+        };
+        assert!(matches!(ask(&mut q), (None, None)), "one CPU is free, and it asked for two");
+        assert_eq!(q.rows[1].charged(), Demand { cpu: 0, memory_mib: 512 });
+        q.rows.remove(0);
+        // Whatever CPUs this very process may use, on which the scan judges the others.
+        q.rows[0].bypasses = queue::MAX_BYPASSES;
+        // The later job sees that it is not its turn, although there is room for both.
+        let size = Size::fixed(Demand { cpu: 1, memory_mib: 512 });
+        assert!(admit(&mut q, (later, owner), &four(), &size, None).unwrap().award.is_none());
+        // This process stands for its command only while it is promoted: the scans judge a child by the CPUs it really has.
+        q.rows[0].child = Some(owner);
+        let age = || platform::BirthClock::read().unwrap().since_ms(owner.birth);
+        let before = age();
+        let (Some(Turn::Promoted(grant)), Some(ids)) = ask(&mut q) else { panic!("its turn") };
+        q.rows[0].child = None;
+        assert_eq!((grant.cpu_ids, grant.current, grant.backend), (ids, Demand { cpu: 2, memory_mib: 512 }, Backend::Affinity));
+        assert_eq!((ids.len(), q.rows[0].lend, q.rows[0].phase, q.rows[0].charged().cpu), (2, Lend::No, Phase::Running, 2));
+        assert!(q.rows[0].borrowed_ms.is_some_and(|ms| (before..=age()).contains(&ms)), "from its start until now it had none of its own");
+        assert!(admit(&mut q, (later, owner), &four(), &size, None).unwrap().award.is_some());
+    }
+
+    #[test]
+    fn an_earlier_job_comes_before_a_borrower_and_finds_its_cpus_free() {
+        let state = Store::under(&scratch("promote-head"), TEST_BOOT.into());
+        let (mut q, owner) = borrowing(&state);
+        // The head came before the borrower, and needs everything.
+        let request = Demand { cpu: 4, memory_mib: 2048 };
+        q.rows[1].ticket = 3;
+        q.rows.insert(1, Row { ticket: 2, phase: Phase::Waiting, request, lend: Lend::No, bypasses: queue::MAX_BYPASSES, ..q.rows[1].clone() });
+        q.rows[1].grant = Grant::default();
+        q.issue().unwrap();
+        q.rows.remove(0);
+        let turn = promote(&mut q, (3, owner), &four(), |_| panic!("not its turn")).unwrap();
+        assert!(turn.0.is_none());
+        let award = admit(&mut q, (2, owner), &four(), &Size::fixed(request), None).unwrap().award.unwrap();
+        assert_eq!(award.grant.current, request);
+    }
+
+    #[test]
+    fn a_borrower_the_kernel_refuses_leaves_the_line_and_gives_the_share_back() {
+        let state = Store::under(&scratch("promote-refused"), TEST_BOOT.into());
+        let (mut q, owner) = borrowing(&state);
+        let later = waits(&mut q, owner, 4);
+        q.rows.remove(0);
+        let turn = promote(&mut q, (2, owner), &four(), |_| Err(invalid("no"))).unwrap();
+        assert!(matches!(turn, (Some(Turn::Stays(why)), true) if why.to_string() == "no"));
+        assert_eq!((q.rows[0].lend, q.rows[0].charged().cpu, q.rows[0].charged_ids().len()), (Lend::Stays, 0, 0));
+        // It is never offered one again, and holds up nobody.
+        assert!(promote(&mut q, (2, owner), &four(), |_| panic!("out of the line")).unwrap().0.is_none());
+        let size = Size::fixed(Demand { cpu: 4, memory_mib: 512 });
+        assert!(admit(&mut q, (later, owner), &four(), &size, None).unwrap().award.is_some());
+    }
+
+    /// The machine got smaller than what it asked for, by the user's limit or by the CPUs its own process may use.
+    #[test]
+    fn a_borrower_that_can_never_get_its_share_leaves_the_line() {
+        let state = Store::under(&scratch("promote-never"), TEST_BOOT.into());
+        let smaller = |cpu, allowed: u32| Poll {
+            own: Limits { allowed: (0..allowed).collect(), shared_cpu: cpu, capacity: Capacity { cpu, ..CAPACITY }, private: None },
+            policy: crate::evolution::Policy::default(),
+        };
+        for poll in [smaller(1, 4), smaller(4, 1)] {
+            let (mut q, owner) = borrowing(&state);
+            q.rows.remove(0);
+            q.rows[0].bypasses = queue::MAX_BYPASSES;
+            let (turn, dirty) = promote(&mut q, (2, owner), &poll, |_| panic!("it does not fit")).unwrap();
+            assert!(dirty && matches!(turn, Some(Turn::Stays(why)) if why.to_string() == "infeasible: 2 CPU requested, capacity 1 CPU"));
+            assert_eq!((q.rows[0].lend, q.rows[0].in_line()), (Lend::Stays, false));
+            let later = waits(&mut q, owner, 1);
+            let size = Size::fixed(Demand { cpu: 1, memory_mib: 512 });
+            assert!(admit(&mut q, (later, owner), &smaller(1, 4), &size, None).unwrap().award.is_some(), "it holds up nobody");
+        }
+        // Its memory it has already, so less of that for jobs changes nothing.
+        let (mut q, owner) = borrowing(&state);
+        q.rows[0].request.cpu = 2;
+        q.rows[0].grant((0..2).collect());
+        let less = Poll { own: Limits { capacity: Capacity { memory_mib: 256, ..CAPACITY }, ..four().own }, ..four() };
+        promote(&mut q, (2, owner), &less, |_| Ok(())).unwrap();
+        assert_ne!(q.rows[1].lend, Lend::Stays);
+    }
+
+    #[test]
+    fn a_loan_that_came_to_nothing_costs_no_place_in_line() {
+        let root = scratch("rejoin");
+        let state = Store::under(&root, TEST_BOOT.into());
+        let (borrowed, owner) = borrowing(&state);
+        let key = "a".repeat(64);
+        let hints = Hints { cpu: Some(2), memory_mib: Some(512), ..Hints::default() };
+        let line = Line {
+            ask: Ask::new((&key, None), hints, &Profile::default(), CAPACITY).unwrap(),
+            size: Size::fixed(Demand { cpu: 2, memory_mib: 512 }),
+            until: u64::MAX,
+            total: CAPACITY.total(),
+        };
+        let claim = state
+            .change(Wait::Admin, |q| {
+                for _ in &borrowed.rows {
+                    q.issue()?;
+                }
+                q.rows = borrowed.rows;
+                q.rows[0].child = Some(owner);
+                // As it is before the command runs. It was passed once, and got more memory than it waited for.
+                q.rows[1].phase = Phase::Starting;
+                q.rows[1].bypasses = 1;
+                q.rows[1].request.memory_mib = 900;
+                q.rows[1].borrow();
+                waits(q, owner, 4);
+                Ok((claimed(&state, q, 2, true)?, true))
+            })
+            .unwrap();
+        let mut lease = Lease::new(&state, Seat::new(2, owner, claim, None));
+        lease.line = Some(line);
+        lease.granted.set(true);
+        lease.rejoin().unwrap();
+        let missed = state.change(Wait::Admin, |q| Ok((q.absent, false))).unwrap();
+        assert_eq!(missed, None, "nobody waits for a share it no longer has, not even until it looks at the queue again");
+        let rows = state.visible().unwrap();
+        assert_eq!(rows.iter().map(|row| row.ticket).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!((rows[1].phase, rows[1].lend, rows[1].bypasses), (Phase::Waiting, Lend::No, 1));
+        assert_eq!((rows[1].request, rows[1].grant.current, rows[1].charged()), (Demand { cpu: 2, memory_mib: 512 }, Demand::default(), Demand::default()));
+        assert!(!lease.granted.get());
+        assert!(lease.rejoin().is_err(), "only what has not started");
+        lease.defer_recovery();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Whether a waiter would borrow from an owner that leaves three of its CPUs idle, after `change`.
+    #[cfg(target_os = "linux")]
+    fn lendable(own: Capacity, change: impl FnOnce(&mut Queue)) -> bool {
+        static ROOMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = ROOMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let room = crate::schedule::place::tests::Room::new(&format!("lendable-{n}"));
+        lendable_in(&Store::roomy(&room), own, change)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lendable_in(state: &Store, own: Capacity, change: impl FnOnce(&mut Queue)) -> bool {
+        let (pass, lend) = offered(state, own, change, crate::schedule::leaf::Manager::nowhere);
+        assert!(!pass.barred && lend != Lend::Borrows);
+        pass.lendable
+    }
+
+    /// `now` is what the waiter finds about the limits it runs under.
+    #[cfg(target_os = "linux")]
+    fn offered(state: &Store, own: Capacity, change: impl FnOnce(&mut Queue), now: fn() -> crate::schedule::leaf::Manager) -> (Pass, Lend) {
+        use crate::schedule::leaf::Manager;
+        state.change(Wait::Admin, |q| Ok((q.issue()?, true))).unwrap();
+        state
+            .change(Wait::Admin, |q| {
+                let (rows, owner) = borrowing(state);
+                q.rows = rows.rows;
+                q.rows[0].leaf = Some(Manager::leaf());
+                q.rows[1] = Row { lend: Lend::May, phase: Phase::Waiting, grant: Grant::default(), ..q.rows[1].clone() };
+                change(q);
+                let own = Limits { allowed: (0..5).collect(), shared_cpu: own.cpu, capacity: own, private: None };
+                let poll = Poll { policy: crate::evolution::Policy::default(), own };
+                let mut lender = Lender::quiet(&[1], own.allowed, now).unwrap();
+                let pass = admit(q, (2, owner), &poll, &Size::fixed(q.rows[1].request), Some(&mut lender))?;
+                // Without a scope nothing is given yet.
+                assert!(pass.award.is_none() && q.rows[1].phase == Phase::Waiting);
+                Ok(((pass, q.rows[1].lend), false))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn nothing_is_lent_while_anything_about_the_queue_is_in_doubt() {
+        assert!(lendable(CAPACITY, |_| ()));
+        let files = Files(scratch("lendable"));
+        let disk = Store::under(&files.0, TEST_BOOT.into());
+        assert!(!lendable_in(&disk, CAPACITY, |_| ()), "an older Borg may read the queue");
+        assert!(!lendable(CAPACITY, |q| q.rows[1].lend = Lend::No), "it must not");
+        assert!(!lendable(CAPACITY, |q| q.absent = Some(9)), "a job is not in the queue");
+        assert!(!lendable(CAPACITY, |q| q.rows[0].io_stalled = true), "the disk is what everybody waits for");
+        let looked_at = |drift| lendable(CAPACITY, |q| (q.rows[0].child, q.rows[0].control_drift) = (Some(q.rows[0].owner), drift));
+        assert!(looked_at(false) && !looked_at(true), "a job uses more than it was given");
+        assert!(!lendable(CAPACITY, |q| q.rows[0].leaf = None), "nobody would give way to it");
+        assert!(!lendable(Capacity { cpu: 2, ..CAPACITY }, |_| ()), "more is reserved than there is by now");
+        assert!(!lendable(Capacity { memory_mib: 1023, ..CAPACITY }, |_| ()), "its memory is not free");
+    }
+
+    /// The scope would leave a limit that was set while the job waited. Asked again and again, the service manager made
+    /// hundreds of scopes for it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_limit_that_appears_while_a_job_waits_ends_its_wish_to_borrow() {
+        use crate::schedule::leaf::Manager;
+        let room = crate::schedule::place::tests::Room::new("barred");
+        let (pass, lend) = offered(&Store::roomy(&room), CAPACITY, |_| (), Manager::elsewhere);
+        assert!(pass.barred && !pass.lendable && pass.dirty, "it asks for no scope");
+        assert_eq!(lend, Lend::No, "and leaves the idle CPUs to those behind it");
+        assert!(!pass.urgent(u64::MAX).unwrap());
+    }
+
+    #[test]
+    fn only_a_queue_in_memory_says_who_may_borrow_and_what_was_asked() {
+        let files = Files(scratch("may-borrow"));
+        let state = Store::under(&files.0, TEST_BOOT.into());
+        let key = "d".repeat(64);
+        enqueue(&state, &Request { may_borrow: true, ..request(&key) });
+        let row = state.visible().unwrap().remove(0);
+        assert_eq!((row.lend, row.asked), (Lend::No, None));
+        // Nor does one on the disk say how long a job borrowed.
+        let borrowed = |q: &mut Queue| {
+            q.rows[0].borrowed_ms = Some(1);
+            Ok(((), true))
+        };
+        state.change(Wait::Admin, borrowed).unwrap();
+        assert_eq!(state.visible().unwrap()[0].borrowed_ms, None);
+    }
+
+    #[test]
     fn a_waiter_promoted_at_different_totals_cannot_train_the_original_comparison() {
         let root = scratch("grant-capacity");
         let state = Store::under(&root, TEST_BOOT.into());
         let key = "9".repeat(64);
         let req = request(&key);
         let (_, _, generation) = enqueue(&state, &req);
-        let queued = Queued { ticket: 1, demand: success(CAPACITY).initial, total: CAPACITY.total(), generation };
-        let mut award = Award { grant: Grant::default(), capacity: REDUCED, shared_cpu: REDUCED.cpu, policy: Strategy::Cold, stability: Stability::Stable };
-        queued.qualify(&mut award, req.hints);
+        let mut award = Award {
+            grant: Grant::default(),
+            capacity: REDUCED,
+            shared_cpu: REDUCED.cpu,
+            policy: Strategy::Cold,
+            stability: Stability::Stable,
+            soft_limit: true,
+            loan: None,
+        };
+        qualify(&mut award, CAPACITY.total(), req.hints);
         let sample = Observation { stability: award.stability, peak_mib: Some(1536), peak_device_tps: Some(2000), ..success(REDUCED) };
         history::record_in_context(&state, &key, generation, sample).unwrap();
         let forecast = forecast_at(&state, &req, REDUCED).0;
         assert_eq!((forecast.expected_ms, forecast.demand.memory_mib, forecast.io.peak_device_tps), (None, 1920, Some(2000)));
         assert_eq!(history::profile(&state, &key).generation(), Some(NonZeroU64::MIN));
         for hints in [Hints::default(), Hints { cpu: Some(2), ..req.hints }, Hints { shared_daemon: true, ..req.hints }] {
-            let mut non_slot = Award { stability: Stability::Stable, ..award };
-            queued.qualify(&mut non_slot, hints);
+            let mut non_slot = Award { stability: Stability::Stable, loan: None, ..award };
+            qualify(&mut non_slot, CAPACITY.total(), hints);
             assert_eq!(non_slot.stability, Stability::Uncertain);
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -655,7 +1299,7 @@ mod tests {
         assert_eq!((quiet.policy, quiet.expected_ms, quiet.demand.cpu, slot.phase), (Strategy::Cold, None, 2, 0));
         let row = state.visible_queue().unwrap().rows.pop().unwrap();
         assert_eq!(row.phase, Phase::Waiting);
-        Lease::new(&state, row.owner, row.ticket).release();
+        Lease::new(&state, Seat::new(row.ticket, row.owner, None, None)).release();
         assert_eq!(forecast_at(&state, &req, CAPACITY).0, quiet);
         assert_eq!(forecast_at(&state, &fixed, CAPACITY).0.expected_ms, None);
         assert_eq!(enqueue(&state, &req).0, Strategy::Cold);

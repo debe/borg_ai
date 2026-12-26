@@ -92,7 +92,7 @@ changes nothing.
 Flags answer the questions for scripts:
 
 ```sh
-borg setup --yes --private ~/src                              # no questions; defaults for the rest
+borg setup --yes --private ~/src                              # no questions; saved choices or defaults for the rest
 borg setup --team platform --paths ~/work --relay disabled    # start a team collective
 borg setup --join BORG1... --paths ~/work                     # join one with a ticket
 borg setup --no-vectors --harness claude,codex
@@ -174,8 +174,8 @@ cargo uninstall borg-ai borg-mesh borg-web    # or delete the three from ~/.loca
 ```
 
 An adapter or skill file you edited stays, and Borg names it. **Your data stays too.** To remove it, delete
-`~/.local/share/borg` (lessons and messages), `~/.config/borg` (settings) and `~/.local/state/borg` (scheduling's queue
-and history), and run `git update-ref -d refs/notes/borg` in each repo for the reasoning notes.
+`~/.local/share/borg` (lessons and messages), `~/.config/borg` (settings) and `~/.local/state/borg` (scheduling's
+history and finished jobs; its queue in `/dev/shm/borg-<your user number>` goes with your last logout or a restart), and run `git update-ref -d refs/notes/borg` in each repo for the reasoning notes.
 
 ## What `borg install` writes
 
@@ -215,13 +215,16 @@ brings the adapter and the skill up to date.
 
 ## Features on and off
 
-Messaging and learning are on after setup. Scheduling is off until you turn it on. `--features` replaces the whole
-list; `none` turns all three off:
+Messaging, learning and scheduling are on by default. `--features` replaces the whole list, so name the ones you
+want; `none` turns all three off:
 
 ```sh
-borg evolution                                                    # what is on, and the limits
-borg evolution --features messaging,learning,scheduling --apply   # a dry run without --apply
+borg evolution                                         # what is on, and the limits
+borg evolution --features messaging,learning --apply   # without scheduling; a dry run without --apply
 ```
+
+A choice you once saved stays as it is, also one from before 0.18, when scheduling was off by default. Add
+scheduling to it with `borg evolution --features messaging,learning,scheduling --apply`.
 
 The choice is kept in `~/.config/borg/evolution.json`, for this user and every collective. Reload running harnesses
 afterwards. Limits for jobs, and what turning a feature off leaves in place: [Commands](commands.md#setup).
@@ -247,7 +250,8 @@ stay within a collective.
 
 The first rule that matches applies:
 
-1. A path under `off` wins over everything.
+1. A path under `off` wins over everything: Borg's hooks do nothing there. A [queued job](commands.md#local-jobs) is
+   still recorded, on this machine only.
 2. The collective with the longest matching path.
 3. `default`: `"off"` or a collective's name.
 
@@ -361,8 +365,11 @@ marked **synced** go to the members, for team collectives only.
 names their directory in that command's own environment, `/tmp/borg` included. It refuses to run on a file system
 without `flock(2)` locks. On NFS the lock holds across machines only while the server's lock manager runs.
 
-Scheduling belongs to no collective. Its queue and history are in `~/.local/state/borg/schedule/`, for your user only and
-never synced ([what they hold](commands.md#linux-and-macos)).
+Scheduling belongs to no collective, so it records jobs in repos that are `off` too. Its history, finished jobs, what recent runs used (`usage.json`), the turns of the full request (`turns.json`) and its locks are in
+`~/.local/state/borg/schedule/`, for your user only and never synced ([what they hold](commands.md#linux-and-macos)). On Linux
+its queue is in memory, in `/dev/shm`, and `queue.json` points to it. The turns in use are beside it, and `turns.json` here is
+a copy ([where the queue is](commands.md#linux-and-macos)). What ended jobs leave for these files waits beside the queue until it
+is written, usually for less than a second ([when it is written](commands.md#linux-and-macos)).
 
 ## System map
 
@@ -598,6 +605,7 @@ All are optional.
 | `BORG_UPDATE_CHECK` | on | `off`: no release check and no notice of one, and `borg update` refuses (exit 1). The notice about a member on a newer mesh protocol stays |
 | `BORG_RELEASES_URL` | `https://api.github.com/repos/debe/borg_ai/releases/latest` | The release feed; any URL `curl` reads, `file://` included |
 | `BORG_DOWNLOAD_URL` | `https://github.com/debe/borg_ai/releases/download` | Where `borg update` and `install.sh` download `v<X>/borg-v<X>-<target>.tar.gz` and its `.sha256` |
+| `BORG_LEND` | on | `off`: a job of `borg schedule run` waits for CPUs of its own and never starts on [those that others leave idle](commands.md#borrowed-cpus). Read when the job queues |
 
 `install.sh` also reads `BORG_VERSION` (default: the latest release) and `BORG_INSTALL_DIR` (default `~/.local/bin`).
 
@@ -607,13 +615,13 @@ Borg sets these for each [job](commands.md#local-jobs); you read them.
 
 | Variable | Holds |
 |---|---|
-| `BORG_SCHEDULE_CPU` | The CPUs the job was given at its start |
-| `BORG_SCHEDULE_MEMORY_MIB` | The memory planned for it at its start |
+| `BORG_SCHEDULE_CPU` | The CPUs of the job at its start: its own, or [as many as it asked for](commands.md#borrowed-cpus) if it borrows |
+| `BORG_SCHEDULE_MEMORY_MIB` | The memory planned for it at its start: less than `--memory-mib`, or more if the command needed more before |
 | `BORG_SCHEDULE_TICKET` | Its ticket, for `borg schedule resize` |
 
 ### Experiments and evaluation
 
-The first two are off by default. Both failed their test and stay for further experiments. The others exist for
+The first two are off by default. They failed their test and stay for further experiments. The others exist for
 evaluation only.
 
 | Variable | Default | Effect |

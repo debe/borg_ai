@@ -100,7 +100,7 @@ impl Site {
     /// nobody divided it or joined it yet.
     fn dedicated(buffer: &mut String) -> Option<Self> {
         let started = std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid.parse() == Ok(std::process::id()));
-        let parent = path::creation_parent().ok()?;
+        let parent = path::creation_parent(0).ok()?;
         let (service, nested) = (parent.dir, parent.nested);
         let origin = parent.origin.filter(|_| started && !nested)?;
         // A verified move beside the group needs none of this.
