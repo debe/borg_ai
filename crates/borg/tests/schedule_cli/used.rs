@@ -9,20 +9,31 @@ use super::*;
 /// Prints the CPU time of the shell and of its children that ended, in milliseconds.
 const TIMES: &str = r#"times | tr 'ms' '  ' | awk '{ sum += ($1 + $3) * 60 + $2 + $4 } END { printf "%d\n", sum * 1000 }' >used"#;
 
+/// Keeps a process of its own busy for some seconds.
+fn spin(seconds: &str) -> String {
+    format!("{{ sh -c 'while :; do :; done' & p=$!; sleep {seconds}; kill $p; wait $p; }}")
+}
+
 pub fn run(b: &Boxed, share: (u32, u64), argv: &[&str]) -> Command {
     let mut cmd = b.command(&["schedule", "run", "--cpu", &share.0.to_string(), "--memory-mib", &share.1.to_string(), "--"]);
     cmd.args(argv).stdout(Stdio::null()).stderr(Stdio::piped());
     cmd
 }
 
-/// The last line of jobs.jsonl, or None where the job had no cgroup of its own to be measured by.
-pub fn measured(b: &Boxed) -> Option<Value> {
+/// The last line of jobs.jsonl.
+fn last(b: &Boxed) -> Value {
     let text = fs::read_to_string(b.state("jobs.jsonl")).unwrap();
-    let line: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    serde_json::from_str(text.lines().last().unwrap()).unwrap()
+}
+
+/// The last line of jobs.jsonl, or None where the job had no cgroup of its own to be measured by. macOS needs none.
+pub fn measured(b: &Boxed) -> Option<Value> {
+    let line = last(b);
     eprintln!("{line}");
     if line["measured"] == "whole" {
         return Some(line);
     }
+    assert_ne!(std::env::consts::OS, "macos", "{line}");
     assert!(line["busiest_by"] != "window" && line["busiest_by"] != "life", "{line}");
     eprintln!("not checked: jobs have no cgroup of their own here");
     None
@@ -34,7 +45,7 @@ fn number(line: &Value, field: &str) -> u64 {
 
 /// `n` busy processes for `seconds` on `cpus` CPUs. Returns the line, and the CPU time they say they used.
 fn busy(b: &Boxed, cpus: u32, n: usize, seconds: &str) -> Option<(Value, u64)> {
-    let one = format!("timeout {seconds} sh -c 'while :; do :; done' &");
+    let one = format!("{} &", spin(seconds));
     success(run(b, (cpus, 64), &["/bin/sh", "-c", &format!("{} wait; {TIMES}", one.repeat(n))]));
     let used = fs::read_to_string(b.work().join("used")).unwrap().trim().parse().unwrap();
     measured(b).map(|line| (line, used))
@@ -74,7 +85,7 @@ fn one_and_three_busy_processes_show_as_that_many_cpus() {
 fn a_longer_run_counts_by_its_busiest_five_seconds() {
     let b = Boxed::new("used-window");
     b.caps(1, 512);
-    success(run(&b, (1, 64), &["/bin/sh", "-c", &format!("timeout 6 sh -c 'while :; do :; done'; {TIMES}; sleep 2")]));
+    success(run(&b, (1, 64), &["/bin/sh", "-c", &format!("{}; {TIMES}; sleep 2", spin("6"))]));
     let used: u64 = fs::read_to_string(b.work().join("used")).unwrap().trim().parse().unwrap();
     let Some(line) = measured(&b) else { return };
     assert_eq!(line["busiest_by"], "window");
@@ -89,6 +100,14 @@ fn a_job_with_more_to_do_than_its_share_says_it_was_held_back_and_an_idle_one_do
     b.caps(1, 512);
     let Some((line, _)) = busy(&b, 1, 2, "2") else { return };
     let used = number(&line, "busiest_milli");
+    if cfg!(target_os = "macos") {
+        // Nothing keeps a job to its CPUs there, nor says that it waited for one, as when other programs take them.
+        assert_eq!(line["held_back"] == "share", used >= 850, "{line}");
+        success(run(&b, (1, 64), &["/bin/sleep", "1"]));
+        let idle = measured(&b).unwrap();
+        assert!(idle.get("held_back").is_none() && number(&idle, "busiest_milli") < 100, "{idle}");
+        return;
+    }
     assert!(used <= 1050, "two processes share one CPU: {line}");
     // Other programs may take some of that CPU: then the job waited without using all of it.
     let why = if used >= 850 { "share" } else { "pressure" };
@@ -105,9 +124,14 @@ fn the_time_borg_gives_leftovers_to_end_does_not_make_a_need_look_smaller() {
     b.caps(1, 512);
     // One child of the shell may not outlive it, so `times` counts the busy one only.
     for left in ["sleep 60 &", "sh -c 'trap \"\" TERM; sleep 60; :' &"] {
-        success(run(&b, (1, 64), &["/bin/sh", "-c", &format!("{left} timeout 1.5 sh -c 'while :; do :; done'; {TIMES}")]));
+        success(run(&b, (1, 64), &["/bin/sh", "-c", &format!("{left} {}; {TIMES}", spin("1.5"))]));
         let used = fs::read_to_string(b.work().join("used")).unwrap().trim().parse().unwrap();
-        let Some(line) = measured(&b) else { return };
+        // macOS need not say what a process used that Borg had to stop: it is nobody's child any more.
+        let line = if cfg!(target_os = "macos") { last(&b) } else { measured(&b).unwrap_or_default() };
+        if line.is_null() {
+            return;
+        }
+        assert!(line["measured"] == "whole" || cfg!(target_os = "macos"), "{line}");
         assert!(number(&line, "released_ms") - number(&line, "ended_ms") >= 1900, "{line}");
         assert_life((line, used), 1);
     }
@@ -131,6 +155,66 @@ fn a_command_whose_work_a_daemon_may_do_is_measured_in_part() {
     assert_eq!(kind["runs"][1]["measured"], "partial", "{file}");
 }
 
+/// How much each process of the short job below holds.
+const HOLDS: usize = 40;
+
+/// Most commands are short. A look from before the start, when there was only a waiting borg, must not pass for one.
+#[test]
+fn a_job_of_little_more_than_a_second_is_measured_with_all_its_processes() {
+    let b = Boxed::new("used-short");
+    b.caps(2, 1024);
+    let mut cmd = run(&b, (2, 512), &["/bin/sh", "-c", "for i in 1 2 3 4; do \"$0\" --exact used::stand_in >/dev/null & done; wait"]);
+    cmd.arg(std::env::current_exe().unwrap()).env("BORG_TEST_HOLDS", "1");
+    success(cmd);
+    let Some(line) = measured(&b) else { return };
+    assert!(line["peak_by"] == "processes" || line["peak_by"] == "cgroup", "{line}");
+    assert!((4 * HOLDS as u64..8 * HOLDS as u64).contains(&number(&line, "peak_mib")), "{line}");
+}
+
+/// Borg has no safe way to stop what left the job's process group there, so it neither waits for it nor stops it.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_process_that_left_the_group_does_not_hold_up_the_job_and_goes_on() {
+    let b = Boxed::new("used-detached");
+    b.caps(1, 512);
+    success(run(&b, (1, 64), &["/bin/sh", "-c", "set -m; (sleep 6; echo done >left) >/dev/null 2>&1 </dev/null & sleep 1.2"]));
+    let left = b.work().join("left");
+    assert!(!left.exists(), "the job waited for it");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(&left).unwrap_or_default() != "done\n" {
+        assert!(std::time::Instant::now() < until, "it was stopped");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// By itself no test: what [`client`] starts on macOS, and the processes of the short job.
+#[test]
+fn stand_in() {
+    if std::env::var_os("BORG_TEST_HOLDS").is_some() {
+        let held = vec![1_u8; HOLDS << 20];
+        std::thread::sleep(Duration::from_millis(1100));
+        std::hint::black_box(held);
+    }
+    if std::env::var_os("BORG_TEST_CLIENT").is_some() {
+        std::thread::sleep(Duration::from_millis(2500));
+    }
+}
+
+/// Puts a program called `docker` into the work tree. Returns the shell line that starts it for 2.5 seconds.
+fn client(b: &Boxed) -> &'static str {
+    fs::create_dir(b.work().join("bin")).unwrap();
+    let docker = b.work().join("bin/docker");
+    if cfg!(target_os = "macos") {
+        // A process has the name of the file there, not of a link to it, and a copy of a system program is not run.
+        let program = std::env::current_exe().unwrap();
+        fs::hard_link(&program, &docker).or_else(|_| fs::copy(&program, &docker).map(drop)).unwrap();
+        "BORG_TEST_CLIENT=1 ./bin/docker --exact used::stand_in >/dev/null"
+    } else {
+        symlink("/bin/sh", docker).unwrap();
+        "./bin/docker -c 'sleep 2.5; :'"
+    }
+}
+
 /// Named on the command line or started by a script: what the client uses is not what the command needs, so the
 /// room that was asked for stays reserved.
 #[test]
@@ -142,7 +226,7 @@ fn a_command_that_lets_a_daemon_work_keeps_what_it_asked_for() {
         return;
     }
     symlink("/bin/sh", b.work().join("docker")).unwrap();
-    fs::write(b.work().join("image"), "./docker -c 'sleep 2.5; :'\n:\n").unwrap();
+    fs::write(b.work().join("image"), format!("{}\n:\n", client(&b))).unwrap();
     for argv in [&["./docker", "-c", "sleep 0.6; :"][..], &["/bin/sh", "-c", "./docker -c 'sleep 0.6; :'; :"], &["/bin/sh", "./image"]] {
         for _ in 0..4 {
             let out = success(run(&b, (2, 64), argv));
@@ -164,9 +248,8 @@ fn a_target_that_lets_a_daemon_work_is_not_sized_by_the_other_targets() {
         return;
     }
     // Stands in for make, which not every machine has.
-    fs::write(b.work().join("make"), "#!/bin/sh\ncase $1 in lint) sleep 0.6;; *) ./docker -c 'sleep 2.5; :';; esac\n:\n").unwrap();
+    fs::write(b.work().join("make"), format!("#!/bin/sh\ncase $1 in lint) sleep 1.2;; *) {};; esac\n:\n", client(&b))).unwrap();
     fs::set_permissions(b.work().join("make"), PermissionsExt::from_mode(0o755)).unwrap();
-    symlink("/bin/sh", b.work().join("docker")).unwrap();
     let target = |argv: &[&str]| {
         let out = success(run(&b, (2, 64), argv));
         let text = fs::read_to_string(b.state("jobs.jsonl")).unwrap();

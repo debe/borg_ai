@@ -471,7 +471,7 @@ borg schedule: J12 requested 4096 MiB, gets 900: used at most 720 MiB in 12 runs
   `--cpu`), and a command whose work a daemon outside the job does: `docker`, `podman`, `bazel` and the like, and
   Gradle without `--no-daemon`. Borg knows them by the command line, also in `sh -c '...'`. There the reservation you
   ask for stays: give `--memory-mib` for what the daemon needs.
-- On Linux Borg also sees such a client, but not Gradle's, when a script or a make target runs it. Then the command keeps
+- Borg also sees such a client, but not Gradle's, when a script or a make target runs it. Then the command keeps
   its reservation as long as that run is among its last 20. While its kind has such a run among its last 20,
   no command is sized by the kind. A run before Borg has seen the client may still get less.
 - Borg cannot see a client that is part of another program, as in tests that start containers through a library,
@@ -564,7 +564,16 @@ borg evolution --max-cpu 4 --max-memory-mib 8192 --apply      # auto restores th
   job and changing its share while it runs need a delegated cgroup v2 with `cgroup.kill` (and `cpuset` for
   CPUs; `memory` and Linux 6.16 or newer for RAM). Without it, a job keeps its first placement, and stopping
   it covers only its original process group.
-- **macOS:** Borg decides only when a job starts.
+- **macOS:** Borg decides when a job starts, and measures it. It does not keep a job to its CPUs or change a running one, and
+  stopping a job covers only its process group.
+  - **When:** the memory that is really free counts, and none is while the system says that memory is short. A job that finds no
+    other one running starts all the same, since a Mac often keeps its memory nearly full. With little memory free, jobs
+    run one after another.
+  - **What a job uses** is asked of its processes once a second. Memory they share, also after a fork, counts for each
+    of them, and mapped files for none.
+  - **What can be missed:** a process that left the job's process group and whose parent ended before Borg looked, and what
+    `launchd` starts for the job. A process of another user, as with `sudo`, hides what it
+    uses. If the last CPU time of a process was not seen, or one hid it, the run is `partial`.
 
 For live memory control without root, run one job in its own user service:
 
@@ -632,10 +641,10 @@ terminal or your job. If the disk is busy, one such process waits; if it is stop
 | Field | Holds |
 |---|---|
 | `busiest_milli` | The most CPUs it used on average over about 5 seconds, in thousandths. A shorter one counts over its whole run, without the time Borg gives processes it left behind to end |
-| `busiest_by` | `window` or `life`, both from its cgroup. `reaped`: a job under 5 seconds without a cgroup, only its processes that ended |
+| `busiest_by` | `window` or `life`, both from its cgroup, or on macOS from its processes. `reaped`: a job under 5 seconds without a cgroup, only its processes that ended |
 | `peak_mib` | Its peak memory. Never less than its largest process used, and that is never under about 10 MB, the size of the `borg` that became the command |
-| `peak_by` | How Borg looked at the whole job. `cgroup`: the kernel's peak of the whole job. `processes`: the largest sum over its processes, looked at once a second; files and shared memory count once, by the process that has most of them, and a shorter peak can be missed. `largest`: only its largest process, so the job may have used more |
-| `held_back` | `share`: it used at least 85% of its CPUs. `pressure`: its processes waited for a CPU at least 10% of a window, though the share was not used up. `no`: neither |
+| `peak_by` | How Borg looked at the whole job. `cgroup`: the kernel's peak of the whole job. `processes`: the largest sum over its processes, looked at once a second; files count once, by the process that has most of them, and shared memory as often as it is really there; and a shorter peak can be missed ([on macOS](#linux-and-macos) shared memory counts for each). `largest`: only its largest process, so the job may have used more |
+| `held_back` | `share`: it used at least 85% of its CPUs. `pressure`: its processes waited for a CPU at least 10% of a window, though the share was not used up. `no`: neither. macOS tells only the first |
 | `measured` | `whole`, or `partial` when Borg missed a part: the job needed at least this much. A client of a daemon that Borg knows, such as `docker build` or `gradle` without `--no-daemon`, is always `partial`, because the work is done outside the job ([which ones Borg knows](#what-a-job-gets)). The `outcome` says whether it was cancelled, which also cuts the need short |
 
 A job that never ran has none of these.

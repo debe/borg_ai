@@ -965,6 +965,8 @@ mod tests {
             let own = Limits { capacity: Capacity { available_mib, ..CAPACITY }, ..poll.own };
             let poll = Poll { policy: crate::evolution::Policy::default(), own };
             let award = award(&poll, Demand { memory_mib: 40_000, ..request }, request).unwrap();
+            // The only job starts on a Mac whatever is free.
+            let reserved = if cfg!(target_os = "macos") { 4096 } else { reserved };
             assert_eq!((award.grant.base.memory_mib, award.grant.current.memory_mib, award.soft_limit), (reserved, reserved, true));
         }
     }

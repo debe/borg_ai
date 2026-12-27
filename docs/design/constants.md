@@ -44,6 +44,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/schedule/io/counters.rs` | `DISK_FIELDS_BETWEEN_READS_AND_WRITES` | 3 | Skip merges, sectors and time between read and write completions in diskstats |
 | `borg/src/schedule/leaf/linux/controls.rs` | `NONBLOCK_MEMORY_HIGH` | Linux 6.16 | First upstream kernel with nonblocking soft-threshold writes |
 | `borg/src/schedule/leaf/linux/members.rs` | `OWN_LINKS` | 2 | Links of a cgroup directory without groups in it; each group adds one |
+| `borg/src/schedule/platform.rs` | `NORMAL` | 1 | macOS says so while memory is not short; 2 is a warning and 4 critical, and then no memory counts as free |
 | `borg/src/schedule/leaf/linux/nest.rs` | `MANAGER_WAIT` | 2 s | How long systemd may take to confirm a dedicated service; without an answer the job keeps static placement |
 | `borg/src/schedule/leaf/linux/scope.rs` | `DEFAULT_WEIGHT` | 100 | `cpu.weight` of a group nobody gave one: what a borrower gets with its share |
 | `borg/src/schedule/leaf/linux/scope.rs` | `UNBOUND`, `BARELY` | `max 100000`, `1000 100000` | `cpu.max` of a group without a limit, and the least time the kernel takes, 1 ms, in its usual period of 100 ms: a borrower that is in the way of a job it cannot give way to gets 1% of a CPU, enough to see a stop signal |
@@ -181,6 +182,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/schedule/leaf/linux/sweep.rs` | `AT_ONCE` | 64 groups | One launch removing every group that ended jobs left behind; the next one goes on |
 | `borg/src/schedule/usage.rs` | `KEYS` | 256 | Commands and kinds in usage.json, as many as `PROFILES` |
 | `borg/src/schedule/gauge.rs` | `LOOK` | 1 s | The memory of all processes of a job is summed no more often, nor are their names looked at |
+| `borg/src/schedule/leaf/darwin.rs` | `LOOK`, `PASSES` | 1 s, 4 | On macOS the owner of a job lists the processes of the machine no more often while the command runs; a look in which a process ended is taken again at most so often, since its CPU time may be in two places |
 | `borg/src/schedule/io.rs` | `SUSTAINED` | 2 s | A burst of fast samples is not sustained I/O pressure |
 | `borg/src/schedule/io/counters.rs`, `borg/src/schedule/control/window.rs` | `MAX_GAP` | 1 s | A sampling gap longer than two ordinary intervals breaks continuity |
 | `borg/src/schedule/control.rs` | `MIN_MEMORY_SAVING_PCT`, `MEMORY_GROWTH_DIVISOR` | 10%, 4 | Avoid tiny idle returns and grow by at most a quarter per adjustment |
@@ -373,6 +375,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/schedule/model.rs` | `CYCLE`, `ARMS`, `BASELINE` | 20, 3, 1 | Combined probe and refresh cadence; reference width between its two immediate neighbors |
 | `borg/src/schedule/io/counters.rs` | `NS_PER_SECOND`, `PERCENT` | 10⁹, 100 | Disk and pressure rate units |
 | `borg/src/schedule/control/window.rs` | `NS_PER_US` | 1,000 | Compare cumulative PSI microseconds with elapsed nanoseconds |
+| `borg/src/schedule/leaf/darwin.rs` | `NS_PER_US` | 1,000 | The clock of the macOS kernel counts in nanoseconds, a job in microseconds |
 | `borg/src/schedule/leaf/linux/controls.rs` | `MEMORY_MARGIN` | 5/4 | Revalidate the same quarter margin in bytes immediately before a return |
 | `borg/src/clock.rs` | `DAY_MS` | 24 h | A unit. Every "a day" or "a week" in borg is a multiple of it |
 | `borg-web/ui/src/util.rs` | `DAY_MS`, `DAY_S` | 24 h | clock.rs `DAY_MS` (the page is a wasm workspace of its own) |
@@ -445,6 +448,7 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/schedule/model.rs` | `WALL_WEIGHT`, `GAIN_BAR` | 4, 95% | Favor wall time while charging width; require a five percent cost improvement |
 | `borg/src/schedule/sizing.rs` | `ENOUGH` | 3 | Fewer usable runs say nothing about a need |
 | `borg/src/schedule/lend.rs` | `WINDOW` | 3 s | CPUs are lent after they were idle for so long on average, and the next borrower starts so long after the last: six samples, longer than the pause between two steps of a build |
+| `borg/src/schedule/leaf/darwin.rs` | `MORE` | 64 | Room for processes that start between counting and listing them; if it is too little, the list is asked for again |
 | `borg/src/schedule/leaf/linux/scope.rs` | `LOOK` | 5 ms | How often to look whether systemd has made the scope, which takes some 4 ms |
 | `borg/src/schedule/protocol/sizing.rs` | `TURNS` | 5 | Every fifth smaller share of memory is the full request |
 | `borg/src/select/policy.rs` | `ALPHA` | 0.10 | The share of the fixed rule's replayed quality (mistakes avoided) the learned policy may risk below it while it learns, at the gate and in the monitor; a quality bound, not a cost. The default of a collective's `risk` (collectives.json, select.rs `risk_of`), the engineer's tolerance: the gate's allowance in a decision is the ledger's (accrued at `ALPHA`) scaled by `risk` / `ALPHA`, for deviations on evidence and the question-count test alike; `risk` 0 turns the test off. The monitor keeps `ALPHA`. Kept by dated decision, 2026-10-31, with the allowance scaling with the fixed rule's modelled value: about one deviation in 9 to 10 checks in both main stores (a team store's allowance 0.076, spent by a ledger quantile of −0.102) |
@@ -523,6 +527,8 @@ shown, never capped by default. Only an engineer who sets the optional per-colle
 | `borg/src/schedule/gauge.rs` | `WINDOW` | 5 s | The time over which a job counts as busy: longer than a burst, short beside a build |
 | `borg/src/schedule/lend.rs` | `WORTH`, `PRESSED_PCT` | 2, 50% | A job starts on idle CPUs when half of those it asks for are idle: fewer would hold its memory for long without getting anywhere, and jobs used a third of what they reserved. A job that waited for a CPU for half of the time already needs more than it has; a build with more threads than CPUs waits now and then without that |
 | `borg/src/schedule/gauge.rs` | `CLOSE_PCT`, `WAITING_PCT` | 85%, 10% | A job is held back by this much of its share in use, or a process waiting this much of the time; as `CPU_BUSY_PCT` and `CPU_STALL_PCT` |
+| `borg/src/schedule/leaf.rs` | `REST`, `CHANGE` | 50, 1/4 | How much shared memory is really there is looked up for at most 2% of the time, but at once when the counted amount changed by more than a quarter |
+| `borg/src/schedule/leaf/linux/members.rs` | `CLOSER` | 1/20 | A smaller part of a job's memory that is shared is taken as it is counted |
 | `borg/src/schedule/io.rs` | `STREAK`, `STALL_PCT`, `RECOVER_PCT` | 4, 10%, 5% | Four active, stalled intervals to back off; four below the lower threshold to recover |
 
 The fixed selection rule, the default (and the learned policy's wherever it has no evidence to deviate and its gate admits no test).

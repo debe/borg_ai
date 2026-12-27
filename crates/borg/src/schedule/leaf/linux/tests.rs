@@ -795,17 +795,17 @@ fn resident_memory_counts_every_process_and_one_that_is_gone_as_nothing() {
     let pages: u64 = statm.split(' ').nth(1).unwrap().parse().unwrap();
     let shared: u64 = statm.split(' ').nth(2).unwrap().parse().unwrap();
     fixture.set("cgroup.procs", &format!("{me}\n"));
-    let one = fixture.leaf.resident_bytes().unwrap();
+    let one = fixture.leaf.resident_bytes(&mut Share::default()).unwrap();
     assert!(one >= pages * 4096 / 2, "{one} bytes, {pages} pages");
     fixture.set("cgroup.procs", &format!("{me}\n{me}\n4194305\n"));
-    let two = fixture.leaf.resident_bytes().unwrap();
+    let two = fixture.leaf.resident_bytes(&mut Share::default()).unwrap();
     // No process can have the last number. Other tests of this process change its size meanwhile.
     assert!(two > one && two < one * 2 - shared * 4096 / 2, "{one} and {two} bytes, {shared} pages shared");
     fixture.set("cgroup.procs", "4194305\n");
-    assert_eq!(fixture.leaf.resident_bytes(), None, "nobody left is not a job without memory");
+    assert_eq!(fixture.leaf.resident_bytes(&mut Share::default()), None, "nobody left is not a job without memory");
     fixture.set("memory.current", "4096\n");
     fixture.set("cpu.stat", "usage_usec 1500\nuser_usec 1000\n");
-    assert_eq!((fixture.leaf.memory_bytes(), fixture.leaf.cpu_used_us()), (Some(4096), Some(1500)));
+    assert_eq!((fixture.leaf.memory_bytes(&mut Share::default()), fixture.leaf.cpu_used_us()), (Some(4096), Some(1500)));
 }
 
 /// Its mask cannot be read and it is in no group any more, as with one that escaped. But it did not.

@@ -31,6 +31,8 @@ pub(super) struct Snapshot {
     lent: u32,
     overflow: bool,
     occupied: CpuSet,
+    /// Some job is past admission.
+    active: bool,
     pub waiting: bool,
     drift: bool,
     io_stalled: bool,
@@ -63,6 +65,7 @@ pub(super) fn snapshot(rows: &[Row]) -> Snapshot {
         if row.phase == Phase::Waiting {
             continue;
         }
+        state.active = true;
         if row.lend.borrows() {
             state.lent = state.lent.saturating_add(row.grant.current.cpu);
         }
@@ -128,10 +131,17 @@ impl Snapshot {
         let local = limits.capacity.cpu.saturating_sub(local_used);
         let cpu = total.cpu.saturating_sub(self.used.cpu).min(free).min(local);
         // Available memory is already free: don't subtract reservations from it again.
-        let memory_mib = total.memory_mib.saturating_sub(self.used.memory_mib).min(limits.capacity.available_mib.unwrap_or(u64::MAX));
+        let open = open_mib(limits.capacity.available_mib, !self.active, cfg!(target_os = "macos"));
+        let memory_mib = total.memory_mib.saturating_sub(self.used.memory_mib).min(open);
         let over_budget = self.excess(limits).any();
         Pool { spare: Demand { cpu, memory_mib }, free_ids, waiting: self.waiting, over_budget, drift: self.drift }
     }
+}
+
+/// How much of the memory that is not reserved may be given out. What is `available` bounds it, but a Mac keeps its memory
+/// nearly full: there (`crowded`) a job that would be `alone` starts anyway, or it might wait for ever.
+fn open_mib(available: Option<u64>, alone: bool, crowded: bool) -> u64 {
+    available.filter(|_| !(alone && crowded)).unwrap_or(u64::MAX)
 }
 
 pub(super) fn pool(rows: &[Row], limits: &Limits) -> Pool {
@@ -463,8 +473,21 @@ mod tests {
         assert_eq!(select(&rows, |_| Some(limits), 0), Selection::Wait); // Free CPU, not enough memory.
         assert_eq!(select(&rows[1..], |_| Some(limits), 0), winner(2, [7]));
         limits.capacity.available_mib = Some(1);
-        assert_eq!(select(&rows[1..], |_| Some(limits), 0), Selection::Wait); // Transient memory guard.
+        // Transient memory guard, which does not hold back the only job on a Mac.
+        assert_eq!(select(&rows[1..], |_| Some(limits), 0), if cfg!(target_os = "macos") { winner(2, [7]) } else { Selection::Wait });
         assert!(!pool(&rows[..1], &limits).waiting); // Cancelled waiter no longer recalls loans.
+    }
+
+    #[test]
+    fn memory_that_is_not_free_holds_back_the_second_job_but_on_a_mac_not_the_only_one() {
+        assert_eq!([(true, true), (false, true), (true, false), (false, false)].map(|(alone, mac)| open_mib(Some(3), alone, mac)), [u64::MAX, 3, 3, 3]);
+        assert_eq!(open_mib(None, false, true), u64::MAX);
+        let mut limits = limits(2, 8, [7, 42]);
+        limits.capacity.available_mib = Some(1);
+        let rows = [running(1, demand(1, 1), [7]), waiting(2, demand(1, 2), &limits)];
+        assert_eq!(select(&rows, |_| Some(limits), 0), Selection::Wait);
+        let alone = if cfg!(target_os = "macos") { winner(2, [7]) } else { Selection::Wait };
+        assert_eq!(select(&rows[1..], |_| Some(limits), 0), alone);
     }
 
     #[test]
@@ -476,6 +499,8 @@ mod tests {
         for ticket in 2..=4 {
             rows.push(waiting(ticket, demand(1, 64), &high));
         }
+        // On a Mac what is free counts only beside another job.
+        rows.push(running(9, demand(0, 0), []));
         let choose = |rows: &[Row], older| select(rows, |row| Some(if row.ticket == 1 { older } else { high }), 0);
         for ticket in [2, 3] {
             assert_eq!(choose(&rows, low), winner(ticket, [7]));

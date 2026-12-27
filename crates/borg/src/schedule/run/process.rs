@@ -11,7 +11,7 @@ struct State {
     live: bool,
 }
 
-pub(super) fn identity(pid: u32) -> io::Result<Process> {
+pub(in crate::schedule) fn identity(pid: u32) -> io::Result<Process> {
     let birth = crate::procs::stat(pid).map(|(_, _, birth)| birth).or_else(|| probe(pid).map(|s| s.birth));
     Ok(Process { pid, birth: birth.ok_or_else(|| io::Error::other("could not read schedule child identity"))? })
 }

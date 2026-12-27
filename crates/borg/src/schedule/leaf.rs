@@ -1,7 +1,10 @@
-//! Owned cgroup accounting and controls. Unsupported platforms keep static/advisory placement.
+//! Owned cgroup accounting and controls. macOS has none: there a job is the list of its processes, which are measured
+//! one by one (darwin.rs), and its placement stays advisory.
+
+use std::time::Instant;
 
 /// The counter baseline and its monotonic instant must travel together to the pre-write PSI check.
-pub(super) type Reading<'a> = (&'a super::Counters, std::time::Instant);
+pub(super) type Reading<'a> = (&'a super::Counters, Instant);
 
 /// Coverage is an observation, not an I/O result. In particular, a failed final membership
 /// check can be the only evidence of an escape before the leader returns.
@@ -9,6 +12,50 @@ pub(super) type Reading<'a> = (&'a super::Counters, std::time::Instant);
 pub(super) struct Attempt {
     pub coverage: Coverage,
     pub sent: bool,
+}
+
+/// What a view finds when it looks at a job.
+pub(super) struct Look {
+    /// The CPU time was read between these two.
+    pub begun: Instant,
+    pub done: Instant,
+    pub cpu_used_us: Option<u64>,
+    pub memory_bytes: Option<u64>,
+}
+
+/// How much of a job's shared memory is really there, from the last time that was looked up.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Share {
+    /// This much was there, of this much counted.
+    part: Option<(u64, u64)>,
+    next: Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl Share {
+    /// Baseline: looking it up takes at most one part in this many of the time while the job stays as it is. It took 2 to 4 ms for 600 MB, and half a
+    /// second for 32 processes that share 4 GB.
+    const REST: u32 = 50;
+
+    /// Baseline: if the counted memory changed by more than one part in this many, other processes may have it now.
+    const CHANGE: u64 = 4;
+
+    fn due(&self, now: Instant, counted: u64) -> bool {
+        self.next.is_none_or(|next| now >= next) || self.part.is_none_or(|(_, of)| counted.abs_diff(of) > of / Self::CHANGE)
+    }
+
+    fn learn(&mut self, there: u64, counted: u64, began: Instant, done: Instant) {
+        self.part = Some((there, counted));
+        self.next = done.checked_add(done.saturating_duration_since(began).saturating_mul(Self::REST));
+    }
+
+    /// As much of `counted` as was there the last time, or all of it.
+    fn of(&self, counted: u64) -> u64 {
+        let Some((there, of)) = self.part else { return counted };
+        let part = (u128::from(counted) * u128::from(there)).checked_div(u128::from(of));
+        part.and_then(|part| u64::try_from(part).ok()).unwrap_or(counted)
+    }
 }
 
 /// A narrower grant still fits the reservation but cannot train a fixed-width comparison.
@@ -114,19 +161,20 @@ pub(super) fn checked_pool(rows: &mut [super::Row], limits: &super::Limits, pinn
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(super) use linux::{Creation, Leaf, Manager, Nest, Pace, Scope, ready, remove_retired, retains, running};
+pub(super) use linux::{Creation, Leaf, Manager, Nest, Pace, Scope, Sight, ready, remove_retired, retains, running};
+
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(any(test, target_os = "macos"))]
+#[cfg_attr(target_os = "linux", allow(dead_code, reason = "only macOS asks about each process, the decisions are tested here too"))]
+mod tree;
 
 #[cfg(target_os = "macos")]
 mod advisory {
     use std::io;
 
-    use crate::schedule::{Backend, Counters, CpuSet, Grant, LeafId, Pending, Process, Row};
-
-    pub(in crate::schedule) struct Leaf(LeafId);
-
-    fn unavailable() -> io::Error {
-        io::Error::new(io::ErrorKind::Unsupported, "job cgroups are unavailable")
-    }
+    use super::Leaf;
+    use crate::schedule::{Backend, Grant, LeafId, Process, Row};
 
     /// No group here can give way to another one, so nothing is lent and none is ever found. It is not an empty enum: to
     /// the compiler everything after a call that returns one would be unreachable.
@@ -171,104 +219,12 @@ mod advisory {
         }
     }
 
-    impl Leaf {
-        pub(in crate::schedule) fn create(_owner: Process, _ticket: u64, _sibling: bool, _key: blake3::Hash) -> io::Result<Option<Self>> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn claim(_owner: Process, _ticket: u64, _id: LeafId, _beside: u32) -> io::Result<Self> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn killer(&self) -> io::Result<Option<std::fs::File>> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn open(_row: &Row) -> io::Result<Self> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn id(&self) -> &LeafId {
-            &self.0
-        }
-
-        pub(in crate::schedule) fn place(&self, _child: Process, _grant: &Grant, _soft_limit: bool) -> io::Result<Option<Backend>> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn read(&self, _name: &'static str, buffer: &mut String) -> io::Result<()> {
-            buffer.clear();
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn sample(&mut self) -> Counters {
-            Counters::default()
-        }
-
-        pub(in crate::schedule) fn interval_peak(&mut self) -> Option<u64> {
-            None
-        }
-
-        pub(in crate::schedule) fn coverage(&self, _grant: &Grant, _pending: Option<&Pending>) -> super::Coverage {
-            super::Coverage::Drift
-        }
-
-        pub(in crate::schedule) fn apply(
-            &mut self,
-            _write: crate::schedule::protocol::Write<'_>,
-            _last: super::Reading<'_>,
-            _attempt: &mut super::Attempt,
-        ) -> io::Result<()> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn empty(&self) -> bool {
-            false
-        }
-
-        pub(in crate::schedule) fn ask(&self, _group: libc::pid_t, _signal: libc::c_int) -> io::Result<()> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn resident_bytes(&self) -> Option<u64> {
-            None
-        }
-
-        pub(in crate::schedule) fn runs_client(&self) -> bool {
-            false
-        }
-
-        pub(in crate::schedule) fn lodge(&self, _child: Process) -> io::Result<()> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn confine(&self, _ids: &CpuSet) -> io::Result<()> {
-            Err(unavailable())
-        }
-
-        pub(in crate::schedule) fn strain(&self) -> Option<(u64, u64)> {
-            None
-        }
-
-        pub(in crate::schedule) fn cpu_used_us(&self) -> Option<u64> {
-            None
-        }
-
-        pub(in crate::schedule) fn memory_bytes(&self) -> Option<u64> {
-            None
-        }
-
-        pub(in crate::schedule) fn remove(&self) -> io::Result<()> {
-            Err(unavailable())
-        }
-    }
-
     pub(in crate::schedule) fn running(_leaf: Option<&Leaf>, _child: Process, grant: &Grant) -> super::Coverage {
         if grant.backend == Backend::Advisory { super::Coverage::Exact } else { super::Coverage::Drift }
     }
 
     pub(in crate::schedule) fn remove_retired(_owner: Process, _ticket: u64, _id: &LeafId) -> io::Result<()> {
-        Err(unavailable())
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub(in crate::schedule) fn retains(row: &Row) -> bool {
@@ -277,4 +233,6 @@ mod advisory {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use advisory::{Leaf, Manager, Pace, Scope, remove_retired, retains, running};
+pub(super) use advisory::{Manager, Pace, Scope, remove_retired, retains, running};
+#[cfg(target_os = "macos")]
+pub(super) use darwin::{Leaf, Sight};

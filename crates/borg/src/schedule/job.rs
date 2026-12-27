@@ -183,7 +183,7 @@ impl<'e> QueueEvent for Launch<'_, 'e> {
         let grant = &self.job.controller.grant;
         let leaf = self.job.leaf.as_ref();
         let row = q.owned(lease.ticket(), lease.owner())?;
-        if row.phase != Phase::Running || row.child != Some(self.child) || &row.grant != grant || row.leaf.as_ref() != leaf.map(Leaf::id) {
+        if row.phase != Phase::Running || row.child != Some(self.child) || &row.grant != grant || row.leaf.as_ref() != leaf.and_then(Leaf::recorded) {
             return Err(store::invalid("lost launch identity"));
         }
         let limits = super::limits_for(0, leaf)?;
@@ -218,7 +218,12 @@ impl Job<'_> {
             leaf.remove()?;
             self.leaf = None;
         }
-        Ok((platform::pin(child.pid, &self.controller.grant.cpu_ids)?, None))
+        let backend = platform::pin(child.pid, &self.controller.grant.cpu_ids)?;
+        #[cfg(target_os = "macos")]
+        {
+            self.leaf = Some(Leaf::of(self.lease.owner(), child));
+        }
+        Ok((backend, None))
     }
 
     /// Persists the recovery identity before any task moves. Only this fresh, empty leaf can supply a zero baseline for
@@ -244,13 +249,16 @@ impl Job<'_> {
         Ok((Backend::Advisory, killer))
     }
 
-    /// Reads the counters, all absent without a cgroup, and gives them to the gauge.
+    /// Reads the counters, all absent without a cgroup, and gives them to the gauge. On macOS there is only the CPU time,
+    /// every second.
     fn counters(&mut self, take: fn(&mut Gauge, Span, u32, &Counters)) -> Counters {
         let begun = self.started.elapsed();
         let counters = self.leaf.as_mut().map_or_else(Counters::default, Leaf::sample);
         if let Some(gauge) = &mut self.gauge {
             take(gauge, Span { begun, done: self.started.elapsed() }, self.controller.grant.current.cpu, &counters);
         }
+        #[cfg(target_os = "macos")]
+        self.look_at_processes();
         counters
     }
 
@@ -265,11 +273,28 @@ impl Job<'_> {
         counters
     }
 
+    /// Each look at the processes finds all of it at once. One from before the start has no gauge to go to.
+    #[cfg(target_os = "macos")]
+    fn look_at_processes(&mut self) {
+        let Some(leaf) = &mut self.leaf else { return };
+        let (seen, whole) = (leaf.seen(), leaf.whole());
+        if let Some((gauge, seen)) = self.gauge.as_mut().zip(seen) {
+            let now = self.started.elapsed();
+            gauge.memory(now, seen.memory);
+            gauge.names(now, seen.client);
+        }
+        if !whole {
+            self.controller.strayed();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn look_at_processes(&mut self) {
         let (Some(gauge), Some(leaf)) = (&mut self.gauge, &self.leaf) else { return };
         let now = self.started.elapsed();
         if gauge.wants_memory(now) {
-            gauge.memory(now, leaf.resident_bytes());
+            let bytes = leaf.resident_bytes(&mut gauge.share);
+            gauge.memory(now, bytes);
         }
         if gauge.wants_names(now) {
             gauge.names(now, leaf.runs_client());
@@ -314,7 +339,7 @@ impl Job<'_> {
     fn ending(&mut self, exit: &run::Exit, feedback: Option<&Observation>) -> Ending {
         let cpu_ms = match feedback {
             Some(sample) => sample.cpu_ms,
-            None if exit.launched => self.sample().cpu_usage_us.map(|us| us / 1000).or(exit.cpu_ms),
+            None if exit.launched => cpu_ms(&self.sample(), exit),
             None => None,
         };
         let gauge = self.gauge.take().filter(|_| exit.launched);
@@ -489,6 +514,10 @@ impl run::Supervisor for Job<'_> {
             .ok_or_else(|| io::Error::other("the job's placement, a neighbour's placement or the resource limits changed before launch"))?;
         self.started = Instant::now();
         self.gauge = Some(Gauge::start(&self.placed));
+        #[cfg(target_os = "macos")]
+        if let Some(leaf) = &mut self.leaf {
+            leaf.begin();
+        }
         if let Some(tracker) = &mut self.tracker {
             tracker.start(self.started);
         }
@@ -501,6 +530,9 @@ impl run::Supervisor for Job<'_> {
 
     fn exited(&mut self, stopped: bool) {
         self.trail.exited(stopped);
+        // What it and its children used in all is only there until it is waited for.
+        #[cfg(target_os = "macos")]
+        self.counters(Gauge::read);
         if self.loan.as_ref().is_some_and(Loan::borrows) {
             self.trail.borrowed(millis(self.started.elapsed()));
         }
@@ -509,6 +541,7 @@ impl run::Supervisor for Job<'_> {
     fn tick(&mut self, leader_live: bool) {
         let counters = self.sample();
         let sampled = Instant::now();
+        #[cfg(target_os = "linux")]
         self.look_at_processes();
         let stalled = self.tracker.as_mut().zip(self.leaf.as_ref()).and_then(|(tracker, leaf)| tracker.sample(leaf));
         #[cfg(target_os = "linux")]
@@ -562,10 +595,18 @@ impl run::Supervisor for Job<'_> {
     }
 
     fn strayed(&mut self) {
-        if self.leaf.is_some() {
+        // Without a cgroup nothing says that its tree is empty.
+        if self.leaf.as_ref().and_then(Leaf::recorded).is_some() {
             self.controller.strayed();
         }
     }
+}
+
+/// What a job used in all. A cgroup has counted everything. The processes of macOS may end unseen, but what the command and
+/// the children it waited for used is known for sure.
+fn cpu_ms(counters: &Counters, exit: &run::Exit) -> Option<u64> {
+    let counted = counters.cpu_usage_us.map(|us| us / 1000);
+    if cfg!(target_os = "macos") { counted.max(exit.cpu_ms) } else { counted.or(exit.cpu_ms) }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -687,7 +728,7 @@ impl Trace {
         if controller.uncertain {
             sample.stability.invalidate();
         }
-        sample.cpu_ms = counters.cpu_usage_us.map(|us| us / 1000).or(exit.cpu_ms);
+        sample.cpu_ms = cpu_ms(&counters, exit);
         sample.quality = if counters.peak_bytes.is_some_and(|n| n > 0) && counters.high.is_some() && counters.tree_high.is_some() && counters.oom.is_some() {
             Quality::Cgroup
         } else {

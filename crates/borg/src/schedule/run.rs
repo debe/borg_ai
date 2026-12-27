@@ -17,6 +17,8 @@ use crate::evolution::Guard;
 use crate::runner::Watchdog;
 
 pub(super) use child::{launch, program};
+#[cfg(target_os = "macos")]
+pub(super) use process::identity;
 
 /// Method: cancellation, admission, lock and receipt polling bound the delay to the next observation.
 pub(super) const POLL: Duration = Duration::from_millis(50);

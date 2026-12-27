@@ -3,6 +3,21 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
+## 0.19.0 (unreleased)
+
+### Added
+
+- macOS: Borg measures what each job uses. `borg top`, `borg web` and `borg schedule status` show its CPUs and memory, and the
+  next run of the command gets the memory it needs.
+- macOS: a second job waits until enough memory is really free. A job starts at once if no other one runs, so with little
+  memory free jobs run one after another.
+
+### Fixed
+
+- Java with ZGC keeps its heap in shared memory. Two such processes in a job were measured as one, so other jobs could
+  start on memory that was taken, and older Java versions made one process look too big. Shared memory now counts as often
+  as it is really there.
+
 ## 0.18.1 (2026-12-27)
 
 Jobs of many processes no longer reserve far more memory than they need, and the skill is much shorter.

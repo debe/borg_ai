@@ -70,7 +70,7 @@ pub(super) fn job_limits(policy: &Policy, pid: u32, buffer: &mut String, read: i
     Ok(limits)
 }
 
-/// Advisory capacity; Darwin has no Linux-style CPU IDs or per-job cgroups.
+/// Advisory capacity; Darwin has no Linux-style CPU IDs or per-job cgroups. The free memory is that of now.
 #[cfg(target_os = "macos")]
 pub(super) fn limits(policy: &Policy, _pid: u32) -> io::Result<Limits> {
     let cpu = u32::try_from(std::thread::available_parallelism()?.get()).map_err(|_| invalid("invalid Darwin CPU count"))?;
@@ -79,7 +79,44 @@ pub(super) fn limits(policy: &Policy, _pid: u32) -> io::Result<Limits> {
     }
     let mut bytes = [0; size_of::<u64>()];
     let value = sysctl(c"hw.memsize", &mut bytes)?.try_into().map_err(|_| invalid("invalid hw.memsize length"))?;
-    KernelLimits { cpu, memory: u64::from_ne_bytes(value), available: None }.apply((0..cpu).collect(), policy)
+    KernelLimits { cpu, memory: u64::from_ne_bytes(value), available: available() }.apply((0..cpu).collect(), policy)
+}
+
+// SAFETY: as `<mach/mach_init.h>` declares it, in the system library that every program has. It takes nothing and returns
+// a number. The libc crate has it too, but deprecated.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    safe fn mach_host_self() -> libc::mach_port_t;
+}
+
+/// None if the system does not tell.
+#[cfg(target_os = "macos")]
+fn available() -> Option<u64> {
+    // One port for the whole process: each call would count one more use of it.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: a plain C struct of integers, all zeroes valid.
+    let mut pages: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let host = *HOST.get_or_init(mach_host_self);
+    // SAFETY: the call writes at most `count` integers, the size of the struct.
+    let result = unsafe { libc::host_statistics64(host, libc::HOST_VM_INFO64, (&raw mut pages).cast(), &raw mut count) };
+    // SAFETY: sysconf only reads a constant of the system.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    let mut bytes = [0; size_of::<libc::c_int>()];
+    let pressure = sysctl(c"kern.memorystatus_vm_pressure_level", &mut bytes).ok().and_then(|value| Some(libc::c_int::from_ne_bytes(value.try_into().ok()?)));
+    (result == libc::KERN_SUCCESS).then(|| free_bytes((pages.free_count, pages.inactive_count), page, pressure))
+}
+
+/// What a new job can have without others being swapped out: free pages, among them those read ahead, and pages nobody used
+/// lately, which the system compresses or drops. Nothing once the system itself says that memory is short.
+#[cfg(any(test, target_os = "macos"))]
+fn free_bytes((free, inactive): (u32, u32), page: u64, pressure: Option<i32>) -> u64 {
+    /// Protocol: `kern.memorystatus_vm_pressure_level` is 1 for normal, 2 for a warning and 4 for critical.
+    const NORMAL: i32 = 1;
+    if pressure.is_some_and(|level| level > NORMAL) {
+        return 0;
+    }
+    (u64::from(free) + u64::from(inactive)).saturating_mul(page)
 }
 
 /// Mount and projected cgroup path in our namespace. PID zero selects the caller.
@@ -388,6 +425,20 @@ mod tests {
         assert_eq!((idle(&[0]), idle(&[0, 3]), idle(&[1, 3])), (Some(107), Some(115), Some(50)));
         assert_eq!(idle(&[0, 2]), None, "a CPU that is not there");
         assert_eq!(idle_ticks("cpu0 1 0 1 x 7\n", &[0].into_iter().collect()), None);
+    }
+
+    #[test]
+    fn a_mac_has_its_free_and_its_unused_pages_unless_it_says_that_memory_is_short() {
+        assert_eq!([None, Some(1), Some(2), Some(4)].map(|level| free_bytes((3, 5), 16384, level)), [8 * 16384, 8 * 16384, 0, 0]);
+        assert_eq!(free_bytes((u32::MAX, u32::MAX), 16384, Some(1)), 2 * u64::from(u32::MAX) * 16384);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn this_mac_says_how_much_memory_is_free() {
+        let limits = limits(&Policy::default(), 0).unwrap();
+        assert!(limits.capacity.available_mib.unwrap() <= limits.capacity.memory_mib);
+        assert!(available().unwrap() > 0 || sysctl(c"kern.memorystatus_vm_pressure_level", &mut [0; 4]).unwrap() != 1_i32.to_ne_bytes());
     }
 
     #[test]

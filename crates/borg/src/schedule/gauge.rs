@@ -10,15 +10,24 @@
 //! end is idle, and would make its need look smaller. Work they still do can only raise the value.
 //!
 //! **Memory** is the cgroup's own peak where the memory controller is there. Else it is the largest sum over
-//! all processes of the job, looked at once a second: the pages of their own, and those of files and shared memory
-//! of the one that has most of them. Adding up the resident memory (RSS) would count such a page once for each
+//! all processes of the job, looked at once a second: the memory of their own, the files of the one that has most of
+//! them, and the shared memory. Adding up the resident memory (RSS) would count such a page once for each
 //! process: ten Lean compilers that map the same proof files came to 25.8 GB where the job needed 7.5. The
 //! proportional size (PSS) is exact, but the kernel walks all page tables for it: over process trees of 1 to 7.5 GB on
 //! a desktop it took 13 to 109 ms a look against 0.1 to 1.7 ms. Different files in different processes are
-//! missed, but the kernel can drop most of those. Different shared memory is missed too, such as the heaps of two
-//! JVMs with ZGC, and that it cannot drop. What a fork shares with its parent still counts for each. A peak between two looks is missed, but never the
-//! one of the largest process, which the kernel keeps. That one is never under some 10 MB, the size of the borg
-//! that became the command.
+//! missed, but the kernel can drop most of those.
+//!
+//! Shared memory it cannot drop, and it is the same in each process of a database server but another in each JVM with
+//! ZGC, whose heap it is. So PSS is read for it, if it matters for the sum: 2 to 4 ms for a JVM with 600 MB. Where that
+//! takes long, it is done less often, and in between the same part of the shared memory counts ([`Share`]). Memory that
+//! processes outside the job have too counts in part. What a fork shares with its parent still counts for each.
+//!
+//! A peak between two looks is missed, but never the one of the largest process, which the kernel keeps. That one is
+//! never under some 10 MB, the size of the borg that became the command.
+//!
+//! **On macOS** there is no cgroup. Both come from the job's processes, looked at once a second and when the command ends
+//! (leaf/darwin.rs): the CPU time of those that are there and of the children they waited for, and the memory the system
+//! charges each for. Nothing says how long the job waited for a CPU.
 //!
 //! Costs: a reading is O(1) and allocates nothing.
 
@@ -27,6 +36,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+use super::leaf::Share;
 use super::{Counters, platform, run};
 
 #[cfg(test)]
@@ -48,9 +59,9 @@ const WAITING_PCT: u128 = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CpuBy {
-    /// From the cgroup, over about five seconds.
+    /// From the cgroup, or on macOS from its processes, over about five seconds.
     Window,
-    /// From the cgroup, over a shorter run: up to the end of the command, or of what it left behind.
+    /// From the same, over a shorter run: up to the end of the command, or of what it left behind.
     Life,
     /// Over a run as short, without a cgroup: only processes that ended and were waited for.
     Reaped,
@@ -132,6 +143,9 @@ pub(super) struct Gauge {
     blind: bool,
     peak_bytes: Option<u64>,
     summed_bytes: Option<u64>,
+    /// How much of its shared memory is there.
+    #[cfg(target_os = "linux")]
+    pub share: Share,
     looked: Option<Duration>,
     named: Option<Duration>,
     /// A process of the job let a daemon outside do its work.
@@ -154,6 +168,8 @@ impl Gauge {
             peak_bytes: None,
             summed_bytes: None,
             looked: None,
+            #[cfg(target_os = "linux")]
+            share: Share::default(),
             named: None,
             client: false,
             ended: None,
@@ -229,6 +245,7 @@ impl Gauge {
     }
 
     /// Whether the names of all processes should be looked at now: until one of them says enough.
+    #[cfg(any(test, target_os = "linux"))]
     pub fn wants_names(&self, now: Duration) -> bool {
         !self.client && self.named.is_none_or(|last| now.saturating_sub(last) >= LOOK)
     }

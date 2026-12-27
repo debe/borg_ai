@@ -193,7 +193,7 @@ is free. The agent gets the output and the exit code as if it had run the comman
 <p align="center"><img src="docs/img/local-jobs.webp" width="880" alt="borg top in a terminal: 8 of 8 CPUs reserved and 4 of them used, three local jobs running with what each one uses, one more waiting, above the three drones of the collective"></p>
 
 - **CPUs:** on Linux each job runs on its own CPUs. One that would have to wait can start on CPUs that others leave
-  idle, and [gives way to them](https://github.com/debe/borg_ai/blob/main/docs/commands.md#borrowed-cpus). On macOS Borg only decides when a job starts.
+  idle, and [gives way to them](https://github.com/debe/borg_ai/blob/main/docs/commands.md#borrowed-cpus). On macOS Borg decides when a job starts and measures it, but does not hold it to its CPUs.
 - **Workers:** Borg tells each job its share in `BORG_SCHEDULE_CPU` and `BORG_SCHEDULE_MEMORY_MIB`. The agent
   passes it on to tools that would otherwise use every core.
 - **Memory** is planned, not enforced, unless Linux gives Borg a control group of its own.

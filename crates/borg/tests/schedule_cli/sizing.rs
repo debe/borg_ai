@@ -5,7 +5,7 @@ use super::used::{measured, run};
 use super::*;
 
 /// Writes down the share it sees.
-const WORK: &str = r#"echo "$BORG_SCHEDULE_CPU $BORG_SCHEDULE_MEMORY_MIB" >>got; sleep 0.6; :"#;
+const WORK: &str = r#"echo "$BORG_SCHEDULE_CPU $BORG_SCHEDULE_MEMORY_MIB" >>got; sleep 1.2; :"#;
 /// Far above what a shell needs.
 const ASKED: u64 = 256;
 
@@ -76,11 +76,11 @@ fn a_need_above_the_request_does_not_keep_a_command_waiting() {
         eprintln!("not checked: two jobs at once need a third CPU");
         return;
     }
-    let argv = ["/bin/sh", "-c", "echo $BORG_SCHEDULE_MEMORY_MIB >>got; sleep 0.6; :"];
+    let argv = ["/bin/sh", "-c", "echo $BORG_SCHEDULE_MEMORY_MIB >>got; sleep 1.2; :"];
     for _ in 0..3 {
         success(run(&b, (1, 64), &argv));
     }
-    if measured(&b).is_none() {
+    if measured(&b).is_none() || !side_by_side() {
         return;
     }
     let mut file: Value = serde_json::from_slice(&fs::read(b.state("usage.json")).unwrap()).unwrap();

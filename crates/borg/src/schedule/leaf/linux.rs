@@ -16,8 +16,9 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
+use std::time::Instant;
 
-use super::{Attempt, Coverage, Reading};
+use super::{Attempt, Coverage, Look, Reading, Share};
 use crate::schedule::protocol::Write;
 use crate::schedule::{Backend, Counters, CpuSet, Grant, LeafId, Pending, Process, Reason, Row, platform};
 
@@ -190,6 +191,11 @@ impl Leaf {
 
     pub(in crate::schedule) fn id(&self) -> &LeafId {
         &self.id
+    }
+
+    /// As the queue names it.
+    pub(in crate::schedule) fn recorded(&self) -> Option<&LeafId> {
+        Some(&self.id)
     }
 
     /// `None` proves the child remains in the inherited group and can use static placement.
@@ -484,11 +490,13 @@ impl Leaf {
         members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| members::ask(&self.dir, pid, group, signal))
     }
 
-    /// The resident memory of all the job's processes together, or None if they cannot all be seen.
-    pub(in crate::schedule) fn resident_bytes(&self) -> Option<u64> {
-        let mut all = Some(members::Resident::default());
-        members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| all = all.take().and_then(|mut all| all.add(pid).map(|()| all))).ok()?;
-        all?.bytes().filter(|&bytes| bytes > 0)
+    /// The resident memory of all the job's processes together, or None if they cannot all be seen. `share` is kept
+    /// from one look at this job to the next.
+    pub(in crate::schedule) fn resident_bytes(&self, share: &mut Share) -> Option<u64> {
+        let (mut all, mut seen) = (members::Resident::default(), Some(()));
+        members::each(&self.dir, &mut self.buffer.borrow_mut(), |pid| seen = seen.and_then(|()| all.add(pid))).ok()?;
+        seen?;
+        Some(all.bytes(share)).filter(|&bytes| bytes > 0)
     }
 
     /// Whether one of the job's processes lets a daemon outside do its work. A short one may be missed.
@@ -513,9 +521,9 @@ impl Leaf {
     }
 
     /// The memory the job uses now, as the kernel or else its processes count it.
-    pub(in crate::schedule) fn memory_bytes(&self) -> Option<u64> {
+    pub(in crate::schedule) fn memory_bytes(&self, share: &mut Share) -> Option<u64> {
         let counted = controls::scalar(&self.dir, c"memory.current", &mut self.buffer.borrow_mut());
-        counted.or_else(|| self.resident_bytes())
+        counted.or_else(|| self.resident_bytes(share))
     }
 
     fn linked(&self) -> bool {
@@ -548,6 +556,20 @@ fn affinity(child: Process, grant: &Grant) -> Coverage {
         Ok(_) => Coverage::Escaped,
         Err(_) if child.alive() => Coverage::Drift,
         Err(_) => Coverage::Ended,
+    }
+}
+
+/// What a view keeps of a job from one look to the next.
+#[derive(Default)]
+pub(in crate::schedule) struct Sight(Share);
+
+impl Sight {
+    pub(in crate::schedule) fn look(&mut self, row: &Row) -> Option<Look> {
+        let leaf = Leaf::open(row).ok()?;
+        let begun = Instant::now();
+        let cpu_used_us = leaf.cpu_used_us();
+        let done = Instant::now();
+        Some(Look { begun, done, cpu_used_us, memory_bytes: leaf.memory_bytes(&mut self.0) })
     }
 }
 

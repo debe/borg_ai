@@ -2,19 +2,21 @@
 //! nothing is written for it. CPU is the time counted since the look before, divided by the time between
 //! them; without an earlier look it is not known. A job that started since then has used all of its CPU time
 //! since then. Memory needs one look: the cgroup's own count where the memory controller is there, else the
-//! resident memory of all its processes, as gauge.rs counts it.
+//! resident memory of all its processes, as gauge.rs counts it. On macOS both are asked of each process of the job
+//! (leaf/darwin.rs).
 //!
 //! What cannot be read is absent, never 0, and leaves the total absent too: a sum without it would look small.
 //!
 //! Costs: per job a walk to its cgroup and one or two small reads, without the memory controller also one per
-//! process of the job.
+//! process of the job, and at most 2% of the time for its shared memory (`Share`). On macOS per job a list of the
+//! machine's processes, well under a millisecond.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::leaf::Leaf;
+use super::leaf::Sight;
 use super::{Row, Store, platform};
 
 /// Method: the shortest time that says how busy a job is: many times the scheduler tick of any kernel.
@@ -56,7 +58,11 @@ struct Look {
 
 /// The last look, for a view that looks again.
 #[derive(Default)]
-pub(crate) struct Watch(Option<Look>);
+pub(crate) struct Watch {
+    last: Option<Look>,
+    /// By ticket, what the last look left for this one.
+    sights: BTreeMap<u64, Sight>,
+}
 
 impl Watch {
     /// With a first look taken now.
@@ -70,7 +76,7 @@ impl Watch {
 
     /// Waits until a second look can tell how busy the jobs are. No wait if there is nothing to tell.
     pub fn settle(&self) {
-        if let Some(look) = &self.0
+        if let Some(look) = &self.last
             && look.jobs.values().any(Option::is_some)
         {
             std::thread::sleep(LEAST.saturating_sub(look.begun.elapsed()));
@@ -80,7 +86,8 @@ impl Watch {
     /// What the jobs of `rows` use now. `begun` is from before the rows were read.
     pub(super) fn look(&mut self, begun: Instant, rows: &[Row]) -> Now {
         let started = rows.iter().filter(|row| row.child.is_some());
-        let seen: Vec<_> = started.map(|row| (row.ticket, read(row))).collect();
+        let seen: Vec<_> = started.map(|row| (row.ticket, read(row, self.sights.entry(row.ticket).or_default()))).collect();
+        self.sights.retain(|ticket, _| seen.iter().any(|(there, _)| there == ticket));
         let rates = self.compare(begun, seen.iter().map(|&(ticket, (reading, _))| (ticket, reading)).collect());
         let jobs = seen.iter().map(|&(ticket, (_, memory_mib))| (ticket, Used { cpu_milli: rates.get(&ticket).copied().flatten(), memory_mib })).collect();
         Now { total: total(&jobs), jobs }
@@ -89,14 +96,14 @@ impl Watch {
     /// Keeps the older look if it is too fresh to compare with: many viewers may share this one.
     fn compare(&mut self, begun: Instant, jobs: BTreeMap<u64, Option<Reading>>) -> BTreeMap<u64, Option<u32>> {
         let age = |look: &Look| begun.saturating_duration_since(look.begun);
-        let before = self.0.take_if(|look| age(look) >= LEAST);
-        if let Some(fresh) = &self.0 {
+        let before = self.last.take_if(|look| age(look) >= LEAST);
+        if let Some(fresh) = &self.last {
             return fresh.rates.clone();
         }
         let before = before.filter(|look| age(look) <= LONGEST);
         let rates = jobs.iter().map(|(&ticket, &now)| (ticket, before.as_ref().zip(now).and_then(|(before, now)| rate(before, ticket, now)))).collect();
-        self.0 = Some(Look { begun, jobs, rates });
-        self.0.as_ref().map(|look| look.rates.clone()).unwrap_or_default()
+        self.last = Some(Look { begun, jobs, rates });
+        self.last.as_ref().map(|look| look.rates.clone()).unwrap_or_default()
     }
 }
 
@@ -110,11 +117,10 @@ fn rate(before: &Look, ticket: u64, now: Reading) -> Option<u32> {
     u32::try_from((u128::from(used) * 1000).checked_div(time)?).ok()
 }
 
-fn read(row: &Row) -> (Option<Reading>, Option<u64>) {
-    let Ok(leaf) = Leaf::open(row) else { return (None, None) };
-    let begun = Instant::now();
-    let reading = leaf.cpu_used_us().map(|used_us| Reading { begun, done: Instant::now(), used_us });
-    (reading, leaf.memory_bytes().map(|bytes| bytes.div_ceil(platform::MIB)))
+fn read(row: &Row, sight: &mut Sight) -> (Option<Reading>, Option<u64>) {
+    let Some(look) = sight.look(row) else { return (None, None) };
+    let reading = look.cpu_used_us.map(|used_us| Reading { begun: look.begun, done: look.done, used_us });
+    (reading, look.memory_bytes.map(|bytes| bytes.div_ceil(platform::MIB)))
 }
 
 fn total(jobs: &BTreeMap<u64, Used>) -> Used {
@@ -179,10 +185,9 @@ mod tests {
             Row { ticket: 3, ..Row::default() },
         ];
         let now = Watch::default().look(Instant::now(), &rows);
-        assert_eq!(
-            now,
-            Now { jobs: BTreeMap::from([(1, Used::default())]), total: Used::default() },
-            "without a cgroup; one that has not started counts for nothing"
-        );
+        assert_eq!(now.jobs.keys().collect::<Vec<_>>(), [&1], "one that has not started counts for nothing");
+        // On macOS this process can be looked at as well as any.
+        let seen = Used { cpu_milli: None, memory_mib: now.jobs[&1].memory_mib.filter(|_| cfg!(target_os = "macos")) };
+        assert_eq!((now.jobs[&1], now.total, seen.memory_mib.is_some()), (seen, seen, cfg!(target_os = "macos")), "without a cgroup");
     }
 }

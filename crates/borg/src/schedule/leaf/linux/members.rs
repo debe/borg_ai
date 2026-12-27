@@ -6,8 +6,10 @@ use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::time::Instant;
 
 use super::{fd, path};
+use crate::schedule::leaf::Share;
 use crate::schedule::{CpuSet, platform};
 
 /// Protocol: a cgroup directory has two links of its own and one more for each group in it.
@@ -105,38 +107,86 @@ fn pin(pid: libc::pid_t) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// What processes hold in memory together.
+/// Baseline: shared memory that is less than one part in this many of the sum is not looked at closely.
+const CLOSER: u64 = 20;
+
+/// What processes hold in memory together, in KiB.
 #[derive(Default)]
 pub(super) struct Resident {
-    /// Pages of their own.
+    /// Memory of their own.
     own: u64,
-    /// Pages of files and shared memory, of the process that has most of them: the others mostly have the same.
-    shared: u64,
+    /// Files, of the process that has most of them: the others mostly have the same, and the kernel can drop them.
+    files: u64,
+    /// Shared memory, by process. It may be the same in each, as in a database server, or another in each, as the
+    /// heap of a JVM with ZGC. Older ones have it at several addresses, and the kernel counts each here.
+    shared: Vec<(u32, u64)>,
+    text: Vec<u8>,
 }
 
 impl Resident {
     /// Adds `pid`, or nothing if it is gone. None if it cannot be seen.
     pub(super) fn add(&mut self, pid: u32) -> Option<()> {
-        let mut buffer = [0; PROC_BYTES];
-        match of_process(pid, "statm", &mut buffer) {
-            Ok(text) => self.count(text),
-            Err(e) if gone(&e) || e.raw_os_error() == Some(libc::ESRCH) => Some(()),
-            Err(_) => None,
+        if !self.read(pid, "status")? {
+            return Some(());
         }
-    }
-
-    /// `statm`: the size, the resident pages, and those of them that are of files or shared memory.
-    fn count(&mut self, statm: &str) -> Option<()> {
-        let mut pages = statm.split_ascii_whitespace().skip(1).map(|number| number.parse::<u64>().ok());
-        let (resident, shared) = (pages.next()??, pages.next()??);
-        self.own = self.own.checked_add(resident.saturating_sub(shared))?;
-        self.shared = self.shared.max(shared);
+        // One that ended and nobody waited for has no such lines.
+        let [own, files, shared] = ["RssAnon:", "RssFile:", "RssShmem:"].map(|name| kib(&self.text, name).unwrap_or(0));
+        self.count(pid, own, files, shared);
         Some(())
     }
 
-    pub(super) fn bytes(&self) -> Option<u64> {
-        self.own.checked_add(self.shared)?.checked_mul(page_bytes()?)
+    fn count(&mut self, pid: u32, own: u64, files: u64, shared: u64) {
+        self.own = self.own.saturating_add(own);
+        self.files = self.files.max(files);
+        if shared > 0 {
+            self.shared.push((pid, shared));
+        }
     }
+
+    /// The sum in bytes. How much of the shared memory is really there is looked up when `share` allows.
+    pub(super) fn bytes(mut self, share: &mut Share) -> u64 {
+        let shared = self.shared.iter().fold(0_u64, |sum, &(_, kib)| sum.saturating_add(kib));
+        let rest = self.own.saturating_add(self.files);
+        let matters = shared > rest.saturating_add(shared) / CLOSER;
+        let began = Instant::now();
+        if matters && share.due(began, shared) {
+            let (there, counted) = self.there();
+            share.learn(there, counted, began, Instant::now());
+        }
+        let shared = if matters { share.of(shared) } else { shared };
+        rest.saturating_add(shared).saturating_mul(1024)
+    }
+
+    /// The shared memory with each page divided by how often it is mapped, for which the kernel walks the page tables.
+    /// Where it does not say, all that the process has: too large a need only wastes memory. The second number is what
+    /// was counted for the same processes, without those that ended meanwhile.
+    fn there(&mut self) -> (u64, u64) {
+        let shared = std::mem::take(&mut self.shared);
+        shared.iter().fold((0, 0), |(there, counted): (u64, u64), &(pid, all)| {
+            let part = match self.read(pid, "smaps_rollup") {
+                Some(true) => kib(&self.text, "Pss_Shmem:").unwrap_or(all),
+                Some(false) => return (there, counted),
+                None => all,
+            };
+            (there.saturating_add(part.min(all)), counted.saturating_add(all))
+        })
+    }
+
+    /// Reads a file of `pid`. False if it is gone, None if it cannot be read.
+    fn read(&mut self, pid: u32, name: &str) -> Option<bool> {
+        self.text.clear();
+        match File::open(format!("/proc/{pid}/{name}")).and_then(|mut file| file.read_to_end(&mut self.text)) {
+            Ok(_) => Some(true),
+            Err(e) if gone(&e) || e.raw_os_error() == Some(libc::ESRCH) => Some(false),
+            Err(_) => None,
+        }
+    }
+}
+
+/// The number of the line `name` of a file of `/proc`, in KiB. Another line may have a program's name, in any bytes.
+fn kib(text: &[u8], name: &str) -> Option<u64> {
+    let line = text.split(|&byte| byte == b'\n').find_map(|line| line.strip_prefix(name.as_bytes()))?;
+    std::str::from_utf8(line).ok()?.split_ascii_whitespace().next()?.parse().ok()
 }
 
 /// Whether `pid` runs a program that lets a daemon do its work.
@@ -145,8 +195,8 @@ pub(super) fn is_client(pid: u32) -> bool {
     of_process(pid, "comm", &mut buffer).is_ok_and(|name| crate::schedule::daemon::client(name.trim_end()))
 }
 
-/// Buffer: "/proc/<u32>/statm", then seven decimal numbers.
-const PROC_BYTES: usize = 160;
+/// Buffer: "/proc/<u32>/comm", then a name of at most 16 bytes.
+const PROC_BYTES: usize = 64;
 
 /// A short file of `/proc/<pid>`, without an allocation.
 fn of_process<'a>(pid: u32, name: &str, bytes: &'a mut [u8; PROC_BYTES]) -> io::Result<&'a str> {
@@ -159,24 +209,112 @@ fn of_process<'a>(pid: u32, name: &str, bytes: &'a mut [u8; PROC_BYTES]) -> io::
     std::str::from_utf8(&bytes[..length]).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
 }
 
-fn page_bytes() -> Option<u64> {
-    // SAFETY: sysconf only reads a constant of the running system.
-    u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::process::{Child, Command, Stdio};
+
     use super::*;
 
-    #[test]
-    fn what_processes_share_counts_once_and_what_is_their_own_for_each() {
+    const GIB: u64 = 1024 * 1024;
+    /// Its presence makes [`shared_memory_of_other_processes_is_all_counted`] such a process.
+    const HOLDER: &str = "BORG_TEST_HOLDS_SHARED";
+    const HELD: usize = 32 << 20;
+
+    fn of(processes: &[(u64, u64, u64)]) -> Resident {
         let mut all = Resident::default();
-        for statm in ["9000 700 600 1 0 50 0\n", "9000 650 600 1 0 50 0\n", "20 10 4 1 0 5 0\n"] {
-            all.count(statm).unwrap();
+        for &(own, files, shared) in processes {
+            // No process can have this number.
+            all.count(4_194_305, own, files, shared);
         }
-        assert_eq!((all.own, all.shared), (156, 600));
-        assert_eq!(all.bytes(), Some(756 * page_bytes().unwrap()));
-        assert_eq!((all.count("9000 700"), all.count("9000 x 1")), (None, None), "not a line of the kernel");
-        assert_eq!((all.own, all.shared), (156, 600));
+        all
+    }
+
+    fn known(there: u64, sum: u64) -> Share {
+        let (mut share, now) = (Share::default(), Instant::now());
+        share.learn(there, sum, now, now + std::time::Duration::from_secs(60));
+        share
+    }
+
+    #[test]
+    fn files_count_once_and_what_is_their_own_for_each() {
+        assert_eq!(of(&[(100, 600, 0), (50, 600, 0), (6, 4, 0)]).bytes(&mut Share::default()), 756 * 1024);
+    }
+
+    #[test]
+    fn shared_memory_counts_as_often_as_it_is_there() {
+        let two = || of(&[(GIB, 0, 4 * GIB), (GIB, 0, 4 * GIB)]);
+        assert_eq!(two().bytes(&mut known(8 * GIB, 8 * GIB)), 10 * GIB * 1024, "another in each");
+        assert_eq!(two().bytes(&mut known(4 * GIB, 8 * GIB)), 6 * GIB * 1024, "the same in each");
+        assert_eq!(of(&[(GIB, 0, 3 * GIB)]).bytes(&mut known(GIB, 3 * GIB)), 2 * GIB * 1024, "at three addresses in one");
+        let mut unasked = Share::default();
+        assert_eq!(of(&[(4 * GIB, 0, 100), (GIB, 0, 100)]).bytes(&mut unasked), (5 * GIB + 200) * 1024);
+        assert!(unasked.part.is_none(), "too little to matter");
+    }
+
+    /// One loads the memory, then many workers map it: what the one taught says nothing about them.
+    #[test]
+    fn a_job_that_changed_is_looked_at_again_at_once() {
+        let (share, now) = (known(4 * GIB, 8 * GIB), Instant::now());
+        assert!(!share.due(now, 8 * GIB) && !share.due(now, 10 * GIB) && !share.due(now, 6 * GIB));
+        assert!(share.due(now, 11 * GIB) && share.due(now, 5 * GIB));
+        assert!(share.due(now + std::time::Duration::from_secs(60 * 52), 8 * GIB), "after its rest too");
+        assert_eq!(share.of(10 * GIB), 5 * GIB);
+    }
+
+    fn holder() -> Child {
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::shared_memory_of_other_processes_is_all_counted");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &name, "--nocapture"]).env(HOLDER, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+    }
+
+    fn hold() {
+        // SAFETY: a new anonymous mapping, checked before it is written. It ends with the process.
+        unsafe {
+            let at = libc::mmap(std::ptr::null_mut(), HELD, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(at, libc::MAP_FAILED);
+            libc::memset(at, 1, HELD);
+        }
+        println!("held");
+        io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn shared_memory_of_other_processes_is_all_counted() {
+        if std::env::var_os(HOLDER).is_some() {
+            return hold();
+        }
+        let mut two = [holder(), holder()];
+        for child in &mut two {
+            let mut said = Vec::new();
+            let out = child.stdout.as_mut().unwrap();
+            while !said.ends_with(b"held\n") {
+                let mut byte = [0];
+                out.read_exact(&mut byte).unwrap();
+                said.push(byte[0]);
+            }
+        }
+        let mut all = Resident::default();
+        for child in &two {
+            all.add(child.id()).unwrap();
+        }
+        all.shared.push((4_194_305, 7));
+        let (there, sum) = all.there();
+        for mut child in two {
+            drop(child.stdin.take());
+            // The end of its output would find nobody to read it otherwise.
+            io::copy(child.stdout.as_mut().unwrap(), &mut io::sink()).unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        // Kernels may count the pages of a process a little late.
+        let least = 2 * HELD as u64 / 1024 * 9 / 10;
+        assert!(sum >= least && there >= least, "{sum} KiB, {there} there");
+        assert_eq!(all.there(), (0, 0), "each is asked once");
+    }
+
+    #[test]
+    fn lines_of_the_kernel_are_read_by_their_name() {
+        let text = b"Name:\tRssAnon: 5\xc3\nVmRSS:\t     900 kB\nRssAnon:\t     700 kB\nRssShmem:\t       0 kB\n";
+        assert_eq!((kib(text, "RssAnon:"), kib(text, "RssShmem:"), kib(text, "RssFile:")), (Some(700), Some(0), None));
     }
 }
