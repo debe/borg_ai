@@ -163,8 +163,16 @@ async fn jobs_of_every_collective_show_their_own_drone_and_nothing_private() {
     }
     assert_eq!((&jobs[3]["phase"], &jobs[3]["started_ms"], &jobs[3]["reserved"]), (&json!("waiting"), &Value::Null, &Value::Null));
     assert_eq!(view["queue"]["reserved"], json!({"cpu":3, "cpu_ids":[0, 1, 2], "memory_mib":48}));
-    // These jobs have no cgroup, so nobody knows what they use: absent, not 0, in the total too.
-    assert_eq!([&jobs[0]["used"], &view["queue"]["used"]], [&json!({}); 2]);
+    let used: Vec<_> = jobs[..3].iter().map(|job| &job["used"]).collect();
+    if cfg!(target_os = "macos") {
+        // Each process says what memory it has. How busy it is takes a second look.
+        let each: Vec<_> = used.iter().map(|used| used["memory_mib"].as_u64().unwrap()).collect();
+        assert!(each.iter().all(|&mib| mib > 0) && used.iter().all(|used| used.get("cpu_milli").is_none()), "{view}");
+        assert_eq!(view["queue"]["used"], json!({"memory_mib": each.iter().sum::<u64>()}));
+    } else {
+        // These jobs have no cgroup, so nobody knows what they use: absent, not 0, in the total too.
+        assert_eq!((used, &view["queue"]["used"]), (vec![&json!({}); 3], &json!({})));
+    }
     assert_eq!(jobs[3].get("used"), None, "a waiting job uses nothing");
     assert!(view["now_ms"].as_u64().is_some_and(|ms| ms <= now() && ms >= jobs[0]["queued_ms"].as_u64().unwrap()), "{view}");
     let past: Vec<_> = view["history"]["jobs"].as_array().unwrap().iter().map(|job| job["drone"].as_str()).collect();
