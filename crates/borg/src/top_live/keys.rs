@@ -171,14 +171,18 @@ impl Keys {
 
     /// What one byte means, or its absence until `due` or, within a sequence, for `ESC_WAIT`.
     fn wait(&mut self, due: Instant) -> Option<Action> {
-        let held = self.parser.0 != Held::Nothing;
-        let until = if held { due.min(self.last + ESC_WAIT) } else { due };
-        match read(until.saturating_duration_since(Instant::now())) {
+        let until = if self.parser.0 == Held::Nothing { due } else { due.min(self.last + ESC_WAIT) };
+        let input = read(until.saturating_duration_since(Instant::now()));
+        self.take(&input, Instant::now())
+    }
+
+    fn take(&mut self, input: &Input, now: Instant) -> Option<Action> {
+        match *input {
             Input::Byte(byte) => {
-                self.last = Instant::now();
+                self.last = now;
                 self.parser.feed(byte)
             }
-            Input::Nothing if held && self.last.elapsed() >= ESC_WAIT => self.parser.expire(),
+            Input::Nothing if self.parser.0 != Held::Nothing && now.saturating_duration_since(self.last) >= ESC_WAIT => self.parser.expire(),
             Input::Nothing => None,
             Input::Interrupted => Some(Action::Redraw),
             Input::Gone => Some(Action::Quit),
@@ -235,6 +239,28 @@ mod tests {
         }
         let held = typed(b"\x1b[B\x1b[Bj\x1b[A").0;
         assert_eq!(held, [Action::Scroll(Scroll::Down), Action::Scroll(Scroll::Down), Action::Jobs, Action::Scroll(Scroll::Up)]);
+    }
+
+    /// A slow connection may split what a key sends.
+    #[test]
+    fn the_bytes_of_a_key_may_come_with_pauses_but_not_with_too_long_ones() {
+        let begun = Instant::now();
+        let down = Some(Action::Scroll(Scroll::Down));
+        // Each byte comes after this pause, in which nothing is read, and so does the silence at the end.
+        let typed = |pause: Duration| {
+            let (mut keys, mut now) = (Keys { on: true, parser: Parser::default(), last: begun }, begun);
+            let inputs = b"\x1b[B".iter().flat_map(|&byte| [Input::Byte(byte), Input::Nothing]);
+            let mut acts = Vec::new();
+            for input in inputs {
+                if matches!(input, Input::Nothing) {
+                    now += pause;
+                }
+                acts.push(keys.take(&input, now));
+            }
+            acts
+        };
+        assert_eq!(typed(ESC_WAIT - Duration::from_millis(1)), [None, None, None, None, down, None]);
+        assert_eq!(typed(ESC_WAIT), [None, Some(Action::Quit), None, None, None, None], "a lone Esc, and two bytes that mean nothing");
     }
 
     #[test]

@@ -310,9 +310,6 @@ fn malformed_collectives_keep_local_jobs_and_leave_unshown_messages_unread() {
     assert_eq!(borg::msg::lines(&home).into_iter().filter(|l| matches!(l, borg::msg::Line::Seen(_))).count(), 1);
 }
 
-/// Down, a byte at a time: a slow connection may split what a key sends.
-const SPLIT_DOWN: [&[u8]; 3] = [b"\x1b", b"[", b"B"];
-
 #[test]
 fn the_jobs_view_scrolls_to_every_job_and_leaves_messages_unread() {
     let b = Boxed::new("top-jobs-view");
@@ -334,10 +331,7 @@ fn the_jobs_view_scrolls_to_every_job_and_leaves_messages_unread() {
     term.keys(b"j");
     let first = term.frame("1-3 of 5");
     assert!(first.contains("1 of 1 reserved") && first.contains("J1 ") && first.contains("J3 ") && !first.contains("borg top "), "{first}");
-    for byte in SPLIT_DOWN {
-        term.keys(byte);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    term.keys(b"\x1b[B");
     let second = term.frame("2-4 of 5");
     assert!(!second.contains("J1 ") && second.contains("J4 "), "{second}");
     term.keys(b"\x1b[15~\x1b[6~");
