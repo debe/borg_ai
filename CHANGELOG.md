@@ -3,7 +3,7 @@
 What changed in each release and what you need to do about it. The details live in the
 [docs](https://github.com/debe/borg_ai/tree/main/docs).
 
-## 0.18.1 (unreleased)
+## 0.18.1 (2026-12-27)
 
 Jobs of many processes no longer reserve far more memory than they need, and the skill is much shorter.
 
